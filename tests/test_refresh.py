@@ -912,25 +912,32 @@ def _patch_boundary_datetime(monkeypatch, clock):
     monkeypatch.setattr(cli, "datetime", FakeDatetime)
 
 
-def _mock_boundary_fetch(monkeypatch, calls, boundary, pids=("claude",), errors=None):
+def _mock_boundary_fetch(monkeypatch, calls, boundary, pids=("claude",), errors=None,
+                         windows=None):
     """resets_at を固定した窓を返す fetch_all。呼び出しごとに
     (fake 時計の monotonic, enabled 集合) を calls に記録する。
-    errors[pid] が真ならそのサービスは HTTP 429 を返す。"""
-    errors = dict(errors or {})
+    errors[pid] が真ならそのサービスは HTTP 429 を返す。errors が関数なら
+    呼び出しのたびに呼んで辞書を返させる (時刻で失敗を変えるテスト用)。
+    windows={pid: [resets_at, ...]} を渡すと、その provider に複数の窓を返す。"""
 
     def fetch_all(now=None, enabled=None):
         enabled_set = None if enabled is None else set(enabled)
         calls.append((cli.time.monotonic(), enabled_set))
+        current = errors() if callable(errors) else dict(errors or {})
         result = []
         for pid in pids:
             if enabled_set is not None and pid not in enabled_set:
                 continue
-            if errors.get(pid):
-                result.append(ProviderUsage(pid, pid.title(), [], "HTTP 429", now))
+            if current.get(pid):
+                reason = current[pid]
+                error = reason if isinstance(reason, str) else "HTTP 429"
+                result.append(ProviderUsage(pid, pid.title(), [], error, now))
             else:
+                bounds = (windows or {}).get(pid) or [boundary]
                 result.append(ProviderUsage(
                     pid, pid.title(),
-                    [Window(pid, "weekly", "週間", 10.0, boundary, timedelta(days=7))],
+                    [Window(pid, "weekly%d" % i, "週間", 10.0, at, timedelta(days=7))
+                     for i, at in enumerate(bounds)],
                     None, now))
         return result
 
@@ -938,14 +945,25 @@ def _mock_boundary_fetch(monkeypatch, calls, boundary, pids=("claude",), errors=
 
 
 def _run_boundary_loop(monkeypatch, tmp_path, clock, boundary, plan=(),
-                       pids=("claude",), errors=None,
+                       pids=("claude",), errors=None, windows=None,
                        config_text="[poll]\ninterval = 3600\nredraw = 3600\n"):
-    """境界付きの窓を返す fake fetch で run を回し、(取得記録, 描画時刻) を返す。"""
+    """境界付きの窓を返す fake fetch で run を回し、(取得記録, 描画時刻,
+    ResetFetches) を返す。ResetFetches を直接見て境界の完了/未完を確かめられる。"""
     _patch_clock(monkeypatch, clock)
     clock.plan = sorted(plan)
     _patch_boundary_datetime(monkeypatch, clock)
     calls = []
-    _mock_boundary_fetch(monkeypatch, calls, boundary, pids=pids, errors=errors)
+    _mock_boundary_fetch(monkeypatch, calls, boundary, pids=pids, errors=errors,
+                         windows=windows)
+    made = []
+    real = cli.ResetFetches
+
+    def factory(*a, **kw):
+        instance = real(*a, **kw)
+        made.append(instance)
+        return instance
+
+    monkeypatch.setattr(cli, "ResetFetches", factory)
     renders = []
     monkeypatch.setattr(cli, "render",
                         lambda cards, now, **kw: renders.append(cli.time.monotonic())
@@ -954,18 +972,21 @@ def _run_boundary_loop(monkeypatch, tmp_path, clock, boundary, plan=(),
     monkeypatch.setattr(cli, "write_frame", lambda *a, **k: None)
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(config_text, encoding="utf-8")
-    with pytest.raises(StopLoop):
-        cli.main(["--config", str(cfg_path), "--no-screen",
-                  "--history", str(tmp_path / "history.jsonl"), "run"])
-    return calls, renders
+    try:
+        with pytest.raises(StopLoop):
+            cli.main(["--config", str(cfg_path), "--no-screen",
+                      "--history", str(tmp_path / "history.jsonl"), "run"])
+    finally:
+        monkeypatch.setattr(cli, "ResetFetches", real)
+    return calls, renders, (made[0] if made else None)
 
 
 def test_run_fetches_30s_after_earliest_reset_boundary(monkeypatch, tmp_path):
     """resets_at の 30 秒後に、poll.interval を待たずに取り直す (取得後の描画も
     既存の流れに乗る)。"""
     boundary = BOUNDARY_BASE + timedelta(seconds=10)
-    calls, renders = _run_boundary_loop(monkeypatch, tmp_path, FakeClock(limit=60),
-                                        boundary)
+    calls, renders, _ = _run_boundary_loop(monkeypatch, tmp_path, FakeClock(limit=60),
+                                           boundary)
     assert [mono for mono, _ in calls] == [0.0, 40.0]
     assert renders == [0.0, 40.0]
 
@@ -973,8 +994,8 @@ def test_run_fetches_30s_after_earliest_reset_boundary(monkeypatch, tmp_path):
 def test_run_boundary_fetch_is_not_repeated(monkeypatch, tmp_path):
     """同じ境界では 1 回だけ: 取得後の rolled_over で次は 1 週間後になる。"""
     boundary = BOUNDARY_BASE + timedelta(seconds=10)
-    calls, _ = _run_boundary_loop(monkeypatch, tmp_path, FakeClock(limit=200),
-                                  boundary)
+    calls, _, _ = _run_boundary_loop(monkeypatch, tmp_path, FakeClock(limit=200),
+                                     boundary)
     assert [mono for mono, _ in calls] == [0.0, 40.0]
 
 
@@ -984,8 +1005,8 @@ def test_run_request_between_boundary_and_delay_skips_extra_fetch(monkeypatch, t
     boundary = BOUNDARY_BASE + timedelta(seconds=10)
     # t=2 の反映要求は前回取得から 30 秒未満なので t=30 に延期して取得する。
     # 境界 (t=10) はその取得で過ぎているので、t=40 の追加取得は起きない。
-    calls, _ = _run_boundary_loop(monkeypatch, tmp_path, FakeClock(limit=70),
-                                  boundary, plan=[(2.0, request.touch)])
+    calls, _, _ = _run_boundary_loop(monkeypatch, tmp_path, FakeClock(limit=70),
+                                     boundary, plan=[(2.0, request.touch)])
     assert [mono for mono, _ in calls] == [0.0, 30.0]
 
 
@@ -996,7 +1017,7 @@ def test_run_does_not_boundary_fetch_while_sleeping(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.macpower, "start_watch", lambda on_sleep, on_wake: True)
     boundary = BOUNDARY_BASE + timedelta(seconds=10)
     clock = FakeClock(limit=60)
-    calls, _ = _run_boundary_loop(
+    calls, _, _ = _run_boundary_loop(
         monkeypatch, tmp_path, clock, boundary,
         plan=[(2.0, lambda: state.update(asleep=True)),
               (50.0, lambda: state.update(asleep=False))],
@@ -1007,10 +1028,93 @@ def test_run_does_not_boundary_fetch_while_sleeping(monkeypatch, tmp_path):
 def test_run_boundary_fetch_respects_429_backoff(monkeypatch, tmp_path):
     """境界の追加取得でも、429 バックオフ中のサービスは Poller が外す。"""
     boundary = BOUNDARY_BASE + timedelta(seconds=10)
-    calls, _ = _run_boundary_loop(
+    calls, _, _ = _run_boundary_loop(
         monkeypatch, tmp_path, FakeClock(limit=60), boundary,
         pids=("claude", "codex"), errors={"codex": True})
     assert [mono for mono, _ in calls] == [0.0, 40.0]
     assert "codex" in calls[0][1]          # 最初の取得では 429 を受ける
     assert "codex" not in calls[1][1]      # 境界の取得ではバックオフ中なので外れる
     assert "claude" in calls[1][1]
+
+
+def test_run_boundary_429_leaves_only_failed_provider_unfinished(monkeypatch, tmp_path):
+    """境界 +30 秒の取得で codex だけ 429: codex は未完のまま、claude は同じ T で完了。"""
+    boundary = BOUNDARY_BASE + timedelta(seconds=10)
+    calls_seen = {"n": 0}
+
+    def errors():
+        # t=0 の取得は成功 (境界を知る)、t=40 の境界取得だけ codex を 429 にする
+        calls_seen["n"] += 1
+        return {"codex": calls_seen["n"] == 2}
+
+    calls, _, fetches = _run_boundary_loop(
+        monkeypatch, tmp_path, FakeClock(limit=60), boundary,
+        pids=("claude", "codex"), errors=errors)
+    assert [mono for mono, _ in calls] == [0.0, 40.0]
+    assert fetches is not None
+    assert fetches.done_pairs() == [("claude", boundary)]
+    assert fetches.tried_pairs() == [("codex", boundary)]
+
+
+def test_run_429_skip_keeps_boundary_then_completes_on_success(monkeypatch, tmp_path):
+    """429 バックオフ中スキップでは境界が消えず、通常 poll の成功で完了する。
+
+    codex は境界 +30 秒の取得で 429 を受けて 5 分バックオフ。その間の通常取得
+    ではスキップされ境界は未完のまま。バックオフが明けた通常取得の成功で完了する。
+    境界のせいで取得回数が増えない (追加の目覚ましをしない) ことも確かめる。"""
+    boundary = BOUNDARY_BASE + timedelta(seconds=10)
+    calls_seen = {"n": 0}
+
+    def errors():
+        # t=0 は成功、t=40 の境界取得だけ codex を 429 にする
+        calls_seen["n"] += 1
+        return {"codex": calls_seen["n"] == 2}
+
+    # t=0 取得 / t=40 境界取得 (codex=429 -> 5 分待ち) / t=160・280 はスキップ /
+    # t=400 の通常取得で codex 成功。
+    calls, _, fetches = _run_boundary_loop(
+        monkeypatch, tmp_path, FakeClock(limit=430), boundary,
+        pids=("claude", "codex"), errors=errors,
+        config_text="[poll]\ninterval = 120\nredraw = 10\n")
+    # 取得は t=0, 40 と、そこから interval 置きの通常 poll だけ。
+    assert [mono for mono, _ in calls] == [0.0, 40.0, 160.0, 280.0, 400.0]
+    assert fetches is not None
+    assert ("claude", boundary) in fetches.done_pairs()
+    assert ("codex", boundary) in fetches.done_pairs()   # バックオフ明けの成功で完了
+    assert fetches.tried_pairs() == []
+
+
+def test_run_boundary_failure_does_not_fetch_every_redraw(monkeypatch, tmp_path):
+    """境界の追加取得が 429 で失敗しても、毎 redraw の取得を繰り返さない。"""
+    boundary = BOUNDARY_BASE + timedelta(seconds=10)
+    # codex は常に 429。redraw=10 / interval=3600 で 300 秒回す。
+    calls, _, _ = _run_boundary_loop(
+        monkeypatch, tmp_path, FakeClock(limit=300), boundary,
+        pids=("claude", "codex"), errors={"codex": True},
+        config_text="[poll]\ninterval = 3600\nredraw = 10\n")
+    # 取得は t=0 の初回と、境界 +30 秒の 1 回だけ (毎周回の取得はしない)。
+    assert [mono for mono, _ in calls] == [0.0, 40.0]
+
+
+def test_run_boundary_multiple_providers_same_boundary_are_independent(monkeypatch, tmp_path):
+    """claude と codex が同じ境界: 30 秒後の追加取得は 1 回で、両方成功なら完了。"""
+    boundary = BOUNDARY_BASE + timedelta(seconds=10)
+    calls, _, fetches = _run_boundary_loop(
+        monkeypatch, tmp_path, FakeClock(limit=200), boundary,
+        pids=("claude", "codex"))
+    assert [mono for mono, _ in calls] == [0.0, 40.0]   # 同じ T はまとめて 1 回
+    assert fetches is not None
+    assert fetches.done_pairs() == [("claude", boundary), ("codex", boundary)]
+
+
+def test_run_boundary_success_right_after_boundary_skips_30s_refetch(monkeypatch, tmp_path):
+    """境界の直後の通常取得成功で完了する: 30 秒後の重複取得をしない。"""
+    request = tmp_path / "refresh-request"
+    boundary = BOUNDARY_BASE + timedelta(seconds=10)
+    # t=2 の反映要求は前回取得から 30 秒未満なので t=30 へ延期 (境界 t=10 は通過済み)。
+    calls, _, fetches = _run_boundary_loop(
+        monkeypatch, tmp_path, FakeClock(limit=70), boundary,
+        plan=[(2.0, request.touch)])
+    assert [mono for mono, _ in calls] == [0.0, 30.0]
+    assert fetches is not None
+    assert fetches.done_pairs() == [("claude", boundary)]

@@ -85,37 +85,51 @@ class ResetFetches:
     取得済みの窓の resets_at のうち最も早いものの RESET_FETCH_DELAY 秒後に、
     poll.interval を待たずに 1 回だけ取り直すための予定を持つ。
 
-    - next_at(usages): まだ取得していない境界のうち最も早い「取得予定時刻」
-      (境界 + delay)。無ければ None。予定が過ぎていても返す。
+    - next_at(usages): まだ取りに行っていない (provider, 境界) のうち最も早い
+      「取得予定時刻」 (境界 + delay)。無ければ None。予定が過ぎていても返す。
     - due(usages, now): 予定が来ている境界があるか。
-    - mark_fetched(usages, now): 今回の取得で既に過ぎている境界を「取得済み」に
-      する (その取得でリセット後の実値を見ているため)。
+    - mark_result(before, results, now): 取得の結果を見て、既に過ぎている境界を
+      provider ごとに記録する。実際に新しい成功値が返ってきた provider だけを
+      「完了」にし、失敗 (429・stale_error 付きの last-good) やバックオフ中の
+      スキップは「試したが未完」として残す。
 
-    同じ境界 (= 同じ resets_at) は何度も取りに行かない。複数サービスが同じ
-    境界ならまとめて 1 回で済む。API の resets_at が過去/未来にずれても、境界
-    そのものを覚えているので毎秒ループや過剰な取得にならない。実時刻は使わない
-    (now は呼び出し側が渡す) ので単体テストできる。
+    境界は (provider, resets_at) 単位で覚える。同じ resets_at でも、成功した
+    provider だけが完了になる (片方の失敗で、もう片方の取得予定まで消さない)。
+    「試したが未完」の境界は予定から外すので、失敗の直後に毎秒ループや全体取得を
+    繰り返さない。その provider が次の取得 (通常の poll.interval) で成功したら
+    完了にする。実時刻は使わない (now は呼び出し側が渡す) ので単体テストできる。
     """
 
     def __init__(self, delay: timedelta = RESET_FETCH_DELAY,
                  limit: int = RESET_ATTEMPT_LIMIT):
         self.delay = delay
         self.limit = max(1, limit)
-        self._done: Dict[datetime, None] = {}  # 挿入順 = 古い順
+        # (provider, 境界) -> 完了なら True、試したが未完なら False。
+        # 挿入順 = 古い順 (上限を超えたら古いものから捨てる)。
+        self._state: Dict[Tuple[str, datetime], bool] = {}
 
     @staticmethod
-    def _boundaries(usages):
+    def _pairs(usages):
+        seen = set()
         for usage in usages:
             for window in usage.windows:
-                if window.resets_at is not None:
-                    yield window.resets_at
+                if window.resets_at is None:
+                    continue
+                pair = (usage.provider, window.resets_at)
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                yield pair
+
+    def _pending(self, usages):
+        for pair in self._pairs(usages):
+            if pair not in self._state:
+                yield pair
 
     def next_at(self, usages) -> Optional[datetime]:
         """次に取り直す予定時刻 (境界 + delay)。未取得の境界が無ければ None。"""
         best: Optional[datetime] = None
-        for boundary in self._boundaries(usages):
-            if boundary in self._done:
-                continue
+        for _, boundary in self._pending(usages):
             at = boundary + self.delay
             if best is None or at < best:
                 best = at
@@ -125,18 +139,47 @@ class ResetFetches:
         at = self.next_at(usages)
         return at is not None and at <= now
 
-    def mark_fetched(self, usages, now: datetime) -> None:
-        """取得した時点で既に過ぎている境界を取得済みにする。
+    def _remember(self, pair: Tuple[str, datetime], done: bool) -> None:
+        if done:
+            # 既存のエントリを末尾へ移してから完了にする (古い順の入れ替え)。
+            self._state.pop(pair, None)
+            self._state[pair] = True
+        else:
+            # 一度完了した境界を失敗で巻き戻さない。
+            self._state.setdefault(pair, False)
+        while len(self._state) > self.limit:
+            self._state.pop(next(iter(self._state)))
 
-        境界 + delay を過ぎたものだけを記録すると、境界の直後に通常の取得が
-        あっても 30 秒後にもう 1 回取ることになる。取得した以上その境界の実値は
-        見ているので、過ぎている境界はすべて記録する (過剰取得を避ける)。
+    def mark_result(self, before, results, now: datetime) -> None:
+        """取得の結果で、過ぎている境界を記録する (取得の後で呼ぶ)。
+
+        before は取得前の usages (この取得で確かめたはずの境界)、results は
+        取得の結果。results でエラー無し・stale_error 無しの provider だけを
+        その境界の完了にする。失敗・バックオフ中のスキップは「試したが未完」の
+        まま残し、次の成功 (通常の取得) を待つ。
         """
-        for boundary in self._boundaries(usages):
-            if boundary <= now:
-                self._done[boundary] = None
-        while len(self._done) > self.limit:
-            self._done.pop(next(iter(self._done)))
+        fresh = {u.provider for u in results
+                 if u.error is None and u.stale_error is None}
+        seen = set()
+        for pair in self._pairs(before):
+            if pair[1] > now:
+                continue
+            seen.add(pair)
+            self._remember(pair, pair[0] in fresh)
+        # 以前に試して未完のまま残った境界も、今の成功で完了にする。
+        for pair, done in list(self._state.items()):
+            if done or pair in seen or pair[1] > now:
+                continue
+            if pair[0] in fresh:
+                self._remember(pair, True)
+
+    def done_pairs(self) -> List[Tuple[str, datetime]]:
+        """完了した (provider, 境界) (テスト・調査用)。"""
+        return [pair for pair, done in self._state.items() if done]
+
+    def tried_pairs(self) -> List[Tuple[str, datetime]]:
+        """試したが未完の (provider, 境界) (テスト・調査用)。"""
+        return [pair for pair, done in self._state.items() if not done]
 
 
 def _window_pace(window, usage: ProviderUsage, history: History, now: datetime,
@@ -1821,10 +1864,13 @@ def main(argv=None) -> int:
             deferred_fetch = mono  # 眠っていて取れなかった要求は、起きた周回で取り直す
         fetched = False
         if (due or requested) and not sleeping:
-            # 取得した時点で過ぎている境界は取得済みにする。境界の直後に通常の
-            # 取得が来たときに 30 秒後にもう 1 回取らない (過剰取得の防止)。
-            reset_fetches.mark_fetched(_boundary_usages(cfg, usages), now)
+            # 取得前の usages (この取得で確かめたはずの境界) を控えておき、
+            # 取得の結果を見てから provider ごとに完了にする。失敗 (429・
+            # stale_error 付きの last-good) やバックオフ中のスキップは完了に
+            # しないので、その provider は次の成功まで境界を残す。
+            reset_before = _boundary_usages(cfg, usages)
             usages = poller.fetch(now)
+            reset_fetches.mark_result(reset_before, usages, now)
             last_fetch = time.monotonic()
             last_local_fetch = last_fetch  # 全体取得にはローカル枠も含まれる
             next_fetch = last_fetch + interval  # 取り直したら定期取得もそこから interval 後へ

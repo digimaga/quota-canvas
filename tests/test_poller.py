@@ -629,7 +629,7 @@ def test_reset_fetches_same_boundary_is_fetched_once():
     fetches = ResetFetches()
     at = boundary + RESET_FETCH_DELAY
     assert fetches.next_at(usages) == at
-    fetches.mark_fetched(usages, at)
+    fetches.mark_result(usages, usages, at)
     assert fetches.next_at(usages) is None       # 記録済みの境界は予定に入らない
     assert fetches.due(usages, at + timedelta(minutes=1)) is False
 
@@ -641,7 +641,7 @@ def test_reset_fetches_past_boundary_fires_once_not_every_loop():
     fetches = ResetFetches()
     assert fetches.next_at(usages) == boundary + RESET_FETCH_DELAY
     assert fetches.due(usages, NOW) is True
-    fetches.mark_fetched(usages, NOW)
+    fetches.mark_result(usages, usages, NOW)
     assert fetches.due(usages, NOW + timedelta(seconds=1)) is False
     assert fetches.next_at(usages) is None
 
@@ -652,7 +652,7 @@ def test_reset_fetches_marks_only_boundaries_already_passed():
     late = NOW + timedelta(minutes=10)
     usages = [_reset_usage("claude", early, late)]
     fetches = ResetFetches()
-    fetches.mark_fetched(usages, NOW + timedelta(minutes=2))
+    fetches.mark_result(usages, usages, NOW + timedelta(minutes=2))
     assert fetches.next_at(usages) == late + RESET_FETCH_DELAY
 
 
@@ -660,7 +660,8 @@ def test_reset_fetches_boundary_moved_forward_is_scheduled_again():
     """リセット時刻が next 側へずれたら、その境界を新しく 1 回だけ予定する。"""
     fetches = ResetFetches()
     first = NOW + timedelta(minutes=5)
-    fetches.mark_fetched([_reset_usage("claude", first)], first + RESET_FETCH_DELAY)
+    before = [_reset_usage("claude", first)]
+    fetches.mark_result(before, before, first + RESET_FETCH_DELAY)
     later = first + timedelta(days=7)
     assert fetches.next_at([_reset_usage("claude", later)]) == later + RESET_FETCH_DELAY
 
@@ -670,9 +671,51 @@ def test_reset_fetches_forgets_oldest_boundaries():
     fetches = ResetFetches(limit=2)
     for minutes in range(3):
         boundary = NOW + timedelta(minutes=minutes)
-        fetches.mark_fetched([_reset_usage("claude", boundary)],
-                             boundary + timedelta(minutes=1))
-    assert len(fetches._done) == 2
-    assert NOW + timedelta(minutes=1) in fetches._done
-    assert NOW + timedelta(minutes=2) in fetches._done
-    assert NOW not in fetches._done
+        usages = [_reset_usage("claude", boundary)]
+        fetches.mark_result(usages, usages, boundary + timedelta(minutes=1))
+    assert len(fetches._state) == 2
+    assert fetches.done_pairs() == [("claude", NOW + timedelta(minutes=1)),
+                                    ("claude", NOW + timedelta(minutes=2))]
+
+
+def test_reset_fetches_same_boundary_completes_per_provider():
+    """同じ境界でも成功した provider だけ完了する (429 の provider は未完のまま)。"""
+    boundary = NOW + timedelta(minutes=5)
+    at = boundary + RESET_FETCH_DELAY
+    before = [_reset_usage("claude", boundary), _reset_usage("codex", boundary)]
+    results = [_reset_usage("claude", boundary),
+               _usage("codex", error="HTTP 429")]
+    fetches = ResetFetches()
+    fetches.mark_result(before, results, at)
+    assert fetches.done_pairs() == [("claude", boundary)]
+    assert fetches.tried_pairs() == [("codex", boundary)]
+    # 失敗した provider のぶんまで取り直し続けない (毎周回の取得にしない)
+    assert fetches.next_at(before) is None
+
+
+def test_reset_fetches_429_skip_keeps_boundary_until_success():
+    """429 バックオフでスキップされても境界は消えず、後の成功で完了する。"""
+    boundary = NOW + timedelta(minutes=5)
+    at = boundary + RESET_FETCH_DELAY
+    before = [_reset_usage("codex", boundary)]
+    fetches = ResetFetches()
+    stale = replace(_reset_usage("codex", boundary), stale_error="HTTP 429")
+    fetches.mark_result(before, [stale], at)
+    assert fetches.done_pairs() == []            # バックオフ中の代役では完了にしない
+    assert fetches.tried_pairs() == [("codex", boundary)]
+    fresh = [_reset_usage("codex", boundary)]
+    fetches.mark_result(before, fresh, at + timedelta(minutes=5))
+    assert fetches.done_pairs() == [("codex", boundary)]   # 後の成功で完了
+    assert fetches.tried_pairs() == []
+
+
+def test_reset_fetches_stale_error_last_good_is_not_complete():
+    """stale_error 付きの last-good は「取得できた実値」ではないので完了にしない。"""
+    boundary = NOW + timedelta(minutes=5)
+    at = boundary + RESET_FETCH_DELAY
+    before = [_reset_usage("claude", boundary)]
+    stale = replace(_reset_usage("claude", boundary), stale_error="HTTP 500")
+    fetches = ResetFetches()
+    fetches.mark_result(before, [stale], at)
+    assert fetches.done_pairs() == []
+    assert fetches.tried_pairs() == [("claude", boundary)]
