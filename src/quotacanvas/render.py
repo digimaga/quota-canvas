@@ -207,6 +207,54 @@ def _sub_status(st):
     """サブ行ではリセット直後を余裕ありとして扱う (文言・色とも)。"""
     return PaceStatus.SPARE if st == PaceStatus.FRESH else st
 
+
+#: 公式 status 源の障害を、サービス名の横に小さく添える印の色。unknown と
+#: operational は印を出さない (render が service_status を見て判断する)。
+_SERVICE_MARK_COLOR = {"degraded": YELLOW, "outage": RED}
+_SERVICE_MARK_TRI = 11        # 三角形の幅 (px)
+_SERVICE_MARK_TEXT_GAP = 4    # 三角形と文言の間
+_SERVICE_MARK_LABEL_GAP = 6   # 印と窓ラベルの最低限の隙間 (px)
+_SERVICE_MARK_FONT = ("w6", 11)
+
+
+def _service_mark(s, provider):
+    # type: (_S, str) -> Optional[tuple]
+    """provider の障害印 (色, 文言) を返す。印を出さない状態なら None。
+
+    前回の成功値のまま (stale) のときは色を淡くする: 値が古いことを、
+    印の形を変えずに示す (状態語は前回取得時のまま)。"""
+    state = s.service_status.get(provider)
+    color = _SERVICE_MARK_COLOR.get(state)
+    if color is None:
+        return None
+    if provider in s.service_status_stale:
+        color = _mix(color, CARD_BG, 0.55)
+    return color, t("render.service_status." + state)
+
+
+def _service_mark_width(s, mark):
+    # type: (_S, Optional[tuple]) -> float
+    """印の全幅 (前の余白を含む)。名前に使える幅を先に詰めるために使う。"""
+    if mark is None:
+        return 0.0
+    _color, label = mark
+    font = F(*_SERVICE_MARK_FONT)
+    return (s.lead_gap(6) + _SERVICE_MARK_TRI + _SERVICE_MARK_TEXT_GAP
+            + s.textlength(label, font=font))
+
+
+def _draw_service_mark(s, x, cy, mark):
+    # type: (_S, float, float, tuple) -> None
+    """サービス名の右に、上向きの小さな三角形と短い文言を状態色で描く。"""
+    color, label = mark
+    tri = _SERVICE_MARK_TRI
+    s.polygon([(x, cy + 5), (x + tri / 2.0, cy - 5), (x + tri, cy + 5)],
+              fill=color)
+    font = F(*_SERVICE_MARK_FONT)
+    s.text((x + tri + _SERVICE_MARK_TEXT_GAP, cy), label, font=font,
+           fill=color, anchor="lm")
+
+
 # ----------------------------------------------------------------- fonts ----
 
 _font_cache = {}  # type: dict
@@ -253,6 +301,8 @@ class _S(object):
         self.percent_colors = True  # % の数字を状態色にするか (render が設定)
         self.sep = None  # 文の区切り。None なら文言の " · " のまま (render が設定)
         self.monitor_only = frozenset()  # 監視のみの provider (render が設定)
+        self.service_status = {}  # 公式 status 源の状態 {provider: state} (render が設定)
+        self.service_status_stale = frozenset()  # 前回値のままの provider (render が設定)
         self.ox = int(offset[0])
         self.oy = int(offset[1])
         self.scale = scale
@@ -1764,12 +1814,21 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
     if stale is not None:
         # 取得失敗中: バッジの真下 (サービス名の行より下) に重ならない位置
         _draw_stale_mark(s, tx1, by1 + 3, stale, cw)
+    # 公式 status 源の障害印はサービス名の右に小さく添える。名前は印の幅を
+    # 先に空けておき、長い名前でもバッジに重ならないようにする。
+    mark = _service_mark(s, win.provider)
+    mark_w = _service_mark_width(s, mark)
     nf, name_shown = _fit_text(s, name, "w7", 20 if narrow else 24,
-                               bx0 - 10 - (tx0 + 20), min_size=13)
-    s.rrect((tx0, (by0 + by1) / 2.0 - 6, tx0 + 12, (by0 + by1) / 2.0 + 6),
+                               max(1.0, bx0 - 10 - (tx0 + 20) - mark_w),
+                               min_size=13)
+    name_cy = (by0 + by1) / 2.0
+    s.rrect((tx0, name_cy - 6, tx0 + 12, name_cy + 6),
             radius=6, fill=theme)
-    s.text((tx0 + 20, (by0 + by1) / 2.0), name_shown, font=nf, fill=TEXT,
+    s.text((tx0 + 20, name_cy), name_shown, font=nf, fill=TEXT,
            anchor="lm")
+    if mark is not None:
+        mark_x = tx0 + 20 + s.textlength(name_shown, font=nf) + s.lead_gap(6)
+        _draw_service_mark(s, mark_x, name_cy, mark)
 
     # -- 2. main window: big number + word + label --------------------------
     pct = _pct(0.0 if gauge == "remaining" else 100.0) \
@@ -2006,16 +2065,24 @@ def _draw_error_card(s, box, g, theme):
     cy = (y0 + y1) / 2.0
     s.rrect((tx0, cy - 22, tx0 + 12, cy - 10), radius=6, fill=theme)
     cw = tx1 - (tx0 + 20)
-    tf, name_shown = _fit_text(s, g["name"], "w7", 22, cw, min_size=13)
+    # quota の取得に失敗したカードでも、公式 status 源で障害が分かっていれば
+    # サービス名の横に印を出す (「取れない」理由が向こう側の障害かもしれない)。
+    mark = _service_mark(s, g.get("provider"))
+    mark_w = _service_mark_width(s, mark)
+    tf, name_shown = _fit_text(s, g["name"], "w7", 22,
+                               max(1.0, cw - mark_w), min_size=13)
     s.text((tx0 + 20, cy - 16), name_shown, font=tf, fill=TEXT, anchor="lm")
+    if mark is not None:
+        _draw_service_mark(s, tx0 + 20 + s.textlength(name_shown, font=tf)
+                           + s.lead_gap(6), cy - 16, mark)
     reason = t("render.error.reason",
                reason=g["error"] or t("render.error.unknown"))
     rf, reason_shown = _fit_text(s, reason, "w4", 17, cw, min_size=12)
     s.text((tx0, cy + 14), reason_shown, font=rf, fill=TEXT_DIM, anchor="lm")
 
 
-def _draw_small_error(s, box, name, error, theme):
-    # type: (_S, Tuple[int, int, int, int], str, Optional[str], tuple) -> None
+def _draw_small_error(s, box, name, error, theme, provider=None):
+    # type: (_S, Tuple[int, int, int, int], str, Optional[str], tuple, Optional[str]) -> None
     x0, y0, x1, y1 = box
     s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=GRAY,
@@ -2024,9 +2091,16 @@ def _draw_small_error(s, box, name, error, theme):
     tx1 = x1 - 16
     cy = (y0 + y1) / 2.0
     s.rrect((tx0, cy - 22, tx0 + 10, cy - 12), radius=5, fill=theme)
-    tf, name_shown = _fit_text(s, name, "w7", 20, tx1 - (tx0 + 18),
+    # 大パネルのエラーカードと同じく、分かっていれば障害印を添える
+    mark = _service_mark(s, provider) if provider else None
+    mark_w = _service_mark_width(s, mark)
+    tf, name_shown = _fit_text(s, name, "w7", 20,
+                               max(1.0, tx1 - (tx0 + 18) - mark_w),
                                min_size=12)
     s.text((tx0 + 18, cy - 17), name_shown, font=tf, fill=TEXT, anchor="lm")
+    if mark is not None:
+        _draw_service_mark(s, tx0 + 18 + s.textlength(name_shown, font=tf)
+                           + s.lead_gap(6), cy - 17, mark)
     reason = t("render.error.reason",
                reason=error or t("render.error.unknown"))
     rf, shown = _fit_text(s, reason, "w4", 15, tx1 - tx0, min_size=10)
@@ -2109,13 +2183,25 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
     name_cy = (by0 + by1) / 2.0
     s.rrect((tx0, name_cy - 5, tx0 + 10, name_cy + 5), radius=5, fill=theme)
     nx = tx0 + 18
-    nf, name_shown = _fit_text(s, name, "w7", 19, cw * 0.55, min_size=12)
+    # 公式 status 源の障害印を名前に添える (狭いので名前の幅を先に詰める)
+    mark = _service_mark(s, win.provider)
+    mark_w = _service_mark_width(s, mark)
+    nf, name_shown = _fit_text(s, name, "w7", 19,
+                               max(1.0, cw * 0.55 - mark_w), min_size=12)
     s.text((nx, name_cy), name_shown, font=nf, fill=TEXT, anchor="lm")
+    name_end = nx + s.textlength(name_shown, font=nf)
+    if mark is not None:
+        mark_x = name_end + s.lead_gap(6)
+        _draw_service_mark(s, mark_x, name_cy, mark)
+        name_end = (mark_x + _SERVICE_MARK_TRI + _SERVICE_MARK_TEXT_GAP
+                    + s.textlength(mark[1], font=F(*_SERVICE_MARK_FONT)))
     if win.label:
-        nx += s.textlength(name_shown, font=nf)
+        # 印と窓ラベルのあいだに最低限の隙間を空ける (詰まって見えないように)。
+        # 区切りの形 (「 · 」/「／」) に左右されない固定値にする。
+        label_x = name_end + (_SERVICE_MARK_LABEL_GAP if mark is not None else 0.0)
         lf, shown = _fit_text(s, " · " + win.label, "w5", 14,
-                              bx0 - 10 - nx, min_size=10)
-        s.text((nx, name_cy), shown, font=lf, fill=TEXT_FAINT, anchor="lm")
+                              max(1.0, bx0 - 10 - label_x), min_size=10)
+        s.text((label_x, name_cy), shown, font=lf, fill=TEXT_FAINT, anchor="lm")
 
     reset_span = _fmt_span(win.resets_at - now) if win.resets_at is not None \
         else None
@@ -2433,10 +2519,41 @@ def _draw_large_column(s, box, p, colors, gauge, now):
                        windows=[wp for _pu, wp in p["g"]["usable"]])
 
 
+def _service_states(value):
+    # type: (Optional[object]) -> tuple
+    """render に渡された service_status を ({provider: state}, stale の集合) にする。
+
+    service_status.build_status が書く [{provider, state, ...}] のリストと、
+    手で渡す {provider: state} / {provider: {"state": state}} の両方を受ける。
+    stale=True の provider は印を淡くして、前回値のままであることを示す。"""
+    states: dict = {}
+    stale: set = set()
+    if isinstance(value, dict):
+        for provider, state in value.items():
+            if isinstance(state, dict):
+                if state.get("stale") is True:
+                    stale.add(provider)
+                state = state.get("state")
+            if isinstance(provider, str) and isinstance(state, str):
+                states[provider] = state
+        return states, frozenset(stale)
+    for entry in value or ():
+        if not isinstance(entry, dict):
+            continue
+        provider, state = entry.get("provider"), entry.get("state")
+        if not (isinstance(provider, str) and isinstance(state, str)):
+            continue
+        states[provider] = state
+        if entry.get("stale") is True:
+            stale.add(provider)
+    return states, frozenset(stale)
+
+
 def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
            layout=None, recommendation=None, percent_colors=True,
-           separator=None, scale=1.0, week_start="sunday", monitor_only=None):
-    # type: (Sequence[Tuple[ProviderUsage, Optional[Pace]]], datetime, Tuple[int, int], str, Optional[dict], Optional[Sequence[PanelSpec]], Optional[str], bool, Optional[str], float, str, Optional[Sequence[str]]) -> Image.Image
+           separator=None, scale=1.0, week_start="sunday", monitor_only=None,
+           service_status=None):
+    # type: (Sequence[Tuple[ProviderUsage, Optional[Pace]]], datetime, Tuple[int, int], str, Optional[dict], Optional[Sequence[PanelSpec]], Optional[str], bool, Optional[str], float, str, Optional[Sequence[str]], Optional[object]) -> Image.Image
     """Render the 1920x462 canvas. `cards` are (provider, pace) pairs in
     display order; pace=None marks a provider whose fetch failed.
     gauge: "remaining" (fill = what is left, default) or "used"
@@ -2454,6 +2571,10 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
     monitor_only: 振り分けで監視のみにした provider 名。そのカードは状態語
     (余裕あり・ペース超過など) の代わりに「監視のみ」を専用色 (MONITOR) で出し、
     % の数字も状態色にしない (緑・赤で「使える / 使えない」と誤解させない)。
+    service_status: 公式 status 源の状態 ([{provider, state, ...}] または
+    {provider: state})。degraded / outage の provider のカードには、サービス名
+    の横に小さな障害印を添える (unknown / operational は印なし。カードは増やさない)。
+    stale=True の provider は前回値のままなので、印を淡くして古さを示す。
     group_columns() で
     最大 MAX_COLUMNS 列に組み立て、全列を等分幅で描く。large 列は大パネル 1 枚、
     small 列は上下 2 段の小パネル。main="" や解決できない id の small 段は
@@ -2468,6 +2589,7 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
     s.percent_colors = percent_colors
     s.sep = separator
     s.monitor_only = frozenset(monitor_only or ())
+    s.service_status, s.service_status_stale = _service_states(service_status)
     _draw_header(s, now, recommendation)
     cols = _layout_columns(cards,
                            auto_layout(cards) if layout is None else layout)
@@ -2509,7 +2631,7 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
                 _draw_local_card(s, sbox, p["g"], theme)
             elif p["main"] is None:
                 _draw_small_error(s, sbox, p["g"]["name"], p["g"]["error"],
-                                  theme)
+                                  theme, provider=p["g"]["provider"])
             else:
                 _draw_small_panel(s, sbox, p["g"]["name"], p["main"], now,
                                   gauge, theme, stale=p["g"].get("stale"),

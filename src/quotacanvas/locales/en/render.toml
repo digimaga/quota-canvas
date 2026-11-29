@@ -83,6 +83,12 @@ head = "Reset credits ×{n} ({tz})"
 text = "Fetch failed"
 at = "Fetch failed · {hh:02d}:{mm:02d}"
 
+[service_status]
+# Small mark next to the service name while an official status source reports
+# an incident. Nothing is drawn for unknown / operational (render decides).
+degraded = "Issues"
+outage = "Outage"
+
 [local]
 # Local LLM server slots card ([providers.local.<name>]).
 free_word = "left"

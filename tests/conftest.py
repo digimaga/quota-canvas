@@ -1,3 +1,5 @@
+import urllib.error
+
 import pytest
 
 
@@ -176,3 +178,18 @@ def _no_real_app_state(tmp_path, monkeypatch):
                         tmp_path / "app-state.json")
     monkeypatch.setattr(app_watchdog, "RELAUNCH_MARK_PATH",
                         tmp_path / "app-relaunch-at")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_service_status(monkeypatch):
+    """公式 status 源へ実ネットワークで取りに行かせない。
+
+    run ループはサービス障害をバックグラウンド取得するが、テストでは HTTP の
+    入口を塞ぎ、既定で「取得できなかった」(unknown) として扱わせる。
+    status 源を試すテストは、自分で service_status._open を差し替える。"""
+    from quotacanvas import service_status
+
+    def blocked(request, timeout):
+        raise urllib.error.URLError(OSError("network disabled in tests"))
+
+    monkeypatch.setattr(service_status, "_open", blocked)

@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from PIL import Image
 
 from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, history_export, keychain, macpower, providers
+from . import service_status
 from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
 from .config import (
     DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, apply_config_changes, brightness_for, config_from_dict,
@@ -520,11 +521,13 @@ def _output(img, screen, out: Optional[Path]) -> object:
 
 def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage],
                      now: datetime, img, layout=None, recommendation=None,
-                     all_windows: Optional[List[Card]] = None, offset=(0, 0)) -> None:
+                     all_windows: Optional[List[Card]] = None, offset=(0, 0),
+                     service_status: Optional[List[Dict[str, Any]]] = None) -> None:
     """status.json と frame.png を書く (app 連携用、docs/app-contract.md)。
     書けなくても run は止めない。layout は render に渡した配置 (None = 自動配置)、
     recommendation は recommend.recommend の返り値 (None = 推奨なし)、
-    all_windows は表示フィルタ前の全窓 (status.json の "windows" の材料)。"""
+    all_windows は表示フィルタ前の全窓 (status.json の "windows" の材料)。
+    service_status は公式 status 源の状態 (情報提供のみ、None ならキー省略)。"""
     burn = None
     off = None
     previous = None
@@ -549,7 +552,8 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
     try:
         write_status(build_status(cfg, cards, usages, now, layout=layout,
                                   recommendation=recommendation, all_windows=all_windows,
-                                  burn=burn, previous=previous, off=off))
+                                  burn=burn, previous=previous, off=off,
+                                  service_status=service_status))
     except Exception as exc:  # noqa: BLE001 - 値の異常 (NaN 等) でも常駐は止めない
         log.warning("status.json を書けません: %s", exc)
     if img is not None:
@@ -562,7 +566,7 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
                 desktop_frame.update(lambda scale: _render_frame(
                     cards, now, cfg, layout,
                     recommendation=recommendation.text if recommendation else None,
-                    offset=offset, scale=scale))
+                    offset=offset, scale=scale, service_status=service_status))
             except Exception as exc:
                 log.warning("desktop.png を更新できません: %s", exc)
 
@@ -580,10 +584,12 @@ def _monitor_providers(cfg: Config) -> frozenset:
 
 
 def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
-                  recommendation: Optional[str] = None, offset=(0, 0), scale=1.0):
+                  recommendation: Optional[str] = None, offset=(0, 0), scale=1.0,
+                  service_status: Optional[List[Dict[str, Any]]] = None):
     """1 フレームを描く。recommendation はヘッダに描く推奨 1 行 (F1)。
     cards が空でも配置にカレンダーパネルがあれば通常描画する
-    (カレンダーは窓データを必要としない)。"""
+    (カレンダーは窓データを必要としない)。service_status は公式 status 源の
+    状態で、該当カードに小さな障害印を添える (情報提供のみ)。"""
     if not cards and not (layout
                           and any(p.main == "calendar" for p in layout)):
         return render_error(t("cli.no_usage"), now, scale=scale)
@@ -593,7 +599,8 @@ def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
                   percent_colors=cfg.display.percent_colors,
                   separator=cfg.display.separator or default_separator(),
                   week_start=cfg.display.week_start, scale=scale,
-                  monitor_only=_monitor_providers(cfg))
+                  monitor_only=_monitor_providers(cfg),
+                  service_status=service_status)
 
 
 def _render_layout(cfg: Config, cards: Optional[List[Card]] = None):
@@ -1979,6 +1986,13 @@ def main(argv=None) -> int:
     last_local_fetch: Optional[float] = None  # 最後にローカル枠だけを取り直した monotonic 時刻
     deferred_fetch: Optional[float] = None  # 延期した反映要求で取り直す monotonic 時刻
     reset_fetches = ResetFetches()  # リセット境界ごとの追加取得の予定 (1 回だけ)
+    # 公式 status 源 (Claude / Codex / Gemini) の障害情報。利用量の取得とは
+    # 別の間隔 (service_status.STATUS_INTERVAL = 30 分、失敗時は 5 分) で
+    # バックグラウンド取得し、描画・status.json には情報として添えるだけ
+    # (routing / gate の判定は変えない)。[service_status].enabled = false なら
+    # 取得も表示もしない。
+    status_monitor: Optional[service_status.ServiceStatusMonitor] = \
+        service_status.ServiceStatusMonitor() if cfg.service_status.enabled else None
     wake = ""  # 前回の待ちを打ち切った理由 ("refresh" / "config" / "display" / "" = 満了)
     started = time.monotonic()
 
@@ -2088,6 +2102,17 @@ def main(argv=None) -> int:
             system_asleep or macpower.display_asleep())
         if requested and sleeping and deferred_fetch is None:
             deferred_fetch = mono  # 眠っていて取れなかった要求は、起きた周回で取り直す
+        # [service_status] を無効にした設定に切り替わったら取得も止める。
+        if not cfg.service_status.enabled:
+            status_monitor = None
+        elif status_monitor is None:
+            status_monitor = service_status.ServiceStatusMonitor()
+        if not sleeping and status_monitor is not None:
+            # 公式 status 源は利用量とは別の間隔でバックグラウンド取得する
+            # (HTTP 待ちで描画を止めない。眠っている間は取りに行かない)。
+            status_monitor.poll(now)
+        service_entries = status_monitor.entries() \
+            if status_monitor is not None else None
         fetched = False
         if (due or requested) and not sleeping:
             # 取得前の usages (この取得で確かめたはずの境界) を控えておき、
@@ -2146,7 +2171,8 @@ def main(argv=None) -> int:
             if cfg.display.paused:
                 # 一時停止中: 画面には何も送らず status.json だけ更新する (frame.png はそのまま)
                 _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
-                                 recommendation=rec, all_windows=windows_all)
+                                 recommendation=rec, all_windows=windows_all,
+                                 service_status=service_entries)
             elif sleeping:
                 # Mac が眠っている: 黒 1 枚と明るさ 0 を送ってからは黙る
                 # (frame.png はそのまま、status.json は更新し続ける)
@@ -2154,14 +2180,15 @@ def main(argv=None) -> int:
                     if not guard.dimmed:
                         guard.dimmed = _sleep_screen(screen)
                 _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
-                                 recommendation=rec, all_windows=windows_all)
+                                 recommendation=rec, all_windows=windows_all,
+                                 service_status=service_entries)
             else:
                 # ロックは USB 操作 (_open_screen / 明るさ / 送画) の短い区間だけで
                 # 使う。render と status.json への書き込みはロックの外で行う。
                 shift = SHIFTS[int((time.monotonic() - started) // SHIFT_EVERY.total_seconds()) % len(SHIFTS)]
                 img = _render_frame(cards, now, cfg, layout,
                                     recommendation=rec.text if rec else None,
-                                    offset=shift)
+                                    offset=shift, service_status=service_entries)
                 sent = img
                 with guard.lock:
                     # ロックを取る直前に眠り始めたかもしれない: もう一度取り直して
@@ -2189,7 +2216,8 @@ def main(argv=None) -> int:
                         screen = sent_to
                 # 送ったフレームだけ frame.png に書く (黒で消したときはそのまま)
                 _write_app_files(cfg, cards, visible_usages, now, sent, layout=layout,
-                                 recommendation=rec, all_windows=windows_all, offset=shift)
+                                 recommendation=rec, all_windows=windows_all, offset=shift,
+                                 service_status=service_entries)
             next_draw = time.monotonic() + redraw
         # 待ち時間を 1 秒刻みに分け、設定変更・反映要求・スリープ状態の変化を監視する。
         # 次の描画期限・次のローカル取得時刻・延期した取り直しの最も早いものまで待つ

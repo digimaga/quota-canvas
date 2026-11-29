@@ -285,6 +285,17 @@ class Providers:
 
 
 @dataclass
+class ServiceStatus:
+    """[service_status]: 公式 status 源 (Claude / Codex / Gemini) の障害情報。
+
+    情報提供だけで、routing / gate の判定には使わない。enabled = false で
+    取得も表示もしない (status.json に "service_status" を書かない)。
+    """
+
+    enabled: bool = True
+
+
+@dataclass
 class Config:
     display: Display = field(default_factory=Display)
     layout: Layout = field(default_factory=Layout)
@@ -293,6 +304,7 @@ class Config:
     history: HistorySettings = field(default_factory=HistorySettings)
     providers: Providers = field(default_factory=Providers)
     routing: Routing = field(default_factory=Routing)
+    service_status: ServiceStatus = field(default_factory=ServiceStatus)
     path: Optional[Path] = None  # 読み込んだ（読もうとした）設定ファイル
     _state: Optional[Tuple[int, int]] = field(default=None, repr=False, compare=False)
 
@@ -414,7 +426,8 @@ def _build(data: Dict[str, Any], path: Path,
            state: Optional[Tuple[int, int]] = None) -> Config:
     cfg = Config(path=path, _state=state)
     for key in data:
-        if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing"):
+        if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing",
+                       "service_status"):
             _unknown(path, key)
 
     display = data.get("display")
@@ -493,6 +506,16 @@ def _build(data: Dict[str, Any], path: Path,
                     value, "history.retention_days", path, 1, RETENTION_DAYS_MAX)
             else:
                 _unknown(path, "history." + key)
+
+    service_status = data.get("service_status")
+    if service_status is not None:
+        _need_table(service_status, "service_status", path)
+        for key, value in service_status.items():
+            if key == "enabled":
+                cfg.service_status.enabled = _bool(
+                    value, "service_status.enabled", path)
+            else:
+                _unknown(path, "service_status." + key)
 
     providers = data.get("providers")
     if providers is not None:
@@ -1150,6 +1173,12 @@ def format_toml(cfg: Config) -> str:
         "# 使用率のサンプル (history.jsonl) を残す日数。長くすると週次・月次の",
         "# 傾向を見られます。短くすると次の整理で古い行が消えます。",
         "retention_days = %s" % _fmt_float(cfg.history.retention_days),
+
+        "[service_status]",
+        "# 公式 status 源（Claude / Codex / Gemini）の障害情報を画面と status.json に",
+        "# 添えます。情報提供だけで、routing / gate の判定には使いません。",
+        "# false にすると取得も表示もしません（status.json に service_status を書きません）。",
+        "enabled = %s" % ("true" if cfg.service_status.enabled else "false"),
         "",
         "[pacing]",
         "early_tolerance = %r" % cfg.pacing.early_tolerance,
@@ -1368,6 +1397,8 @@ def config_to_dict(cfg: Config) -> Dict[str, Any]:
         },
         "poll": {"interval": cfg.poll.interval, "redraw": cfg.poll.redraw},
         "history": {"retention_days": cfg.history.retention_days},
+
+        "service_status": {"enabled": cfg.service_status.enabled},
         "pacing": pacing,
         "providers": {
             name: _provider_entry(cfg, name) for name in PROVIDERS

@@ -14,6 +14,7 @@ Embedded in the desktop like wallpaper — your icons stay on top, and windows c
 - View recommendations, quota cards, and Codex reset credits in the menu bar.
 - Receive notifications about quota status.
 - See usage pace, projected exhaustion, and history.
+- Show an incident from the official status page (Claude, OpenAI/Codex, Gemini) as a small mark beside the service name — informational only, so routing and recommendations never change because of it.
 - Place a calendar panel in the manual layout (dots on reset days of windows ≥ 1 day; week starts Sunday or Monday).
 - Show a second thin bar in small two-row panels; the layout settings choose per panel whether it appears and which window it shows (auto picks a shorter window, or the shortest window of a day or more — such as weekly — when the main window is under a day). On by default for OpenCode Go, OpenDesign Go, Gemini and Devin; when it shows a longer window in a worse state, the card badge follows that window.
 - Route AI workers using quota and pace information with Claude Code / Codex plugins (advanced).
@@ -133,6 +134,8 @@ The config file is `~/.config/quota-canvas/config.toml`; see [config.example.tom
 - `display.windows` selects and orders windows; `display.brightness` / `display.night` control brightness and night dimming; `display.paused` pauses the screen. `display.sleep_with_mac` (default true) turns the screen off and restores it with the Mac; usage is not fetched while asleep. `display.gauge` is `"remaining"` or `"used"`.
 - `poll` controls fetch and redraw intervals; `pacing` controls pace thresholds. `pacing.sleep` can judge pace using waking hours, and `pacing.sleep.advice = "bedtime"` shows time until bedtime in the advice.
 - `history.retention_days` is how many days of usage history (`history.jsonl`) to keep (1–366, default 35). A longer period shows weekly and monthly trends; a shorter one drops old rows at the next prune. Raising it never rewrites the existing history.
+
+- `service_status` (default `enabled = true`) adds incidents from the official status pages (Claude, OpenAI/Codex, Gemini) to the panel as a small mark beside the service name, and to `status.json` as `service_status`. It is informational only — routing, recommendations and `gate` never change because of it. Sources are read without credentials at most every 30 minutes (5 minutes after a failure); a value that cannot be refreshed for 2 hours becomes `unknown` and the mark disappears.
 - `providers.*.enabled` / `providers.*.windows` enable services and select their windows; an empty `[]` means all windows. `--only` / `--interval` / `--redraw` override the config, and `--config PATH` selects another config file.
 
 See [docs/app-contract.md](docs/app-contract.md) for menu bar app integration. On every redraw, `run` atomically writes `status.json` and `frame.png` under `~/Library/Application Support/quota-canvas/`. While `display.paused = true`, it sends nothing to the screen and updates only `status.json`. The app controls the engine via `detect --json` / `config --json` / `config --set-json` / `set-key` / `refresh`.

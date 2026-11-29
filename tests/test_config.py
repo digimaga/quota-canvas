@@ -13,6 +13,7 @@ import pytest
 
 from quotacanvas import cli, providers
 from quotacanvas.config import (
+    Config,
     ConfigError,
     Night,
     brightness_for,
@@ -518,9 +519,29 @@ def test_format_toml_defaults_are_valid_toml(tmp_path):
     assert "night" not in parsed["display"]  # 未設定なら夜間減光は無効のまま
     assert "layout" not in parsed  # 未設定なら配置セクションはコメントだけ
     assert parsed["poll"] == {"interval": 900, "redraw": 60}
+    assert parsed["service_status"] == {"enabled": True}  # 既定で有効
     assert parsed["pacing"]["early_tolerance"] == 10
     assert parsed["pacing"]["end_tolerance"] == 2
     assert parsed["providers"]["glm"]["windows"] == []
+
+
+def test_service_status_enabled_roundtrips(tmp_path):
+    # [service_status] enabled は config.toml → Config → TOML → config JSON の
+    # どれでも同じ値で往復する (既定 true)。
+    p = write_cfg(tmp_path, "[service_status]\nenabled = false\n")
+    cfg = load_config(p)
+    assert cfg.service_status.enabled is False
+    parsed = tomllib.loads(format_toml(cfg))
+    assert parsed["service_status"] == {"enabled": False}
+    assert config_to_dict(cfg)["service_status"] == {"enabled": False}
+    assert config_from_dict({"service_status": {"enabled": False}}
+                            ).service_status.enabled is False
+    assert Config().service_status.enabled is True
+
+
+def test_service_status_rejects_non_bool_enabled(tmp_path):
+    with pytest.raises(ConfigError):
+        load_config(write_cfg(tmp_path, '[service_status]\nenabled = "yes"\n'))
 
 
 def test_format_toml_layout_and_colors_roundtrip(tmp_path):

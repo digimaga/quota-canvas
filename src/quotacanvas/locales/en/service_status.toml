@@ -1,0 +1,7 @@
+# Service health from official status sources (status.json "service_status").
+# External site text is never echoed; each state has a fixed short message.
+[state]
+operational = "Operational per official status"
+degraded = "Issues reported on official status"
+outage = "Outage reported on official status"
+unknown = "Official status unavailable"

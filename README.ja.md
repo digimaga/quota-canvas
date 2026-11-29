@@ -14,6 +14,7 @@ Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / OpenCode G
 - メニューバーで推薦、利用枠のカード、Codex のリセット権を確認できる。
 - 利用枠の状態を通知する。
 - 利用ペース、枯渇予測、履歴を表示する。
+- 公式 status ページ（Claude / OpenAI(Codex) / Gemini）の障害を、サービス名の横の小さな印で知らせる。情報提供だけで、振り分けや推薦の判定は変えない。
 - 手動配置にカレンダーパネル（≥ 1 日の窓のリセット日に印、週の始まりは日曜 / 月曜から選択）を置ける。
 - 2 段の小パネルに 2 本目の細いバーを出せる。レイアウト設定でパネルごとに表示の有無と窓を選べる（自動はメインより短い窓を選び、メインが 1 日未満なら最短の 1 日以上の窓＝週間など）。既定では OpenCode Go・OpenDesign Go・Gemini・Devin で表示。2 本目に長い窓を出していてその方が状態が悪いときは、カードのバッジもそちらに合わせる。
 - Claude Code / Codex プラグインで、残量とペースに基づく AI ワーカーの振り分けを支援する（上級者向け）。
@@ -133,6 +134,8 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 - `display.windows` は表示する窓の選択・順序、`display.brightness` / `display.night` は明るさと夜間減光、`display.paused` は一時停止。`display.sleep_with_mac`（既定 true）は Mac のスリープに合わせて画面を消灯・復帰し、スリープ中は取得しない。`display.gauge` は `"remaining"`（残量）または `"used"`（使用量）。
 - `poll` は取得・再描画間隔、`pacing` はペース判定の閾値。`pacing.sleep` で睡眠帯を除いた起きている時間を基準にでき、`pacing.sleep.advice = "bedtime"` ならアドバイスの残り時間を寝るまでで表示する。
 - `history.retention_days` は使用率の履歴（`history.jsonl`）を残す日数（1〜366、既定 35）。長くすると週次・月次の傾向を見られ、短くすると次の整理で古い行が消える。延ばしても既存の履歴は書き換えない。
+
+- `service_status`（既定 `enabled = true`）は公式 status ページ（Claude / OpenAI(Codex) / Gemini）の障害情報を、画面のサービス名の横の小さな印と `status.json` の `service_status` に添える。情報提供だけで、振り分け・推奨・`gate` の判定は変えない。認証なしで 30 分に 1 回まで読む（失敗したときは 5 分後に再試行）。2 時間更新できない値は `unknown` にして印を消す。
 - `providers.*.enabled` / `providers.*.windows` でプロバイダの有効・無効と表示する窓を指定する。窓が空の `[]` なら全部。`--only` / `--interval` / `--redraw` は設定ファイルより優先し、`--config PATH` で設定の場所を変えられる。
 
 メニューバーアプリとの連携は [docs/app-contract.md](docs/app-contract.md) を参照。`run` は再描画のたびに `~/Library/Application Support/quota-canvas/` へ `status.json` と `frame.png` を原子的に書く。`display.paused = true` の間は画面に送らず、`status.json` だけを更新する。アプリは `detect --json` / `config --json` / `config --set-json` / `set-key` / `refresh` でエンジンを操作する。

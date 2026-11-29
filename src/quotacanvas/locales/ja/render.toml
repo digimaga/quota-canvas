@@ -84,6 +84,12 @@ head = "リセット権 {n}回（{tz}）"
 text = "取得失敗中"
 at = "取得失敗中 {hh:02d}:{mm:02d} 時点"
 
+[service_status]
+# 公式 status 源が障害を報告しているときに、サービス名の横へ小さく添える印。
+# unknown / operational のときは何も出さない (render が判断する)。
+degraded = "障害あり"
+outage = "大規模障害"
+
 [local]
 # ローカル LLM サーバー ([providers.local.<名前>]) の並列枠カードの文言。
 free_word = "残り"

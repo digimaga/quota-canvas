@@ -269,6 +269,44 @@ def _provider_fetches(usages: Sequence[ProviderUsage]) -> Dict[str, dict]:
         }
     return out
 
+#: status.json の service_status に載せる状態 (service_status.STATES と同じ)。
+_SERVICE_STATES = frozenset({"operational", "degraded", "outage", "unknown"})
+
+
+def _service_status_payload(entries: Optional[Sequence[Any]]
+                            ) -> Optional[List[Dict[str, Any]]]:
+    """status.json の "service_status": 公式 status 源の状態 (情報提供だけ)。
+
+    service_status.ServiceStatusMonitor.entries() のリストを受ける。形の
+    壊れた要素は捨て、summary / source / error は長さを切ってそのまま書く
+    (外部文は service_status 側で固定文言に正規化済み)。無ければ None。"""
+    if not entries:
+        return None
+    out: List[Dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        provider = entry.get("provider")
+        state = entry.get("state")
+        if not isinstance(provider, str) or not provider \
+                or state not in _SERVICE_STATES:
+            continue
+        item: Dict[str, Any] = {
+            "provider": provider,
+            "state": state,
+            "summary": str(entry.get("summary") or "")[:120],
+            "updated_at": entry.get("updated_at")
+            if isinstance(entry.get("updated_at"), str) else None,
+            "source": str(entry.get("source") or "")[:300],
+        }
+        if entry.get("stale") is True:
+            item["stale"] = True
+        error = entry.get("error")
+        if isinstance(error, str) and error:
+            item["error"] = error[:80]
+        out.append(item)
+    return out or None
+
 
 def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace]]],
                  usages: Sequence[ProviderUsage], now: datetime,
@@ -276,7 +314,8 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
                  recommendation: Optional[Any] = None,
                  all_windows: Optional[Sequence[Tuple[ProviderUsage, Optional[Pace]]]] = None,
                  burn: Optional[Dict[str, datetime]] = None,
-                 previous: Optional[dict] = None, off: Optional[set] = None) -> Dict[str, Any]:
+                 previous: Optional[dict] = None, off: Optional[set] = None,
+                 service_status: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
     """status.json 1 件ぶんの dict を作る。cards は cli.build_cards の返り値。
 
     layout は render に渡した PanelSpec のリスト (None = 自動配置)。
@@ -285,6 +324,8 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
     None のときは cards から作る。burn は gate の使い切りモード
     ({ワーカー名: 期限}) で、[routing].enabled のとき status.json の
     "routing" の評価に使う。off は監視のみのワーカー名の集合。
+    service_status は公式 status 源の状態 (None / 空ならキーごと省略)。
+    quota の取得失敗 (errors) とは別の情報で、判定には使わない。
     """
     # routing 無効でも、自動で監視のみの provider (Muse) は off=None で拾える
     monitor = off_providers(cfg.routing, off if cfg.routing.enabled else None)
@@ -338,6 +379,10 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
     rec_payload = _recommendation_payload(recommendation)
     if rec_payload is not None:
         payload["recommendation"] = rec_payload
+    service_entries = _service_status_payload(service_status)
+    if service_entries is not None:
+        # 公式 status 源の状態。quota の取得失敗 (errors) とは別で、判定には使わない
+        payload["service_status"] = service_entries
     if cfg.routing.enabled:
         # アプリ用に判定結果も添える。CLI (routing line|check) はこの値を
         # 信用せず、読むたびに windows から evaluate し直す (burn の期限切れ・

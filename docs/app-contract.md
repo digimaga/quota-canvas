@@ -47,6 +47,14 @@ The app finds the CLI at the path stored in its settings (default
   ],
   "errors": [ { "provider": "glm", "name": "GLM", "error": "HTTP 401" },
               { "provider": "local:myserver", "name": "My Server", "error": "network error" } ],
+  "service_status": [
+    { "provider": "claude", "state": "degraded",
+      "summary": "公式statusで障害を報告中", "updated_at": "2026-10-24T21:30:00+09:00",
+      "source": "https://status.claude.com/api/v2/status.json" },
+    { "provider": "codex", "state": "operational",
+      "summary": "公式statusで正常稼働", "updated_at": "2026-10-24T21:30:00+09:00",
+      "source": "https://status.openai.com/proxy/status.openai.com" }
+  ],
   "windows": [
     { "id": "codex:weekly", "provider": "codex", "key": "weekly", "part_of": null,
       "used": 80.0, "remaining": 20.0, "status": "over", "length": 604800.0,
@@ -159,6 +167,25 @@ The app finds the CLI at the path stored in its settings (default
   hours.
 
 - `balances` — top-level array of `{provider, name, currency, amount, label, text, fetched_at, stale_error}`. Amounts are display-only and do not affect routing or pacing. `label` is the optional display prefix (for example, usage or remaining limit); when absent, display the localized "Balance" prefix; `text` (optional, may be absent in old files) is a free-form display string shown after the label instead of a currency amount (e.g. `追加のトークン 残り 70%` — use it when `currency` is not a real currency); `stale_error` marks last-good data after a fetch failure, and `fetched_at` is the original successful fetch time. Empty when no balances are available.
+
+- `service_status` — optional top-level; present while `[service_status] enabled = true`
+  (the default) and at least one official status page has been read. One entry per
+  provider, in a fixed order: `{provider, state, summary, updated_at, source}` —
+  `state` is `operational` / `degraded` / `outage` / `unknown`, `summary` is a fixed
+  short text in the display language (never the status page's own wording), `source`
+  is the URL actually read, `updated_at` is when the engine fetched it (`null` when
+  unknown). `stale: true` plus `error` (a short reason such as `HTTP 429`, `timeout`,
+  `network error`) appear while the engine keeps showing the last good value after a
+  failed fetch; after 2 hours without a successful fetch the entry becomes
+  `state: "unknown"`, `updated_at: null`, `error: "stale"`. This is information only:
+  it never changes `errors`, routing verdicts, recommendations or `quota-canvas gate`.
+  On the panel a `degraded` / `outage` provider gets a small triangle and short label
+  next to the service name (dimmed while stale); nothing is drawn for `unknown` /
+  `operational`. OpenAI's incident.io feed is narrowed to the Codex / APIs groups (and
+  components named Codex), so an outage of e.g. Ads Platform or FedRAMP does not mark
+  the Codex card; when the feed no longer has those groups the engine falls back to the
+  page-level `api/v2/status.json` indicator. The engine reads each source at most every
+  30 minutes (5 minutes after a failure), without credentials or cookies.
 
 - `reset_credits` — optional; present only when at least one service reports unused
   "rate-limit reset credits" (the right to instantly reset the weekly window, Codex).
@@ -647,6 +674,7 @@ the login expired (`cmd login` again).
 | `display.brightness` | 0–100 | 表示: slider |
 | `display.night` | `{start, end, brightness}` or absent | 表示: 夜間は暗くする toggle + times + slider |
 | `display.sleep_with_mac` | bool, default `true` | — (engine only; UI なし). Mac がスリープしたら黒 1 枚 + 明るさ 0 で画面を消灯し、復帰したら明るさと表示を戻す |
+| `service_status.enabled` | bool（既定 `true`） | — (engine only; UI なし。`config.toml` に直接書く)。公式 status 源（Claude / OpenAI(Codex) / Gemini）の障害情報を画面のサービス名の横の小さな印と status.json の `service_status` に添える（情報提供だけ。routing / gate の判定は変えない）。`false` で取得も表示もしない。30 分ごと、失敗時は 5 分後に取り直す |
 | `layout.panels` | array of `{main, subs, size}`, `[]` = auto placement | 表示: 配置エディタ (placement). `main` = window id (`"claude:weekly"`) or provider id (`"gemini"`, engine picks the service's best window / shows a balance-only or error slot) or `"calendar"`（今日の属する月のカレンダーパネル。small/large とも可・サブなし（`subs` は無視）、印は ≥ 1 日の窓のリセット日、週の始まりは `display.week_start`）or `"local:<name>"`（ローカル LLM サーバー 1 枚、small/large とも可・サブなし）or `""` (small のみ可: その段は空き枠になり位置を保つ); `subs` = sub window ids (large panels only, ≤ 3). キー省略または `null` = 自動（主枠と同じサービスの残りの窓、最大 3、ほかのパネルで使った窓は除く。small パネルとローカル・カレンダーはサブなし）、`[]` = 明示的にサブなし。status.json の `layout[].subs` は解決後の配列; `size` = `"large"` \| `"small"`; optional `second_bar` (bool, small only; key absent or `null` = auto: shown for OpenCode Go / OpenDesign Go / Gemini / Devin, `true` = show, `false` = hide) draws a second thin bar for the service's shorter window (5h / daily) under the small panel. status.json `layout[]` carries `second_bar` only when it is set explicitly. Columns are assembled in panel order — 1 `large` or 2 consecutive `small`s per column, at most 5 columns (all-small = up to 10 panels); the engine rejects more with `config --set-json`. status.json の `layout[]` は同じ順序なので、同じ規則 (`render.group_columns`) で列構成を復元できる |
 | `providers.<p>.enabled` | bool | サービス: toggle per detected service |
 | `providers.claude.token_refresh` | `"cli"` \| `"exec"` \| `"off"`, default `"cli"` | Claude の OAuth トークンの自動更新（`run` のあいだだけ動作し、通常は 30 分に 1 回まで。更新されずに終わったときだけ短い再試行をし、成功したら反映要求を出して 1 秒以内に取り直す）。`"cli"` = 期限切れ間近 / HTTP 401/403 で `claude` の対話画面を PTY で短く開き `/status` を送る（終了時には Escape と `/exit` も送る）。モデルへは質問せず利用枠を使わない。PTY を使えない・画面が信頼などの確認を求める・入力欄を確認できないときは、Enter で許可せず閉じて更新失敗にする（`claude -p` には切り替えない。ただし `/status` 送信後に `expiresAt` が進んでいれば成功）。`"exec"` = 明示したときだけ従来の `claude -p` を軽く 1 回実行し、利用枠をわずかに使う。`"off"` = 自動更新しない（401/403 は「トークン期限切れ（claude を一度起動してください）」のエラー表示） |

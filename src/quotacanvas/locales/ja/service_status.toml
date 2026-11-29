@@ -1,0 +1,7 @@
+# 公式 status 源から取ったサービス障害の状態 (status.json の service_status)。
+# 外部サイトの文はそのまま出さず、状態ごとの固定文言を出す。
+[state]
+operational = "公式statusで正常稼働"
+degraded = "公式statusで障害を報告中"
+outage = "公式statusで大規模障害"
+unknown = "公式statusの状態を確認できません"

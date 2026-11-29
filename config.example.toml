@@ -86,6 +86,13 @@ redraw = 60
 # `quota-canvas summary --days N` で窓ごとの傾向を読めます（どちらも取得はしない）。
 retention_days = 35
 
+[service_status]
+# 公式 status 源（Claude / Codex / Gemini）の障害情報を、画面のサービス名の横の
+# 小さな印と status.json の "service_status" に添えます（情報提供だけ。routing /
+# gate の判定は変えません）。30 分ごと、失敗したときは 5 分後に取り直します。
+# false にすると取得も表示もしません。
+enabled = true
+
 [pacing]
 # 予測使い残しの許容幅 (percentage points)。残りの起きている時間の割合に応じて補間。
 # end_tolerance は early_tolerance 以下。旧 tight / on_track は読み込むが判定には使わない。
