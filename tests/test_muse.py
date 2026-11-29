@@ -291,9 +291,12 @@ def test_resolve_action_id_second_level(monkeypatch):
     })
     assert muse._resolve_action_id() == ACTION_ID
     urls = [c[0] for c in calls["get"]]
-    assert urls == [
+    # ページ → app.js の順。遅延 chunk は同じバッチで並列に取るので順不同。
+    assert urls[:2] == [
         muse.MUSE_PAGE_URL,
         "https://muse.ai/_next/static/chunks/app.js",
+    ]
+    assert sorted(urls[2:]) == [
         "https://muse.ai/_next/static/chunks/lazy-1.js",
         "https://muse.ai/_next/static/chunks/lazy-2.js",
     ]
@@ -312,8 +315,10 @@ def test_resolve_action_id_dedupes_chunks(monkeypatch):
         "https://muse.ai/_next/static/chunks/b.js": _js_with_action(ACTION_ID),
     })
     assert muse._resolve_action_id() == ACTION_ID
-    assert [c[0] for c in calls["get"]] == [
-        muse.MUSE_PAGE_URL,
+    urls = [c[0] for c in calls["get"]]
+    assert urls[0] == muse.MUSE_PAGE_URL
+    # 同じバッチ内は並列なので順不同。a.js は 1 回だけ。
+    assert sorted(urls[1:]) == [
         "https://muse.ai/_next/static/chunks/a.js",
         "https://muse.ai/_next/static/chunks/b.js",
     ]
@@ -432,17 +437,20 @@ def test_resolve_uses_short_js_timeout(monkeypatch):
 
 
 def test_resolve_js_429_propagates(monkeypatch):
-    calls = _install_http(monkeypatch, {
-        muse.MUSE_PAGE_URL: _html("/_next/static/chunks/a.js",
-                                  "/_next/static/chunks/b.js"),
-        "https://muse.ai/_next/static/chunks/a.js": _http_error(429),
-        "https://muse.ai/_next/static/chunks/b.js": _js_with_action(ACTION_ID),
-    })
+    # 1 バッチ分 (8 本) を並列に取ったあと 429 なら、それ以上は取りに行かず
+    # 送出する (Retry-After の処理へ返す)。
+    paths = ["/_next/static/chunks/c%02d.js" % i for i in range(10)]
+    pages = {muse.MUSE_PAGE_URL: _html(*paths)}
+    for path in paths:
+        pages[muse.MUSE_ORIGIN + path] = _http_error(429)
+    calls = _install_http(monkeypatch, pages)
     with pytest.raises(urllib.error.HTTPError) as excinfo:
         muse._resolve_action_id()
     assert excinfo.value.code == 429
-    # 429 で探索を中断する (b.js には行かない)
-    assert not any(c[0].endswith("b.js") for c in calls["get"])
+    # ページ + 1 バッチまで。2 バッチ目 (c08 以降) には進まない。
+    urls = [c[0] for c in calls["get"]]
+    assert len(urls) <= 1 + muse.PARALLEL_JS_FETCHES
+    assert not any("c08" in url or "c09" in url for url in urls)
 
 
 # ---------------------------------------------------------- bounded reads

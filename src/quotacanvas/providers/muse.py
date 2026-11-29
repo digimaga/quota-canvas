@@ -17,13 +17,18 @@
    (last-good の stale 表示に乗る)。
 
 Action ID (fetchSubscriptionAction) は `quota-canvas muse-action-id` が
-解決する: GET https://muse.ai/ (Cookie 不要) の HTML が参照する
-/_next/static/chunks/*.js を順に取得し、本文中の
+解決する: GET https://muse.ai/ (Cookie 不要) の HTML から、そのページが
+最初に実行する JS の候補 (link rel=preload / modulepreload、script src が
+指す /_next/static/chunks/*.js) を優先して集め、8 本ずつ並列に取得して
+本文中の
 createServerReference)("<40 桁以上の hex>", ... "fetchSubscriptionAction")
-に一致する ID を探す。1 段目で見つからなければ、それらの本文に出てくる
-"static/chunks/*.js" 文字列 (遅延読み込みの一覧) を _next 配下として取得し、
-同じ正規表現で探す (2 段目)。取得する JS は合計 600 本までで、見つかった
-時点で打ち切る。ID は muse-action.json にキャッシュし (秘密は含まない)、
+に一致する ID を探す。見つかった時点で打ち切るので、通常は 1〜2 バッチ
+(8 本前後) で終わる。優先候補で見つからなければ、HTML 中のその他の参照
+(インラインの RSC など) と、取得した本文に出てくる "static/chunks/*.js"
+文字列 (遅延読み込みの一覧) も同じ並列取得でたどる (合計 600 本まで)。
+preload / script src が 1 つも無く絞り込めないページでは、従来どおり
+HTML の出現順の限定走査にそのまま落ちる。ID は muse-action.json に
+キャッシュし (秘密は含まない)、
 キャッシュがあればそれを、`--refresh` なら解決し直す。解決直後は
 verified=false で保存し、アプリからの応答 (muse-ingest) が解析成功したら
 verified=true に更新する。ID が見つからない失敗は resolve_failed_at を
@@ -39,6 +44,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -57,6 +63,10 @@ MUSE_PAGE_URL = MUSE_ORIGIN + "/"
 
 # Action ID 解決で取得する JS の合計上限 (ビルドごとにチャンク数は変わる)。
 MAX_JS_FETCHES = 600
+# 1 バッチで並列に取る JS の本数。対象 chunk を preload / modulepreload /
+# script src で絞ったうえで、この本数ずつ並列に読み、見つかった時点で
+# 打ち切る (1 本ずつ順に読むと、対象が後ろにあると数百本かかっていた)。
+PARALLEL_JS_FETCHES = 8
 # JS 1 本の取得タイムアウトと、解決全体 (HTML + 全 JS) の時間上限。
 JS_TIMEOUT = 5.0
 RESOLVE_BUDGET = 60.0
@@ -87,6 +97,16 @@ _CHUNK_PATH_RE = re.compile(r"/_next/static/chunks/[^\"'\s\\]+?\.js")
 # --chunks-stdin で受け取るパス。muse.ai 同一 origin の /_next/static/chunks/ 配下だけ受理。
 _CHUNK_PATH_SHAPE = re.compile(r"^/_next/static/chunks/[^\"'\s\\]+?\.js$")
 _LAZY_CHUNK_RE = re.compile(r'"(static/chunks/[^"\\]+?\.js)"')
+# ページ HTML の preload / modulepreload / script src から chunk を拾う。
+_LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
+_SCRIPT_SRC_RE = re.compile(r"<script\b[^>]*\bsrc\s*=\s*([\"'])(.*?)\1",
+                            re.IGNORECASE | re.DOTALL)
+_REL_ATTR_RE = re.compile(r"\brel\s*=\s*([\"'])(.*?)\1",
+                          re.IGNORECASE | re.DOTALL)
+_AS_ATTR_RE = re.compile(r"\bas\s*=\s*([\"'])(.*?)\1",
+                         re.IGNORECASE | re.DOTALL)
+_HREF_ATTR_RE = re.compile(r"\bhref\s*=\s*([\"'])(.*?)\1",
+                           re.IGNORECASE | re.DOTALL)
 # RSC (React Flight) 応答の行頭 ID は 16 進数 ("0:", "1:", "a:", "1f:" など)。
 _LINE_ID_RE = re.compile(r"[0-9a-fA-F]+")
 
@@ -220,71 +240,184 @@ def _chunk_paths(html: str) -> List[str]:
     return paths
 
 
+def _attr(tag: str, pattern) -> str:
+    """タグ文字列から属性値 (引用符の中身) を取る。無ければ空文字。"""
+    match = pattern.search(tag)
+    return match.group(2) if match else ""
+
+
+def _chunk_path(href: str) -> Optional[str]:
+    """href を "/_next/static/chunks/*.js" に正規化する。
+
+    絶対 URL・ルート相対のどちらも受け付け、クエリと断片は落とす。
+    muse.ai の chunk でなければ None。"""
+    if not isinstance(href, str):
+        return None
+    path = href.strip().split("?", 1)[0].split("#", 1)[0]
+    if path.startswith(MUSE_ORIGIN + "/"):
+        path = path[len(MUSE_ORIGIN):]
+    return path if _CHUNK_PATH_SHAPE.fullmatch(path) else None
+
+
+def _link_chunk_paths(html: str) -> List[str]:
+    """<link rel="modulepreload"> と <link rel="preload" as="script"> の chunk。
+
+    Next.js がそのページで最初に読み込む JS。stylesheet などの preload は
+    対象外。"""
+    paths: List[str] = []
+    for tag in _LINK_TAG_RE.findall(html):
+        rel = _attr(tag, _REL_ATTR_RE).lower()
+        if "modulepreload" not in rel:
+            if "preload" not in rel:
+                continue
+            if _attr(tag, _AS_ATTR_RE).lower() != "script":
+                continue
+        path = _chunk_path(_attr(tag, _HREF_ATTR_RE))
+        if path:
+            paths.append(path)
+    return paths
+
+
+def _script_chunk_paths(html: str) -> List[str]:
+    """<script src="..."> が指す chunk (ページが同期で読み込む JS)。"""
+    paths: List[str] = []
+    for _quote, src in _SCRIPT_SRC_RE.findall(html):
+        path = _chunk_path(src)
+        if path:
+            paths.append(path)
+    return paths
+
+
+def _page_chunk_paths(html: str) -> Tuple[List[str], List[str]]:
+    """HTML から (先に読む chunk, その他の chunk) を重複なし・出現順で返す。
+
+    先に読むのは preload / modulepreload / script src が指す、そのページが
+    最初に実行する JS。その他はインラインの RSC や遅延一覧にだけ出てくる
+    参照で、優先候補で見つからなかったときだけ読む。"""
+    priority: List[str] = []
+    seen = set()
+    for path in _link_chunk_paths(html) + _script_chunk_paths(html):
+        if path not in seen:
+            seen.add(path)
+            priority.append(path)
+    rest: List[str] = []
+    for path in _chunk_paths(html):
+        if path not in seen:
+            seen.add(path)
+            rest.append(path)
+    for lazy in _LAZY_CHUNK_RE.findall(html):
+        path = "/_next/" + lazy
+        if path not in seen and _CHUNK_PATH_SHAPE.fullmatch(path):
+            seen.add(path)
+            rest.append(path)
+    return priority, rest
+
+
 def _find_action_id(js: str) -> Optional[str]:
     match = _ACTION_ID_RE.search(js)
     return match.group(1) if match else None
 
 
-def _resolve_from_paths(paths, deadline: float) -> str:
-    """muse.ai の絶対パス一覧 ("/_next/...") の JS を順に取って ID を探す。
+def _fetch_js_batch(paths: List[str], deadline: float) -> List[Tuple[str, str]]:
+    """JS のパス群を並列に取得し、(パス, 本文) を渡された順で返す。
 
-    1 段目で見つからなければ、それらの本文に出てくる "static/chunks/<名前>.js"
-    (遅延読み込みの一覧) を _next 配下として取得して探す (2 段目)。JS 取得の
-    合計は MAX_JS_FETCHES まで、URL はすべて https://muse.ai の同一 origin。
-    deadline (time.monotonic) まで。見つからなければ ValueError。"""
-    fetched = 0
-    deferred: List[str] = []
-    seen_deferred = set()
+    429 は探索を止めるためそのまま送出する。404 などの HTTP エラーと
+    通信エラーは飛ばす (次のバッチへ進む)。
 
-    def fetch_js(url: str) -> str:
-        nonlocal fetched
-        fetched += 1
-        return _get_text(url, {"User-Agent": USER_AGENT},
+    並列化で前の chunk を読んだ後に後ろの chunk が 429 になっても、
+    読んだ分を捨てない: 例外を送出する前に、そのバッチで取得済みの本文に
+    Action ID があれば結果として返す (呼び出し側が ID を見つけて成功する)。
+    見つからないときだけ送出する。後ろの chunk の成功は見ないので、
+    429 が先に来たバッチでは従来どおり失敗する。"""
+    if not paths:  # max_workers=0 にしない
+        return []
+
+    def fetch(path: str) -> str:
+        return _get_text(MUSE_ORIGIN + path, {"User-Agent": USER_AGENT},
                          timeout=JS_TIMEOUT, deadline=deadline)
 
-    for path in paths:
-        if fetched >= MAX_JS_FETCHES or time.monotonic() >= deadline:
+    pool = ThreadPoolExecutor(
+        max_workers=min(len(paths), PARALLEL_JS_FETCHES))
+    results: List[Tuple[str, str]] = []
+    try:
+        futures = [(path, pool.submit(fetch, path)) for path in paths]
+        for path, future in futures:
+            try:
+                results.append((path, future.result()))
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    for _path, pending in futures:
+                        pending.cancel()
+                    raise
+            except OSError:
+                continue
+        return results
+    except Exception:
+        # 429 や想定外の例外で打ち切るときも、取得済みの本文は捨てない。
+        if any(_find_action_id(js) is not None for _path, js in results):
+            return results
+        raise
+    finally:
+        # 429 で抜けるときも、走っている取得が終わるまで待ってから戻る
+        # (デーモンでないスレッドを残さない)。
+        pool.shutdown(wait=True)
+
+
+def _scan_chunks(paths, deadline: float) -> str:
+    """chunk の絶対パス群を並列に取得して Action ID を探す。
+
+    PARALLEL_JS_FETCHES 本ずつ並列に読み、見つかった時点で打ち切る。
+    取得した本文に出てくる "static/chunks/*.js" (遅延読み込みの一覧) は
+    末尾に足して同じようにたどる。取得は合計 MAX_JS_FETCHES 本、
+    deadline (time.monotonic) まで。見つからなければ ValueError。"""
+    queue = list(paths)
+    seen = set(queue)
+    fetched = 0
+    while queue and fetched < MAX_JS_FETCHES:
+        if time.monotonic() >= deadline:
             break
-        try:
-            js = fetch_js(MUSE_ORIGIN + path)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429:
-                raise  # 429 は握りつぶさず Retry-After の処理へ返す
-            continue
-        except OSError:
-            continue
-        action_id = _find_action_id(js)
-        if action_id is not None:
-            return action_id
-        for lazy in _LAZY_CHUNK_RE.findall(js):
-            if lazy not in seen_deferred:
-                seen_deferred.add(lazy)
-                deferred.append(lazy)
-    for lazy in deferred:
-        if fetched >= MAX_JS_FETCHES or time.monotonic() >= deadline:
-            break
-        try:
-            js = fetch_js(MUSE_ORIGIN + "/_next/" + lazy)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429:
-                raise
-            continue
-        except OSError:
-            continue
-        action_id = _find_action_id(js)
-        if action_id is not None:
-            return action_id
+        size = min(PARALLEL_JS_FETCHES, MAX_JS_FETCHES - fetched)
+        batch, queue = queue[:size], queue[size:]
+        fetched += len(batch)
+        for _path, js in _fetch_js_batch(batch, deadline):
+            action_id = _find_action_id(js)
+            if action_id is not None:
+                return action_id
+            for lazy in _LAZY_CHUNK_RE.findall(js):
+                deferred = "/_next/" + lazy
+                if deferred not in seen \
+                        and _CHUNK_PATH_SHAPE.fullmatch(deferred):
+                    seen.add(deferred)
+                    queue.append(deferred)
     raise ValueError("muse action id not found")
 
 
-def _resolve_action_id() -> str:
-    """トップページ HTML が参照する chunks JS から ID を解決する。
+def _resolve_from_paths(paths, deadline: float) -> str:
+    """muse.ai の絶対パス一覧 ("/_next/...") の JS を取って ID を探す。
 
-    解決全体 (HTML 取得 + 全 JS) の時間は RESOLVE_BUDGET まで。"""
+    呼び出し側が渡した順に、PARALLEL_JS_FETCHES 本ずつの並列取得で読む。
+    URL はすべて https://muse.ai の同一 origin。deadline (time.monotonic)
+    まで。見つからなければ ValueError。"""
+    pending = list(paths)
+    if not pending:
+        raise ValueError("muse action id not found")
+    return _scan_chunks(pending, deadline)
+
+
+def _resolve_action_id() -> str:
+    """トップページ HTML から Action ID を解決する。
+
+    preload / modulepreload / script src が指す chunk を優先して並列に読み、
+    見つからなければ HTML 中のその他の参照と遅延一覧もたどる。どれも
+    無くて絞り込めないページでは、従来どおり HTML の出現順の限定走査に
+    落ちる。解決全体 (HTML 取得 + 全 JS) の時間は RESOLVE_BUDGET まで。"""
     deadline = time.monotonic() + RESOLVE_BUDGET
     html = _get_text(MUSE_PAGE_URL, {"User-Agent": USER_AGENT},
                      deadline=deadline)
-    return _resolve_from_paths(_chunk_paths(html), deadline)
+    priority, rest = _page_chunk_paths(html)
+    if not priority:
+        return _resolve_from_paths(_chunk_paths(html), deadline)
+    return _scan_chunks(priority + rest, deadline)
 
 
 def _resolve_and_cache() -> str:
