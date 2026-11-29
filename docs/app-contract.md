@@ -104,11 +104,15 @@ The app finds the CLI at the path stored in its settings (default
 - HTTP failures — the shared request helper retries once briefly only for HTTP 502/503/504
   and connection setup failures (connect timeout, refused or dropped connection,
   DNS failure). It does not retry 429 (the provider backoff owns that) or a body read that was
-  cut off mid-way. The engine classifies each failure internally (relogin / transient /
-  parse / permanent) to decide how to treat it, but the error string and the shape of
-  `status.json` do not change: `error` / `stale_error` stay the same short reason
-  (`HTTP 429`, `network error`, …). The kind is never written to `status.json` or
-  `last-good.json`.
+  cut off mid-way. Existing `error` and `stale_error` fields keep their short display reasons.
+
+- `provider_fetches` — optional, additive diagnostic object in `status.json`, keyed by
+  provider ID. Each entry has `fetched_at`, `last_attempt_at`, redacted `error` and
+  `stale_error`, `error_kind` (`relogin`, `transient`, `parse`, `permanent`, or null),
+  and `retry_after` (seconds or null). When showing last-good data, `fetched_at` records
+  the successful fetch and `last_attempt_at` records the failed attempt when known.
+  The failure classification is saved only in `status.json`. Routing continues to use
+  `windows`.
 
 - `fetched_at` on a card — optional; when the card's data was actually fetched from the
   service. Unlike the top-level `updated_at` (bumped on every redraw), it does not move
@@ -303,8 +307,19 @@ The app finds the CLI at the path stored in its settings (default
 
 ## CLI
 
-All commands print JSON on stdout with `--json`, exit 0 on success, and on failure exit
-non-zero with `{"error": "<日本語の短い説明>"}` on stdout.
+Unless specified otherwise, commands print JSON on stdout with `--json`, exit 0 on
+success, and on failure exit non-zero with `{"error": "<日本語の短い説明>"}` on stdout.
+
+- `quota-canvas doctor [--json] [--output PATH]` — reports locally available credential
+  sources, saved fetch results, last-good data age, and active 429 backoff. It runs offline
+  by default and reads engine state without changing it, fetching usage, or refreshing
+  credentials. Older status files may lack `provider_fetches` and provide less detail.
+  The report omits credential values, private URLs, local paths, raw error details, and
+  configured local server names. Credential presence is null when unverified, including
+  for local servers with no configured or stored key. `--json` prints the report to stdout.
+  `--output PATH` creates a new JSON file and refuses to overwrite an existing file.
+  Exit codes are 0 for a produced report even when providers failed, 1 for an output
+  file error, and 2 for invalid configuration.
 
 - `quota-canvas detect --json` — which services are usable on this Mac (makes the usage
   request once per detected service to learn the plan and windows; no AI tokens used):

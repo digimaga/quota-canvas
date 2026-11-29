@@ -136,6 +136,12 @@ See [docs/app-contract.md](docs/app-contract.md) for menu bar app integration. O
 
 `quota-canvas refresh` creates `refresh-request` in that directory. `run` detects it within one second and redraws; it also fetches usage again if at least 30 seconds have elapsed since the last fetch. Saving the config also updates the screen within 1–2 seconds. Just after a window reset, `run` also fetches once 30 seconds past that reset time without waiting for the regular poll; the 429 backoff and sleeping state still apply. A request that fails with HTTP 502/503/504 or a temporary connection error is retried once briefly; 429 and a body that could not be read are not retried.
 
+#### Diagnosing fetch failures
+
+`quota-canvas doctor` checks saved fetch results and looks for local credential sources. It runs offline by default and reads engine state without changing it, requesting usage, or refreshing credentials. `status.json` has an optional `provider_fetches` field with the most recent result and failure kind per provider.
+
+Use `--json` for a machine-readable report or `--output PATH` to create a new JSON file. The report omits credentials, private URLs, local paths, custom server names, and raw error details. Exit code `0` means the report was produced, including when it shows provider failures. Exit code `1` means the output file could not be created or written, and `2` means the configuration is invalid.
+
 #### Menu bar app
 
 [app/](app/) contains QuotaCanvas.app, which displays engine status, recommendations and a screen preview, and provides settings, pause and notifications. With Swift 6.2 or later and macOS 14 or later, run `cd app && ./scripts/build.sh` to build `app/build/QuotaCanvas.app`. See [app/README.md](app/README.md).

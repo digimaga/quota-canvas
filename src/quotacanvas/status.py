@@ -20,6 +20,7 @@ from .gate import evaluate, format_line, format_model_lines, off_providers
 from .i18n import t
 from .models import Pace, PaceStatus, ProviderUsage
 from .providers import local as local_provider
+from .providers._base import public_error
 from .render import _STATUS_BADGE, advice_text  # カードの advice / badge 文言は画面表示 (render) と共通
 
 DATA_DIR = data_dir()
@@ -251,6 +252,24 @@ def _recommendation_payload(recommendation: Any) -> Optional[Dict[str, Any]]:
     return recommendation.payload()
 
 
+def _provider_fetches(usages: Sequence[ProviderUsage]) -> Dict[str, dict]:
+    """カードや残高を持たない取得結果も、診断用に provider 単位で保存する。"""
+    out = {}
+    for usage in usages:
+        error, error_kind = public_error(usage.error, usage.error_kind)
+        stale_error, stale_kind = public_error(usage.stale_error, usage.error_kind)
+        out[usage.provider] = {
+            "fetched_at": _iso(usage.fetched_at),
+            "last_attempt_at": _iso(usage.failed_at if usage.stale_error else usage.fetched_at),
+            "error": error,
+            "stale_error": stale_error,
+            "error_kind": error_kind or stale_kind,
+            "retry_after": (usage.retry_after if _finite(usage.retry_after)
+                            and usage.retry_after >= 0 else None),
+        }
+    return out
+
+
 def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace]]],
                  usages: Sequence[ProviderUsage], now: datetime,
                  layout: Optional[Sequence[Any]] = None,
@@ -305,6 +324,8 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
             for u in usages if u.error
         ],
     }
+    if usages:
+        payload["provider_fetches"] = _provider_fetches(usages)
     layout_entries = _layout_payload(cfg, cards, layout)
     if layout_entries is not None:
         payload["layout"] = layout_entries

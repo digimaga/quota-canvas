@@ -167,8 +167,8 @@ def test_second_connection_reset_failure_is_transient(monkeypatch):
     assert _base.classify_error(usage.error) is _base.ErrorKind.TRANSIENT
 
 
-def test_provider_usage_error_kind_is_not_serialized(tmp_path):
-    """error_kind は内部属性で、status.json / last-good.json には書き出さない。"""
+def test_provider_usage_error_kind_is_additive_in_status(tmp_path):
+    """診断用の分類を追加しても、既存の errors と last-good の形式は保つ。"""
     from datetime import datetime, timezone
     from quotacanvas import lastgood, status
     from quotacanvas.config import load_config
@@ -180,7 +180,8 @@ def test_provider_usage_error_kind_is_not_serialized(tmp_path):
 
     cfg = load_config(tmp_path / "config.toml")
     payload = status.build_status(cfg, [], [usage], now)
-    assert "error_kind" not in json.dumps(payload)
+    assert payload["errors"] == [{"provider": "glm", "name": "GLM", "error": "HTTP 503"}]
+    assert payload["provider_fetches"]["glm"]["error_kind"] == "transient"
 
 
 def test_provider_usage_keeps_positional_arguments():

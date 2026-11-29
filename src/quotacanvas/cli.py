@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
-from . import app_watchdog, desktop_frame, detect_cache, gate, keychain, macpower, providers
+from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, keychain, macpower, providers
 from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
 from .config import (
     DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, apply_config_changes, brightness_for, config_from_dict,
@@ -274,6 +274,31 @@ def _rolled_usage(usage: ProviderUsage, now: datetime) -> ProviderUsage:
     return replace(usage, windows=windows)
 
 
+def _saved_backoff(path: Path, now: datetime) -> Dict[str, Tuple[datetime, int]]:
+    """現在も有効な rate-limit.json の待ち時刻と回数を読む。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    active = {}
+    for pid, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            until = _parse_iso(entry.get("until"))
+        except OverflowError:
+            continue
+        if until is None or until <= now:
+            continue
+        count = entry.get("count")
+        # 時計の巻き戻しや手書きの値があっても保存時の上限までに抑える。
+        active[pid] = (min(until, now + BACKOFF_MAX),
+                       count if isinstance(count, int) and count >= 1 else 1)
+    return active
+
+
 class Poller:
     def __init__(self, history: History, enabled: Optional[Set[str]] = None,
                  last_good_path: Optional[Path] = None, record: bool = True,
@@ -310,25 +335,10 @@ class Poller:
 
     def _load_backoff(self) -> None:
         """保存済みのバックオフ状態を復元する。壊れた・期限切れのファイルは無視。"""
-        try:
-            data = json.loads(self._backoff_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
-        now = datetime.now(timezone.utc)
-        for pid, entry in data.items():
-            if not isinstance(pid, str) or not isinstance(entry, dict):
-                continue
-            until = _parse_iso(entry.get("until"))
-            if until is None or until <= now:
-                continue  # 待ちが済んでいる分は復元しない
-            # 保存時は BACKOFF_MAX までに抑えているので、それを超える待ちは
-            # 時計の巻き戻しや手書きのファイル。待ちすぎず BACKOFF_MAX に丸める。
-            until = min(until, now + BACKOFF_MAX)
-            count = entry.get("count")
+        for pid, (until, count) in _saved_backoff(
+                self._backoff_path, datetime.now(timezone.utc)).items():
             self._next_attempt[pid] = until
-            self._rate_limited[pid] = count if isinstance(count, int) and count >= 1 else 1
+            self._rate_limited[pid] = count
 
     def _save_backoff(self) -> None:
         """バックオフ状態を rate-limit.json に原子的に書く (読み取り専用では書かない)。
@@ -377,17 +387,20 @@ class Poller:
         log.warning("%s: HTTP 429、%d 分後に再取得します", pid, minutes)
         self._save_backoff()
 
-    def _deferred_usage(self, pid: str, now: datetime) -> ProviderUsage:
+    def _deferred_usage(self, pid: str) -> ProviderUsage:
         """バックオフ中の provider の代役: last_good があれば経過時間に関係なく
         それ (失敗中であることを stale_error に入れて返す。本体は汚さない)、
         無ければ直近の 429 エラー。"""
         good = self.last_good.get(pid)
-        if good is not None:
-            return replace(good, stale_error="HTTP 429")
         err = self._last_429.get(pid)
+        if good is not None:
+            return replace(good, stale_error="HTTP 429", error_kind="transient",
+                           retry_after=err.retry_after if err else None,
+                           failed_at=err.fetched_at if err else None)
         if err is not None:
             return err
-        return ProviderUsage(pid, providers.REGISTRY[pid].name, [], "HTTP 429", now)
+        return ProviderUsage(pid, providers.REGISTRY[pid].name, [], "HTTP 429",
+                             error_kind="transient")
 
     # -------------------------------------------------------------- fetch
 
@@ -401,7 +414,7 @@ class Poller:
         active: Set[str] = set()
         for pid in order:
             if self._backing_off(pid, now):
-                deferred[pid] = self._deferred_usage(pid, now)
+                deferred[pid] = self._deferred_usage(pid)
                 log.debug("%s: HTTP 429 のバックオフ中のため取得をスキップ", pid)
             else:
                 active.add(pid)
@@ -427,9 +440,9 @@ class Poller:
                 prev = self.last_good.get(u.provider)
                 if prev is not None:
                     # 失敗中も最後の成功データを表示し続ける (経過時間は問わない)。
-                    # 表示用に失敗理由だけ添える (last_good 本体・last-good.json
-                    # は stale_error を含まないまま)。
-                    u = replace(prev, stale_error=u.error, error_kind=u.error_kind)
+                    # この周回の失敗情報を添える。保存済みの last_good 本体は成功値のまま。
+                    u = replace(prev, stale_error=u.error, error_kind=u.error_kind,
+                                retry_after=u.retry_after, failed_at=u.fetched_at)
             else:
                 self._clear_backoff(pid)
                 self.last_good[u.provider] = u
@@ -880,6 +893,37 @@ def _cmd_detect(args) -> int:
             detail += "  windows: " + ", ".join(w["key"] for w in r["windows"])
         print(t("cli.detect.ok", head=head, source=r["source"], detail=detail))
     return 0
+
+
+def _cmd_doctor(args, cfg: Optional[Config]) -> int:
+    if cfg is None:
+        report = {"error": "Invalid configuration", "error_kind": "permanent"}
+        code = 2
+    else:
+        now = datetime.now(timezone.utc)
+        state_path = args.history.expanduser() if args.history else STATUS_PATH
+        backoff = _saved_backoff(state_path.with_name("rate-limit.json"), now)
+        # Codex の detect は CLI モードのときだけ app-server を候補にする。
+        providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
+        report = doctor.build_report(cfg, STATUS_PATH, state_path.with_name("last-good.json"),
+                                     {pid: entry[0] for pid, entry in backoff.items()}, now)
+        code = 0
+    if args.json or args.output is not None:
+        rendered = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+    elif cfg is None:
+        rendered = report["error"]
+    else:
+        rendered = doctor.format_report(report)
+    if args.output is None:
+        print(rendered)
+    else:
+        try:
+            with args.output.expanduser().open("x", encoding="utf-8") as handle:
+                handle.write(rendered + "\n")
+        except (OSError, ValueError, RuntimeError):
+            print("Unable to create the diagnostic report file", file=sys.stderr)
+            return 1
+    return code
 
 
 def _cmd_config_set_json(args) -> int:
@@ -1581,7 +1625,7 @@ def _early_language(argv) -> str:
     try:
         with path.expanduser().open("rb") as fh:
             display = tomllib.load(fh).get("display", {})
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return "auto"
     lang = display.get("language") if isinstance(display, dict) else None
     return lang if lang in LANGUAGE_CHOICES else "auto"
@@ -1621,6 +1665,12 @@ def main(argv=None) -> int:
     p_detect.add_argument("--cached", action="store_true",
                           help='answer from detect-cache.json when present '
                                '(with --json, prints {"cached_at", "services"})')
+    p_doctor = sub.add_parser("doctor", help="diagnose saved fetch results and local credentials")
+    p_doctor.add_argument("--json", action="store_true", help="print the diagnostic report as JSON")
+    p_doctor.add_argument("--output", type=Path, metavar="PATH",
+                          help="write the JSON report to a new file")
+    p_doctor.add_argument("--config", type=Path, default=argparse.SUPPRESS, metavar="PATH",
+                          help="read settings from this configuration file")
     p_key = sub.add_parser("set-key", help=t("cli.help.set_key"))
     p_key.add_argument("provider", metavar="PROVIDER", help="service id, e.g. glm")
     p_key.add_argument("--delete", action="store_true", help="remove the stored key")
@@ -1711,6 +1761,8 @@ def main(argv=None) -> int:
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:
+        if args.command == "doctor":
+            return _cmd_doctor(args, None)
         if args.command == "routing" and getattr(args, "routing_cmd", None) == "hook":
             # 壊れた設定でもセッション開始は止めない (fail-open、無出力)
             return 0
@@ -1722,6 +1774,8 @@ def main(argv=None) -> int:
     lang = set_language(cfg.display.language)  # ここから先の文言は display.language に従う
     if args.command == "config":
         return _cmd_config(args, cfg)
+    if args.command == "doctor":
+        return _cmd_doctor(args, cfg)
     if args.command == "pick":
         return _cmd_pick(args, cfg)  # 画面も status.json も触らないので先行して抜ける
     if args.command == "routing":

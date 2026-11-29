@@ -698,7 +698,9 @@ def test_fetch_error_result_is_ingest_error(monkeypatch, tmp_path):
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(CredentialError) as excinfo:
         muse.fetch(NOW)
-    assert "no quota" in str(excinfo.value)
+    assert "invalid response" in str(excinfo.value)
+    assert "no quota" not in str(excinfo.value)
+    assert providers.describe_error(excinfo.value).startswith("parse:")
 
 
 # ------------------------------------------------------------- detection

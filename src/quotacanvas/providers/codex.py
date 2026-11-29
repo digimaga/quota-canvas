@@ -65,7 +65,7 @@ TOKEN_REFRESH_MODES = ("cli", "off", "exec")  # providers.codex.token_refresh �
 # LaunchAgent は PATH が最小限なため ~ 配下も明示する。
 _CODEX_FALLBACKS = process.CODEX_PATHS
 
-_refresh_mode: Optional[str] = None        # None = 未設定 (run 以外は触らない)
+_refresh_mode: Optional[str] = None        # None = 未設定 (run / doctor で設定)
 _cooldown_until: Optional[float] = None    # 次に codex を起動してよい monotonic 時刻
 _app_refresh_until: Optional[float] = None # app-server で強制更新してよい次の monotonic 時刻
 _last_not_found: Optional[float] = None    # 最後に「CLI が見つからない」警告を出した時刻

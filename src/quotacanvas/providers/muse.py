@@ -80,6 +80,7 @@ READ_CHUNK = 64 * 1024
 # ディレクトリ (どちらも秘密は含まない)。
 ACTION_CACHE_NAME = "muse-action.json"
 USAGE_FILE_NAME = "muse-usage.json"
+_INVALID_RESPONSE = "invalid response"
 
 # muse-usage.json がこの秒数より古いときは「アプリが更新していない」取得失敗。
 # アプリのポーリング間隔 (5 分) より十分長い。
@@ -623,9 +624,9 @@ def ingest_usage(status: int, text: str,
         try:
             payload["result"] = _parsed_result(_extract_subscription(text))
             kind = "parsed"
-        except ValueError as exc:
+        except ValueError:
             payload["result"] = "error"
-            payload["detail"] = str(exc)[:200]
+            payload["detail"] = _INVALID_RESPONSE
             kind = "error"
     else:
         payload["result"] = "error"
@@ -661,10 +662,10 @@ def fetch(now: datetime) -> ProviderUsage:
     if result == "logged_out":
         raise CredentialError(t("providers.muse.logged_out"))
     if not isinstance(result, dict):
-        detail = data.get("detail")
-        raise CredentialError(t("providers.muse.ingest_error",
-                                detail=detail if isinstance(detail, str)
-                                else "?"))
+        status = data.get("status")
+        detail = ("HTTP %d" % status if type(status) is int
+                  and 100 <= status <= 599 and status != 200 else _INVALID_RESPONSE)
+        raise CredentialError(t("providers.muse.ingest_error", detail=detail))
     fetched_at = data.get("fetched_at")
     age = (now.timestamp() - fetched_at
            if isinstance(fetched_at, (int, float))
@@ -673,9 +674,9 @@ def fetch(now: datetime) -> ProviderUsage:
         raise CredentialError(t("providers.muse.app_stale"))
     try:
         return _usage_from_parsed(result, now)
-    except (TypeError, ValueError) as exc:
-        raise CredentialError(
-            t("providers.muse.ingest_error", detail=str(exc)))
+    except (TypeError, ValueError):
+        raise CredentialError(t("providers.muse.ingest_error",
+                                detail=_INVALID_RESPONSE)) from None
 
 
 PROVIDER = Provider(

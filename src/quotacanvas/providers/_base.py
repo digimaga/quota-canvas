@@ -10,6 +10,7 @@ import http.client
 import json
 import math
 import os
+import re
 import socket
 import ssl
 import time
@@ -23,7 +24,7 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import keychain
-from ..i18n import t
+from ..i18n import t, translations
 from ..keychain import KeychainError
 from ..models import ProviderUsage
 
@@ -447,8 +448,7 @@ def http_post_json(url: str, headers: Dict[str, str], body: Dict[str, Any],
 # ------------------------------------------------------------ error summary
 
 class ErrorKind(str, Enum):
-    """取得失敗の種類。error 文字列の prefix としてだけ表に出し、
-    status.json の形は変えない。"""
+    """取得失敗の種類。"""
 
     RELOGIN = "relogin"     # 再ログインが必要 (資格情報なし・期限切れ・401/403)
     TRANSIENT = "transient"  # 一時障害 (5xx・接続断・レート制限)。時間をおいて再試行
@@ -467,13 +467,14 @@ ERROR_PREFIX = {
 
 
 def _classify(exc: BaseException) -> ErrorKind:
-    """例外から種類を決める。メッセージ (秘密を含みうる) は見ない。
+    """例外の型と既知の固定文から種類を決める。
 
     再試行 (_is_retryable) の対象になる一時的な失敗は TRANSIENT に揃える
     (接続のタイムアウト・一時的な接続断・DNS の一時的な失敗)。証明書の
     検証失敗は、やり直しても直らない設定側の問題なので PERMANENT。"""
     if isinstance(exc, (CredentialError, KeychainError)):
-        return ErrorKind.RELOGIN
+        _, kind = _public_diagnostic(str(exc))
+        return kind or ErrorKind.RELOGIN
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code in (401, 403):
             return ErrorKind.RELOGIN
@@ -549,6 +550,73 @@ def classify_error(value: str) -> Optional[ErrorKind]:
                  "TypeError", "UnicodeDecodeError", "JSONDecodeError"):
         return ErrorKind.PARSE
     return None
+
+
+# 固定の診断文だけを外部向けに再利用する。プロバイダーの例外文や任意の
+# 認証エラー文は URL・パス・応答本文を含みうるため、そのまま公開しない。
+_PUBLIC_REASONS = {
+    ErrorKind.RELOGIN: (
+        "providers.no_credentials", "providers.unreadable", "providers.malformed",
+        "providers.api_key_not_set", "providers.token_expired_run_claude",
+        "providers.token_expired_refreshing", "providers.login_expired_run_grok",
+        "providers.login_expired_refreshing", "providers.opendesign_login_required",
+        "providers.opendesign_login_expired", "providers.commandcode_login_required",
+        "providers.commandcode_login_expired", "providers.muse.login_required",
+        "providers.muse.logged_out",
+    ),
+    ErrorKind.TRANSIENT: (
+        "providers.muse_resolve_unavailable", "providers.muse.app_stale",
+        "providers.gemini.agy_timeout", "cli.keychain.timeout",
+    ),
+    ErrorKind.PARSE: ("providers.gemini.agy_invalid", "providers.gemini.no_quota"),
+    ErrorKind.PERMANENT: (
+        "providers.security_unavailable", "cli.keychain.cannot_run",
+        "providers.opendesign_bad_api_url", "providers.gemini.agy_missing",
+        "providers.gemini.agy_version_old", "providers.gemini.agy_failed",
+    ),
+}
+
+
+def _public_diagnostic(value: str) -> Tuple[str, Optional[ErrorKind]]:
+    if value == "timeout":  # Claude wraps the Keychain timeout in CredentialError.
+        return value, ErrorKind.TRANSIENT
+    if value in ("metric not found", "invalid metrics"):  # local /metrics fixed reasons
+        return value, ErrorKind.PARSE
+    for category, keys in _PUBLIC_REASONS.items():
+        if any(value in translations(key) for key in keys):
+            return value, category
+    # Muse の旧 status にも詳細付き文言が入る。HTTP コードだけを再利用する。
+    for template in translations("providers.muse.ingest_error"):
+        before, _, after = template.partition("{detail}")
+        if value.startswith(before) and value.endswith(after):
+            detail = value.removeprefix(before).removesuffix(after)
+            if re.fullmatch(r"HTTP [1-5][0-9]{2}", detail):
+                return value, classify_error(detail)
+            return template.format(detail="invalid response"), ErrorKind.PARSE
+    return value, None
+
+
+def public_error(value: Any, kind: Any = None) -> Tuple[Optional[str], Optional[str]]:
+    """診断用の固定文と失敗種別。旧 status の短い理由も判別する。"""
+    if not isinstance(value, str) or not value:
+        return None, None
+    inferred = classify_error(value)
+    if inferred is not None:
+        value = value.removeprefix(ERROR_PREFIX[inferred]).strip()
+    # 固定文や安全に抽出した HTTP コードを、過去に付けた分類より優先する。
+    reason, fixed_kind = _public_diagnostic(value)
+    if fixed_kind is not None:
+        return reason, fixed_kind.value
+    # 一般的な理由では、例外から付けた分類 (TLS を含む network error など) を使う。
+    reason = None
+    if value in ("network error", "invalid JSON"):
+        reason = value
+    elif re.fullmatch(r"HTTP [1-5][0-9]{2}", value):
+        reason = value
+    categories = {entry.value for entry in ErrorKind}
+    if not isinstance(kind, str) or kind not in categories:
+        kind = inferred.value if inferred is not None else None
+    return reason or "Failure details withheld", kind
 
 
 def _short_reason(exc: BaseException) -> str:

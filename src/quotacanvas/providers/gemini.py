@@ -351,9 +351,10 @@ def _agy_usage(timeout: float = USAGE_TIMEOUT) -> Dict[str, Any]:
         data = json.loads(stdout.decode("utf-8", "replace"))
     except ValueError:
         raise CredentialError(t("providers.gemini.agy_invalid")) from None
-    if not isinstance(data, dict) or data.get("status") != "SUCCESS":
-        log.info("agy /usage が成功しなかった (status=%r)",
-                 data.get("status") if isinstance(data, dict) else type(data).__name__)
+    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+        raise CredentialError(t("providers.gemini.agy_invalid"))
+    if data["status"] != "SUCCESS":
+        log.info("agy /usage が成功しなかった")
         raise CredentialError(t("providers.gemini.agy_failed")) from None
     command = data.get("command")
     payload = command.get("data") if isinstance(command, dict) else None

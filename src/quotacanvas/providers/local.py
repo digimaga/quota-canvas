@@ -124,17 +124,24 @@ def locate_local_key(name: str, variable: Optional[str]) -> Optional[str]:
     """API キーを探す (無くてもよい)。キーチェーン account `local:<名前>` →
     環境変数 `variable` の順。見つからなければ None = ヘッダーを送らない。
     キーチェーンが読めなくても (ロック中など) 取得自体は止めない。"""
+    key, _ = locate_local_key_with_source(name, variable)
+    return key
+
+
+def locate_local_key_with_source(name: str, variable: Optional[str]
+                                 ) -> Tuple[Optional[str], Optional[str]]:
+    """キーと、診断で公開できる出所の種類を返す。"""
     try:
         stored = keychain.read("local:" + name)
     except keychain.KeychainError:
         stored = None
     if stored:
-        return stored
+        return stored, "keychain"
     if variable:
         value = os.environ.get(variable)
         if value and value.strip():
-            return value.strip()
-    return None
+            return value.strip(), "environment"
+    return None, None
 
 
 def metrics_url(entry: Any) -> str:
@@ -227,7 +234,8 @@ def fetch_one(name: str, entry: Any, now: datetime) -> ProviderUsage:
                            capacity=int(entry.capacity))
         return ProviderUsage(provider, usage_name, [], None, now, slots=slots)
     except Exception as exc:  # noqa: BLE001 - 常に usage に変換する
-        return ProviderUsage(provider, usage_name, [], _reason(exc), now)
+        kind = _base.ErrorKind.PARSE if isinstance(exc, MetricsError) else _base._classify(exc)
+        return ProviderUsage(provider, usage_name, [], _reason(exc), now, error_kind=kind.value)
 
 
 def window_entry(usage: ProviderUsage) -> Dict[str, Any]:

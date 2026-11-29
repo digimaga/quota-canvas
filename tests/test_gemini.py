@@ -674,24 +674,24 @@ def test_agy_usage_missing():
     assert str(ei.value) == "Antigravity CLI (agy) が見つからない"
 
 
-def test_agy_usage_error_status(monkeypatch, fake_agy):
-    FakeAgy(monkeypatch, [_agy_stdout(status="ERROR")])
+@pytest.mark.parametrize("status", ["ERROR", "DUMMY_TOKEN https://example.test/private"])
+def test_agy_usage_error_status(monkeypatch, fake_agy, caplog, status):
+    caplog.set_level(logging.INFO, logger=gemini.__name__)
+    FakeAgy(monkeypatch, [_agy_stdout(status=status)])
     with pytest.raises(gemini.CredentialError) as ei:
         gemini._agy_usage()
     assert str(ei.value) == "agy が利用枠を返さない"
+    assert providers.describe_error(ei.value).startswith("permanent:")
+    assert "DUMMY_TOKEN" not in caplog.text
 
 
 def test_agy_usage_invalid_output(monkeypatch, fake_agy):
-    for bad in (b"", b"not json", _agy_stdout(drop_data=True)):
+    for bad in (b"", b"not json", b"[]", b"{}", _agy_stdout(drop_data=True)):
         FakeAgy(monkeypatch, [bad])
         with pytest.raises(gemini.CredentialError) as ei:
             gemini._agy_usage()
         assert str(ei.value) == "agy の応答を読めない", bad
-    # JSON でも dict でなければ (status を確認できない) 失敗扱い
-    FakeAgy(monkeypatch, [b"[]"])
-    with pytest.raises(gemini.CredentialError) as ei:
-        gemini._agy_usage()
-    assert str(ei.value) == "agy が利用枠を返さない"
+        assert providers.describe_error(ei.value).startswith("parse:")
 
 
 def test_agy_usage_timeout_kills_process_group(monkeypatch):
@@ -878,6 +878,7 @@ def test_agy_usage_oserror(monkeypatch, fake_agy):
     with pytest.raises(gemini.CredentialError) as ei:
         gemini._agy_usage()
     assert str(ei.value) == "agy が利用枠を返さない"
+    assert providers.describe_error(ei.value).startswith("permanent:")
 
 
 # ------------------------------------------------------------------ parser

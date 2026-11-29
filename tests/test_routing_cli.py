@@ -206,6 +206,25 @@ def test_check_stop_json_exit3(tmp_path):
     assert json.loads(out)["verdict"] == "stop"
 
 
+def test_check_ignores_additive_provider_fetch_diagnostics(tmp_path):
+    from quotacanvas.config import Config
+    from quotacanvas.models import ProviderUsage
+    from quotacanvas.status import build_status
+
+    path = tmp_path / "status.json"
+    _write_status(path, [_win("glm:5h", "glm", "exhausted", 0.0)])
+    args = ["routing", "check", "glm", "--json"]
+    before = _run(tmp_path, args, status=path)
+    assert before[0] == 3
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    now = datetime.now().astimezone()
+    usage = ProviderUsage("claude", "Claude", error="HTTP 429", fetched_at=now,
+                          retry_after=180.0, error_kind="transient")
+    payload["provider_fetches"] = build_status(Config(), [], [usage], now)["provider_fetches"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert _run(tmp_path, args, status=path) == before
+
+
 def test_check_reserve_exit0_with_note(tmp_path):
     status = tmp_path / "status.json"
     _write_status(status, [_win("glm:5h", "glm", "over", 80.0)])
