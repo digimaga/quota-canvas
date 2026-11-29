@@ -17,14 +17,20 @@ Flash・GLM-5.3 Flash・Ling 3.1 Flash) とは単位が違う: モデルごと�
 14 クレジット = 最大 $20、週間 35 = 最大 $50 も同じ換算)。使用率はクレジットの割合なので
 換算に関係なく正しい。
 whoami と subscriptions は補助なので、失敗しても窓の取得は続ける (月間の窓だけ出ない)。
+ただし subscriptions の一時的な失敗で、まだ終わっていない同じ請求期間のプラン
+(月間枠) まで消さないよう、最後に取得できた購読をプロセス内に保持して補う
+(認証切れでは補わない。詳細は _remember_subscription / _fallback_subscription)。
 """
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
+import logging
 import math
 import os
+import threading
 import urllib.error
 import urllib.parse
 from datetime import datetime
@@ -80,6 +86,13 @@ _FIVE_HOURS = 5 * 3600
 _WEEK = 7 * 86400
 _MONTH = 30 * 86400
 
+log = logging.getLogger("quotacanvas.commandcode")
+
+# 最後に取得できた購読 (subscriptions) の "data"。subscriptions の一時的な失敗で
+# 月間枠が消えないよう、同じ API キー・org・まだ終わっていない同じ請求期間の範囲で
+# だけ補う。プロセス内だけに持ち、ファイルには保存しない。
+_last_subscription: Optional[Dict[str, Any]] = None
+_subscription_lock = threading.Lock()
 
 # ----------------------------------------------------------- credentials
 
@@ -270,6 +283,78 @@ def _optional(path: str, key: str, org_id: Optional[str]) -> Any:
         return None
 
 
+# ------------------------------------------------ subscription fallback
+
+def _subscription_identity(key: str, org_id: Optional[str]) -> str:
+    """キャッシュの持ち主 (API キーと org) を表す文字列。キー自体は保存しない。"""
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return digest + "|" + (org_id or "")
+
+
+def _subscription_state(subscription: Any) -> str:
+    """subscriptions の応答を ok / none / transient に分ける。
+
+    ok: data が中身のある辞書 (プラン・請求期間が読める)
+    none: data が空 (「購読が無い」という正常な答え)
+    transient: 応答が無い・形が壊れている・success が false (前回値で補ってよい)
+    """
+    if not isinstance(subscription, dict):
+        return "transient"
+    data = subscription.get("data")
+    if isinstance(data, dict) and data:
+        return "ok"
+    if data is None or data == {}:
+        return "none" if subscription.get("success") is not False else "transient"
+    return "transient"
+
+
+def _remember_subscription(subscription: Any, key: str, org_id: Optional[str]) -> None:
+    """取得できた購読を次の一時的な失敗のためにプロセス内へ控える。"""
+    global _last_subscription
+    data = subscription.get("data") if isinstance(subscription, dict) else None
+    if not isinstance(data, dict) or not data:
+        return
+    entry = {
+        "identity": _subscription_identity(key, org_id),
+        "data": data,
+        "period_start": _parse_iso(data.get("currentPeriodStart")),
+        "period_end": _parse_iso(data.get("currentPeriodEnd")),
+    }
+    with _subscription_lock:
+        _last_subscription = entry
+
+
+def _clear_subscription() -> None:
+    global _last_subscription
+    with _subscription_lock:
+        _last_subscription = None
+
+
+def _fallback_subscription(
+    now: datetime, key: str, org_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """前回の購読。同じ API キー・org で、まだ終わっていない同じ請求期間のときだけ。
+
+    請求期間の終わりが読めない・過ぎているときは使わない (次の期間の情報は
+    持っていないし、過去の reset 時刻を未来のリセットとして見せない)。
+    請求期間の始まりが未来のとき (時計ずれ・壊れた値) も使わない。
+    """
+    with _subscription_lock:
+        cached = _last_subscription
+    if not cached:
+        return None
+    if cached.get("identity") != _subscription_identity(key, org_id):
+        return None  # 別のアカウント・org の前回値を混ぜない
+    end = cached.get("period_end")
+    if end is None or end <= now:
+        return None
+    start = cached.get("period_start")
+    if start is not None and start > now:
+        return None
+    log.info("Command Code: subscriptions の取得に失敗したため、同じ請求期間の前回の購読を使う")
+    return {"success": True, "data": cached["data"]}
+
+
 def fetch(now: datetime) -> ProviderUsage:
     key = read_commandcode_api_key()
     try:
@@ -278,8 +363,18 @@ def fetch(now: datetime) -> ProviderUsage:
         subscription = _optional(SUBSCRIPTIONS_PATH, key, org_id)
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
+            # 認証切れ: 前回の購読も使わない (別のログインや古いプランを出さない)
+            _clear_subscription()
             raise CredentialError(t("providers.commandcode_login_expired")) from None
         raise
+    state = "transient" if subscription is None else _subscription_state(subscription)
+    if state == "ok":
+        _remember_subscription(subscription, key, org_id)
+    elif state == "none":
+        _clear_subscription()  # 解約など: 古い月間枠を出し続けない
+    else:
+        # 一時的な失敗 (取得できなかった・success が false) だけ前回の購読で補う
+        subscription = _fallback_subscription(now, key, org_id)
     name, windows, balances = parse_commandcode(credits, subscription, now)
     return ProviderUsage("commandcode", name, windows, None, now, balances=balances)
 

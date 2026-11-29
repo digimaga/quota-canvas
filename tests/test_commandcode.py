@@ -319,3 +319,184 @@ def test_fetch_without_key_raises_credential_error():
 def test_registered():
     assert providers.REGISTRY["commandcode"] is commandcode.PROVIDER
     assert commandcode.PROVIDER.needs_key is True
+
+
+# ------------------------------------------- subscriptions の一時的な失敗
+
+@pytest.fixture(autouse=True)
+def _clear_subscription_cache():
+    """前回の購読のキャッシュはプロセス内で共有するので、テストごとに空にする。"""
+    commandcode._clear_subscription()
+    yield
+    commandcode._clear_subscription()
+
+
+class _SequenceApi:
+    """パスごとに応答 (または例外) を順番に返す偽 API。最後の 1 つは繰り返す。"""
+
+    def __init__(self, whoami=None, credits=None, subscriptions=None):
+        self.responses = {
+            "/alpha/whoami?limits=1": whoami if whoami is not None
+            else [{"success": True, "org": None}],
+            "/alpha/billing/credits": credits if credits is not None else [CREDITS],
+            "/alpha/billing/subscriptions":
+                subscriptions if subscriptions is not None else [SUBSCRIPTION],
+        }
+        self.calls = []
+
+    def __call__(self, url, headers=None, timeout=None):
+        path = url[len(commandcode.COMMANDCODE_API_URL):]
+        path = path.split("?orgId=")[0]
+        self.calls.append(path)
+        queue = self.responses[path]
+        value = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+
+def _subscription_ok(period_end="2026-12-17T04:45:43.000Z",
+                     period_start="2026-11-17T04:45:43.000Z",
+                     plan_id="individual-goat", status="active"):
+    return {"success": True, "data": {
+        "status": status, "planId": plan_id,
+        "currentPeriodStart": period_start, "currentPeriodEnd": period_end}}
+
+
+def test_transient_subscription_failure_keeps_monthly_window(monkeypatch, tmp_path):
+    """2 回目の subscriptions だけ失敗しても、同じ請求期間の月間枠を出し続ける。"""
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    api = _SequenceApi(subscriptions=[
+        _subscription_ok(), urllib.error.URLError("temporary")])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+
+    first = commandcode.fetch(NOW)
+    second = commandcode.fetch(NOW + timedelta(hours=1))
+
+    for usage in (first, second):
+        assert usage.name == "Command Code GOAT"
+        month = {w.key: w for w in usage.windows}["30d"]
+        # 前回の請求期間のリセット時刻をそのまま使う (作り直さない)
+        assert month.resets_at == datetime(2026, 12, 17, 4, 45, 43, tzinfo=UTC)
+        assert month.resets_at > NOW
+        assert month.used_percent == pytest.approx(20.0)
+    assert [w.key for w in second.windows] == ["5h", "weekly", "30d"]
+
+
+@pytest.mark.parametrize("failure", [
+    urllib.error.HTTPError("https://example.test", 500, "x", {}, None),
+    urllib.error.URLError("down"),
+    http.client.IncompleteRead(b"{"),
+    ValueError("broken json"),
+])
+def test_subscription_fallback_covers_common_transient_failures(monkeypatch, tmp_path, failure):
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    api = _SequenceApi(subscriptions=[_subscription_ok(), failure])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+    commandcode.fetch(NOW)
+    usage = commandcode.fetch(NOW + timedelta(minutes=5))
+    assert {w.key: w for w in usage.windows}["30d"].used_percent == pytest.approx(20.0)
+
+
+def test_expired_period_is_not_reused(monkeypatch, tmp_path):
+    """請求期間が終わっていたら前回値を使わない (過去の reset を未来に見せない)。"""
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    api = _SequenceApi(subscriptions=[
+        _subscription_ok(period_start="2026-10-17T04:45:43.000Z",
+                         period_end="2026-11-17T04:45:43.000Z"),
+        urllib.error.URLError("temporary")])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+    commandcode.fetch(NOW - timedelta(days=2))  # 期間内: キャッシュに載る
+    usage = commandcode.fetch(NOW)              # 期間の終了後: 使わない
+    assert [w.key for w in usage.windows] == ["5h", "weekly"]
+    assert usage.name == "Command Code"
+
+
+def test_period_with_unreadable_end_is_not_reused(monkeypatch, tmp_path):
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    api = _SequenceApi(subscriptions=[
+        {"success": True, "data": {"status": "active", "planId": "individual-goat",
+                                   "currentPeriodEnd": "not-a-date"}},
+        urllib.error.URLError("temporary")])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+    commandcode.fetch(NOW)
+    usage = commandcode.fetch(NOW)
+    assert [w.key for w in usage.windows] == ["5h", "weekly"]
+
+
+def test_auth_failure_drops_the_remembered_subscription(monkeypatch, tmp_path):
+    """401/403 では前回値を使わず、その後の一時的な失敗でも復活させない。"""
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    api = _SequenceApi(subscriptions=[
+        _subscription_ok(),
+        _http_error(401),
+        urllib.error.URLError("temporary"),
+    ])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+    commandcode.fetch(NOW)  # 正常: キャッシュに載る
+    with pytest.raises(CredentialError):
+        commandcode.fetch(NOW + timedelta(minutes=1))  # 認証切れ: キャッシュも捨てる
+    usage = commandcode.fetch(NOW + timedelta(minutes=2))
+    assert [w.key for w in usage.windows] == ["5h", "weekly"]
+    assert usage.name == "Command Code"
+
+
+def test_subscription_failure_marked_unsuccessful_uses_fallback(monkeypatch, tmp_path):
+    """success=false の応答は一時的な失敗として前回の購読で補う。"""
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    api = _SequenceApi(subscriptions=[
+        _subscription_ok(), {"success": False, "data": None}])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+    commandcode.fetch(NOW)
+    usage = commandcode.fetch(NOW + timedelta(minutes=1))
+    assert {w.key: w for w in usage.windows}["30d"].used_percent == pytest.approx(20.0)
+
+
+def test_subscription_without_plan_clears_the_cache(monkeypatch, tmp_path):
+    """「購読なし」という正常な応答が来たら、古い月間枠を出し続けない。"""
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    api = _SequenceApi(subscriptions=[
+        _subscription_ok(),
+        {"success": True, "data": None},
+        urllib.error.URLError("temporary"),
+    ])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+    commandcode.fetch(NOW)
+    commandcode.fetch(NOW + timedelta(minutes=1))   # 解約 (data なし)
+    usage = commandcode.fetch(NOW + timedelta(minutes=2))
+    assert [w.key for w in usage.windows] == ["5h", "weekly"]
+
+
+def test_cached_subscription_is_not_shared_with_another_key(monkeypatch, tmp_path):
+    """API キー (アカウント) が変わったら前回の購読を使わない。"""
+    api = _SequenceApi(subscriptions=[_subscription_ok(), urllib.error.URLError("temporary")])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "first"})
+    commandcode.fetch(NOW)
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "second"})
+    usage = commandcode.fetch(NOW)
+    assert [w.key for w in usage.windows] == ["5h", "weekly"]
+
+
+def test_cached_subscription_is_not_shared_with_another_org(monkeypatch, tmp_path):
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    api = _SequenceApi(
+        whoami=[{"org": {"id": "org-1"}}, {"org": {"id": "org-2"}}],
+        subscriptions=[_subscription_ok(), urllib.error.URLError("temporary")])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+    commandcode.fetch(NOW)
+    usage = commandcode.fetch(NOW)
+    assert [w.key for w in usage.windows] == ["5h", "weekly"]
+
+
+def test_fallback_subscription_still_needs_monthly_credits(monkeypatch, tmp_path):
+    """前回の購読があっても、今回の月間残りが読めなければ月間枠は出さない。"""
+    _auth_file(monkeypatch, tmp_path, {"apiKey": "k"})
+    broken_credits = {"credits": {}, "windowLimits": CREDITS["windowLimits"]}
+    api = _SequenceApi(credits=[CREDITS, broken_credits],
+                       subscriptions=[_subscription_ok(), urllib.error.URLError("temporary")])
+    monkeypatch.setattr(commandcode, "http_get_json", api)
+    commandcode.fetch(NOW)
+    usage = commandcode.fetch(NOW + timedelta(minutes=1))
+    assert [w.key for w in usage.windows] == ["5h", "weekly"]

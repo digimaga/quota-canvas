@@ -181,3 +181,70 @@ def test_parse_grok_non_finite_product_usage_is_invalid(value):
         {"product": "GrokBuild", "usagePercent": value}])
     with pytest.raises(ValueError):
         parse_grok({"config": cfg})
+
+
+# ------------------------------------------- 欠測を 0% と取り違えない
+
+def test_parse_grok_missing_percent_with_positive_breakdown_is_unknown():
+    """本体の使用率が欠けていて内訳が使用量を報告しているなら、0% とみなさない
+    (リセット直後の 0% ではなく「読めなかった」なので窓を出さない)。"""
+    cfg = dict(SAMPLE["config"])
+    cfg.pop("creditUsagePercent")
+    assert parse_grok({"config": cfg}) == ("Grok", [])
+
+
+def test_parse_grok_missing_percent_with_zero_breakdown_stays_zero():
+    """内訳がすべて 0 以下なら、欠けた本体はリセット直後の 0% とみなす。"""
+    cfg = dict(SAMPLE["config"])
+    cfg.pop("creditUsagePercent")
+    cfg["productUsage"] = [{"product": "GrokBuild", "usagePercent": 0.0},
+                           {"product": "GrokTasks", "usagePercent": -1.0}]
+    _name, windows = parse_grok({"config": cfg})
+    assert [(w.key, w.used_percent) for w in windows] == [("weekly", 0.0)]
+
+
+def test_parse_grok_missing_product_percent_is_not_zero():
+    """usagePercent が欠けた製品は 0% の内訳を作らない (本当の 0% と区別する)。"""
+    cfg = dict(SAMPLE["config"], productUsage=[
+        {"product": "GrokBuild"},
+        {"product": "GrokTasks", "usagePercent": 2.0}])
+    _name, windows = parse_grok({"config": cfg})
+    assert [(w.key, w.used_percent) for w in windows] == [
+        ("weekly", 22.0), ("weekly_tasks", 2.0)]
+
+
+def test_parse_grok_broken_product_percent_is_not_zero():
+    """数値でない usagePercent (文字列・真偽値・null) も 0% にしない。"""
+    cfg = dict(SAMPLE["config"], productUsage=[
+        {"product": "GrokBuild", "usagePercent": "20"},
+        {"product": "GrokTasks", "usagePercent": True},
+        {"product": "GrokChat", "usagePercent": None},
+        {"product": "GrokSearch", "usagePercent": 3.0}])
+    _name, windows = parse_grok({"config": cfg})
+    assert [(w.key, w.used_percent) for w in windows] == [
+        ("weekly", 22.0), ("weekly_search", 3.0)]
+
+
+def test_parse_grok_missing_percent_never_yields_unknown_window_values():
+    """不明な窓は 0% の窓として routing の材料にしない (窓自体を出さない)。"""
+    cfg = dict(SAMPLE["config"])
+    cfg.pop("creditUsagePercent")
+    cfg.pop("productUsage")
+    # 内訳なしの欠落は従来どおり正常な 0% (proto3 の省略)
+    assert [w.used_percent for w in parse_grok({"config": cfg})[1]] == [0.0]
+    # 内訳が使った量を報告しているときだけ不明
+    cfg["productUsage"] = [{"product": "GrokBuild", "usagePercent": 5.0}]
+    assert parse_grok({"config": cfg})[1] == []
+
+
+def test_fetch_grok_missing_percent_with_breakdown_is_an_error(monkeypatch):
+    from quotacanvas.providers import grok as grok_mod
+
+    payload = {"config": dict(SAMPLE["config"])}
+    payload["config"].pop("creditUsagePercent")
+    monkeypatch.setattr(grok_mod, "_read_entry",
+                        lambda now=None: ("tok", RESET))
+    monkeypatch.setattr(grok_mod, "http_get_json", lambda url, headers: payload)
+    usage = grok_mod.fetch(RESET - timedelta(days=1))
+    assert usage.windows == []
+    assert usage.error == "利用枠の情報を取得できない"

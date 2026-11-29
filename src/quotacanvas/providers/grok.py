@@ -12,8 +12,17 @@
   5 分後に再試行)。成功したら run ループに反映要求を出して取り直させる。
   fetch はブロックしない。
 - "off": CLI は呼ばない。期限切れは「grok を一度起動してください」、401/403 は
-  従来どおり HTTP エラーのまま。
+  従来どおり HTTP エラー。
 - 未設定 (None): run 以外 (once / detect など)。CLI は起動せず "off" と同じ。
+
+応答の使い方:
+- 使用率 (`creditUsagePercent`) や内訳 (`productUsage[].usagePercent`) が欠けた
+  応答は、本当の 0% (proto3 が 0 の項目を省く) と区別する。内訳が使用量を報告
+  しているのに本体が欠けているときは、0% の窓を作らず取得失敗にする。
+- 応答には onDemandCap / onDemandUsed / prepaidBalance (`{"val": 数値}`) と
+  `?format=full` の monthlyLimit / used / history もあるが、単位 (金額か
+  クレジットか) を確認できていないので表示には使わない。リセット権に当たる
+  項目はこの API には無い。
 """
 
 from __future__ import annotations
@@ -332,6 +341,29 @@ def _split_grok_prefix(product: str) -> str:
     return body or product
 
 
+def _product_usage(products: Any) -> List[Tuple[str, float]]:
+    """config.productUsage → [(product, usagePercent)]。
+
+    usagePercent が無い・数値でない製品は値を作らずに飛ばす (0% とみなさない。
+    proto3 の省略は 0 とも限らないため、不明な内訳を作らない)。
+    NaN / inf は壊れた応答として ValueError にする (呼び出し側で fetch 失敗)。
+    """
+    out: List[Tuple[str, float]] = []
+    if not isinstance(products, list):
+        return out
+    for item in products:
+        if not isinstance(item, dict):
+            continue
+        product = item.get("product")
+        usage = item.get("usagePercent")
+        if not isinstance(product, str) or not product:
+            continue
+        if isinstance(usage, bool) or not isinstance(usage, (int, float)):
+            continue
+        out.append((product, finite_number(usage)))
+    return out
+
+
 def parse_grok(data: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[str, List[Window]]:
     """(name, windows) from the billing?format=credits response.
 
@@ -339,50 +371,44 @@ def parse_grok(data: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[st
     メイン窓の内訳として part_of 付きの Window にする。形が違う・壊れて
     いる応答では内訳を諦めてメイン窓だけ返す。proto3 の JSON は 0 の項目を
     省くため、期間が分かるのに creditUsagePercent が無いときは 0% とみなす
-    (リセット直後の正常な 0%)。"""
+    (リセット直後の正常な 0%)。ただし内訳に使った量 (> 0) があるのに本体の
+    使用率が無い応答は、0% ではなく「不明」として窓を出さない (誤って 0% の
+    窓を振り分けの材料にしない。fetch 側で取得失敗と同じ扱いになる)。
+    """
     config = data.get("config") or {}
     period = config.get("currentPeriod") or {}
     start = _parse_iso(period.get("start") or config.get("billingPeriodStart"))
     end = _parse_iso(period.get("end") or config.get("billingPeriodEnd"))
+    products = _product_usage(config.get("productUsage"))
     used = config.get("creditUsagePercent")
-    if used is None and start and end:
+    if used is None:
         # リセット直後 (使用率 0%) は creditUsagePercent が来ないので、
-        # 期間があれば 0% とみなす。
-        used = 0.0
+        # 期間があれば 0% とみなす。ただし内訳が使った量を報告しているなら、
+        # 本体の欠落は「0%」ではなく「読めなかった」とみなす。
+        used = None if any(value > 0 for _, value in products) else 0.0
     windows: List[Window] = []
     if used is not None and start and end and end > start:
         used = finite_number(used)
         key, label, length = _window_identity(int((end - start).total_seconds()))
         main = Window("grok", key, label, used, end, length)
         windows.append(main)
-        products = config.get("productUsage")
-        if isinstance(products, list):
-            seen = set()            # 正規化後の key (重複は後のものを捨てる)
-            budget = used           # 内訳の累計はメイン窓の使用率を超えない
-            for item in products:
-                if not isinstance(item, dict):
-                    continue
-                product = item.get("product")
-                usage = item.get("usagePercent")
-                if not isinstance(product, str) or not product:
-                    continue
-                if isinstance(usage, bool) or not isinstance(usage, (int, float)):
-                    continue
-                usage = finite_number(usage)
-                if usage <= 0:
-                    continue  # 0 / 負の値の製品は内訳にしない
-                name = _split_grok_prefix(product)
-                key = f"{main.key}_{name.lower()}"
-                if key in seen:
-                    continue
-                seen.add(key)
-                seg = min(usage, budget)  # メイン窓を超える分は切り詰める
-                if seg <= 0.0:                  # 切り詰めて 0 になった分は捨てる
-                    continue
-                budget -= seg
-                windows.append(Window(
-                    "grok", key, f"{main.label} {name}",
-                    seg, main.resets_at, main.length, part_of=main.key))
+        seen = set()            # 正規化後の key (重複は後のものを捨てる)
+        budget = used           # 内訳の累計はメイン窓の使用率を超えない
+        for product, usage in products:
+            if usage <= 0:
+                continue  # 0 / 負の値の製品は内訳にしない
+            name = _split_grok_prefix(product)
+            key = f"{main.key}_{name.lower()}"
+            if key in seen:
+                continue
+            seen.add(key)
+            seg = min(usage, budget)  # メイン窓を超える分は切り詰める
+            if seg <= 0.0:                  # 切り詰めて 0 になった分は捨てる
+                continue
+            budget -= seg
+            windows.append(Window(
+                "grok", key, f"{main.label} {name}",
+                seg, main.resets_at, main.length, part_of=main.key))
     return "Grok", windows
 
 
