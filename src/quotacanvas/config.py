@@ -174,6 +174,22 @@ class Pacing:
     sleep: Optional[Sleep] = None  # 睡眠帯。省略 = ペース判定は壁時計のまま（従来どおり）
 
 
+RETENTION_DAYS_DEFAULT = 35.0
+RETENTION_DAYS_MAX = 366.0
+
+
+@dataclass
+class HistorySettings:
+    """[history]: 保存する履歴 (history.jsonl) の保持期間。
+
+    retention_days は使用率のサンプルを残す日数。既定は 35 日 (旧版は 8 日
+    固定)。長くすると週次・月次の傾向を見られる。短くすると次の整理で
+    古い行が消える。延ばしても既存のファイルは書き換えない。
+    """
+
+    retention_days: float = RETENTION_DAYS_DEFAULT
+
+
 ROUTING_WORKER_PREFIX = "*"  # routing.workers の値の末尾に付けると前方一致になる
 
 
@@ -274,6 +290,7 @@ class Config:
     layout: Layout = field(default_factory=Layout)
     poll: Poll = field(default_factory=Poll)
     pacing: Pacing = field(default_factory=Pacing)
+    history: HistorySettings = field(default_factory=HistorySettings)
     providers: Providers = field(default_factory=Providers)
     routing: Routing = field(default_factory=Routing)
     path: Optional[Path] = None  # 読み込んだ（読もうとした）設定ファイル
@@ -397,7 +414,7 @@ def _build(data: Dict[str, Any], path: Path,
            state: Optional[Tuple[int, int]] = None) -> Config:
     cfg = Config(path=path, _state=state)
     for key in data:
-        if key not in ("display", "layout", "poll", "pacing", "providers", "routing"):
+        if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing"):
             _unknown(path, key)
 
     display = data.get("display")
@@ -466,6 +483,16 @@ def _build(data: Dict[str, Any], path: Path,
 
     if cfg.pacing.end_tolerance > cfg.pacing.early_tolerance:
         raise ConfigError(t("config.tolerance_order", path=path))
+
+    history = data.get("history")
+    if history is not None:
+        _need_table(history, "history", path)
+        for key, value in history.items():
+            if key == "retention_days":
+                cfg.history.retention_days = _float_in(
+                    value, "history.retention_days", path, 1, RETENTION_DAYS_MAX)
+            else:
+                _unknown(path, "history." + key)
 
     providers = data.get("providers")
     if providers is not None:
@@ -961,6 +988,11 @@ def _week_start(value: Any, key: str, path: Path) -> str:
     return _choice(value, key, path, WEEK_STARTS)
 
 
+def _fmt_float(value: float) -> str:
+    """整数なら "35"、端数があれば "1.5" (TOML の float として読める形)。"""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
 def _format_time(value: time) -> str:
     return value.isoformat(timespec="seconds" if value.second else "minutes")
 
@@ -1113,6 +1145,11 @@ def format_toml(cfg: Config) -> str:
         "[poll]",
         "interval = %d" % cfg.poll.interval,
         "redraw = %d" % cfg.poll.redraw,
+        "",
+        "[history]",
+        "# 使用率のサンプル (history.jsonl) を残す日数。長くすると週次・月次の",
+        "# 傾向を見られます。短くすると次の整理で古い行が消えます。",
+        "retention_days = %s" % _fmt_float(cfg.history.retention_days),
         "",
         "[pacing]",
         "early_tolerance = %r" % cfg.pacing.early_tolerance,
@@ -1330,6 +1367,7 @@ def config_to_dict(cfg: Config) -> Dict[str, Any]:
             ],
         },
         "poll": {"interval": cfg.poll.interval, "redraw": cfg.poll.redraw},
+        "history": {"retention_days": cfg.history.retention_days},
         "pacing": pacing,
         "providers": {
             name: _provider_entry(cfg, name) for name in PROVIDERS

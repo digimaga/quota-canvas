@@ -163,7 +163,7 @@ def test_history_record_survives_unwritable_file(tmp_path):
 def test_history_prune_failure_keeps_samples_and_retries(tmp_path, monkeypatch):
     path = tmp_path / "history.jsonl"
     path.write_text(_line(T0 - timedelta(days=9), 1.0), encoding="utf-8")
-    history = History(path)
+    history = History(path, retention_days=8)  # 9 日前の行が整理の対象になる
     monkeypatch.setattr("quotacanvas.history.atomic_write",
                         lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     assert len(history.record([_win()], now=T0)) == 1

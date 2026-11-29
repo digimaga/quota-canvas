@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator, List, Optional
 
 from .atomic import atomic_write
+from .filecache import UNREAD, file_state, unchanged
 from .platform_support.paths import data_dir
 
 log = logging.getLogger("quotacanvas")
@@ -113,10 +114,21 @@ def decode_line(line: str) -> Optional[ClosedPeriod]:
 
 
 class Periods:
-    """Closed periods per window, kept as JSONL (latest MAX_PER_WINDOW per window)."""
+    """Closed periods per window, kept as JSONL (latest MAX_PER_WINDOW per window).
+
+    読み取りは history.jsonl と同じく、ファイルの更新時刻・サイズ・inode を
+    キーにした解析キャッシュを通す (カード 1 枚ごとに previous_used を呼ぶ
+    ので、窓の数だけ同じファイルを読み直さない)。record_closed は取りこぼしを
+    避けるため毎回読み直し、書き込みに成功したらキャッシュを捨てる。
+    """
 
     def __init__(self, path: Optional[os.PathLike] = None) -> None:
         self.path = Path(path) if path is not None else DEFAULT_PATH
+        # 解析キャッシュ: ファイルの状態が変わったときだけ読み直す。
+        self._cache: List[ClosedPeriod] = []
+        self._cache_state: object = UNREAD
+        # ファイルはあるのに読めなかったときの例外 (export / summary 用)。
+        self.read_error: Optional[OSError] = None
 
     # ------------------------------------------------------------ public
 
@@ -127,6 +139,8 @@ class Periods:
         戻り値は保存できたか。既存ファイルを読めなかったとき・書けなかった
         ときは False を返し、呼び出し側 (History.record) が履歴を進めずに
         再試行できるようにする。"""
+        # 取りこぼしを避けるため、書き込み前はキャッシュを使わず読み直す。
+        self._cache_state = UNREAD
         entries = self._read_entries()
         if entries is None:
             # 読めないだけの既存履歴を「空」とみなして 1 件だけで置き換えると
@@ -142,29 +156,52 @@ class Periods:
 
     def periods(self, window_id: str) -> List[ClosedPeriod]:
         """All closed periods of one window, oldest first."""
-        found = [p for p in self._iter_file() if p.window_id == window_id]
-        found.sort(key=lambda p: p.closed_at)
-        return found
+        return [p for p in self.all_periods() if p.window_id == window_id]
 
     def previous_used(self, window_id: str) -> Optional[float]:
         """最新の閉じた期間の最終使用率。閉じた期間が無ければ None。"""
         periods = self.periods(window_id)
         return periods[-1].used if periods else None
 
+    def all_periods(self) -> List[ClosedPeriod]:
+        """全窓の閉じた期間 (closed_at の古い順。export 用、読み取りのみ)。
+
+        ファイルの状態が前回と同じなら、前に解析した結果をそのまま返す。"""
+        self._ensure_cache()
+        return list(self._cache)
+
     # ----------------------------------------------------------- private
+
+    def _ensure_cache(self) -> None:
+        state = file_state(self.path)
+        if unchanged(self._cache_state, state):
+            return
+        entries = self._read_entries()
+        if entries is None:
+            # 読めなかった: 空と偽らず、前回読めた内容があればそれを保つ。
+            return
+        entries.sort(key=lambda p: (p.closed_at, p.window_id))
+        self._cache = entries
+        self._cache_state = state
+        self.read_error = None
 
     def _read_entries(self) -> Optional[List[ClosedPeriod]]:
         """全行を読む。ファイル無しは []、読み取り失敗は None を返す。
 
         None と [] を区別しないと、読めなかっただけのファイルを record_closed
-        が 1 件だけで置き換えて既存履歴を消してしまう。"""
+        が 1 件だけで置き換えて既存履歴を消してしまう。read_error に例外を
+        残し、export / summary が空の成功ではなく失敗として伝えられるように
+        する。"""
         try:
             raw = self.path.read_bytes()
         except FileNotFoundError:
+            self.read_error = None
             return []
         except OSError as exc:
             log.warning("periods.jsonl を読めません: %s", exc)
+            self.read_error = exc
             return None
+        self.read_error = None
         entries: List[ClosedPeriod] = []
         for raw_line in raw.splitlines():
             try:
@@ -201,4 +238,5 @@ class Periods:
         except OSError as exc:
             log.warning("periods.jsonl に保存できません: %s", exc)
             return False
+        self._cache_state = UNREAD  # 書き換えたので次回は読み直す
         return True

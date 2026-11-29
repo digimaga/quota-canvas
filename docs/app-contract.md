@@ -279,6 +279,14 @@ The app finds the CLI at the path stored in its settings (default
   Read by `detect --json --cached`, which the
   app's service and layout tabs use to show the service list instantly.
 
+- `history.jsonl` — usage samples, one line =
+  `{"w", "t", "u", "r"}` (window id, ISO time, used %, resets_at or null), appended by the
+  engine at most every 10 minutes per window. `[history] retention_days` (1–366, default 35)
+  controls how many days are kept; rows older than that are dropped when the engine records
+  (at most one rewrite per hour). Raising the value never rewrites existing rows. Read by
+  `quota-canvas export` / `summary` and the engine's pace calculation; the app does not
+  read it directly.
+
 - `periods.jsonl` — engine-internal log of closed window periods (one line =
   `{"window_id", "resets_at", "used", "closed_at"}`), the source of the cards'
   `previous_used`. Written by the engine when a window's `resets_at` changes; the app
@@ -347,7 +355,7 @@ output is the envelope so callers can judge freshness:
 ```
 
 - `quota-canvas config --json` — effective config (defaults filled in), same shape as the
-  TOML: `{"display": {...}, "layout": {"panels": [...]}, "poll": {...}, "pacing": {...}, "providers": {"claude": {"enabled": true, "windows": []}, ...}}`.
+  TOML: `{"display": {...}, "layout": {"panels": [...]}, "poll": {...}, "history": {"retention_days": 35}, "pacing": {...}, "providers": {"claude": {"enabled": true, "windows": []}, ...}}`.
   `pacing` is always `{"early_tolerance", "end_tolerance"}` plus an optional `sleep` object
   (`{"start", "end", "skip", "advice"}`, absent when unset) — like `display.night`, unset
   sections are absent, so the app's copy-and-send-back round trip preserves keys it does
@@ -398,6 +406,22 @@ output is the envelope so callers can judge freshness:
   itself (it never sends to the screen and never writes status.json). With `--json` it
   prints the recommendation object as-is, or `{"recommendation": null}` when nothing is
   usable.
+- `quota-canvas export [--format json|csv] [--output PATH]` — writes the saved
+  `history.jsonl` / `periods.jsonl` content as JSON (default) or one CSV (a `kind` column
+  separates `sample` and `period` rows; commas, quotes and newlines inside a value are
+  escaped per RFC 4180, so one record stays one row). The format defaults from `--output`'s `.csv` suffix. Without
+  `--output` it prints to stdout. It only reads the saved files — it never fetches — and
+  never rewrites them: `--output` pointing at `history.jsonl` or `periods.jsonl` itself is
+  refused with exit 1. A history file that exists but cannot be read exits 1 with a
+  message on stderr instead of succeeding with empty output; a missing file is an empty
+  export with exit 0.
+- `quota-canvas summary [--days N] [--json] [--output PATH]` — per window summary of the
+  saved history for the last N days (1–366, default 7; anything else exits 2): latest
+  used %, change inside the range, average pace per day of the current period, previous
+  period's final used %, reset time and time left, sample counts. Arithmetic on stored
+  samples only; no prediction and no fetch. `--json` returns
+  `{"generated_at", "days", "retention_days", "windows": [...]}`. Read failures behave as
+  for `export`.
 - `quota-canvas set-key <provider>` — reads an API key from stdin (no echo, no argv, so it
   never shows in `ps`) and stores it in the login Keychain, service `quota-canvas`, account
   `<provider>`. `quota-canvas set-key <provider> --delete` removes it. Only for services
@@ -635,6 +659,7 @@ the login expired (`cmd login` again).
 | `routing.floor_percent` | 0–100（既定 5） | 振り分け: 「止める下限（残り %）」Stepper。floor 適用中に残りがこれ未満のワーカーは stop |
 | `routing.floor_hours` | number ≥ 0（既定 24） | 長い窓の floor を適用する残り時間の下限（時間）。0 なら常に適用 |
 | `pacing.early_tolerance` / `pacing.end_tolerance` | 0–100（既定 10 / 2、end ≤ early） | 予測使い残しの許容幅。旧 `tight` / `on_track` は読み込むが判定には使わない |
+| `history.retention_days` | 1–366（既定 35） | 使用率の履歴 (`history.jsonl`) を残す日数。長くすると週次・月次の傾向が見られる。短くすると次の整理で古い行が消え、延ばしても既存の履歴は書き換えない。`run` 中の変更は自動で読み直され、次の整理から新しい日数になる |
 | `routing.long_over_margin_minutes` | number ≥ 0（既定 120） | 24 時間以上の窓でリセット前に尽きる予測を go とする猶予（分）。floor は優先 |
 | `routing.short_over_margin_minutes` | number > 0 or `null`（既定 `null`） | 短い窓の終盤の猶予（分）。`null` は窓の長さの 10% |
 | `routing.stale_minutes` | 1 以上（既定 20） | 振り分け: 「古いとみなす（分）」Stepper。fetched_at がこれより古い窓を含むワーカーは stale |

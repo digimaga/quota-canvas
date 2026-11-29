@@ -1,13 +1,21 @@
 """Append-only observation history of window usage, stored as JSONL.
 
 One line per Sample: {"w": window_id, "t": ISO, "u": used_percent,
-"r": resets_at ISO or null}. Lines older than 8 days are dropped during
-record(); the file is rewritten at most once per hour.
+"r": resets_at ISO or null}. Lines older than the retention period (既定
+DEFAULT_RETENTION_DAYS = 35 日、config の [history] retention_days で
+変更できる) are dropped during record(); the file is rewritten at most once
+per hour. 保持期間を延ばしても、既存の行は消さずにそのまま残る。
 
 record() also detects the end of a window period (a new sample whose
 resets_at differs from the previous one) and appends the previous period's
 final used % to periods.jsonl (see periods.py), which feeds the
 「前回 36% 余り」 display (Pace.previous_used).
+
+保持期間を延ばすとファイルが大きくなるので、読み取りはファイルの更新時刻・
+サイズ (と inode) をキーにした解析キャッシュを通す。1 回の run ループで
+build_cards・all_window_paces・recommend が同じファイルを何度も解析し直す
+ことはない。record() の追記・整理、外部からの書き換え、retention_days の
+変更のあとは、古い解析結果を使わずに読み直す。
 """
 
 from __future__ import annotations
@@ -18,9 +26,10 @@ import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, List, Optional
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .atomic import atomic_write
+from .filecache import UNREAD, file_state, unchanged
 from .platform_support.paths import data_dir
 from .models import Sample, Window
 from .periods import ClosedPeriod, Periods, decode_entry
@@ -29,7 +38,12 @@ log = logging.getLogger("quotacanvas")
 
 DEFAULT_PATH = data_dir() / "history.jsonl"
 
-PRUNE_AFTER = timedelta(days=8)       # drop samples older than this
+# 既定の保持期間 (日)。旧版は 8 日だったが、週次・月次の傾向を見られるよう
+# 控えめに延ばした。config の [history] retention_days で変更できる。
+# 延ばしても既存の history.jsonl は書き換えない (record 時の整理で、新しい
+# 保持期間より古い行だけが消える)。短くしたときは次の整理で古い行が消える。
+DEFAULT_RETENTION_DAYS = 35
+PRUNE_AFTER = timedelta(days=DEFAULT_RETENTION_DAYS)  # 既定の保持期間 (互換用の名前)
 MIN_GAP = timedelta(minutes=10)       # always sample at least this often
 PRUNE_INTERVAL = timedelta(hours=1)   # rewrite the file at most this often
 MAX_PENDING_PERIODS = 32              # periods へ保存できず保持する閉期間の上限
@@ -107,12 +121,28 @@ class History:
     """Usage samples per window, appended to a JSONL file."""
 
     def __init__(self, path: Optional[os.PathLike] = None,
-                 periods_path: Optional[os.PathLike] = None) -> None:
+                 periods_path: Optional[os.PathLike] = None,
+                 retention_days: Optional[float] = None) -> None:
         self.path = Path(path) if path is not None else DEFAULT_PATH
         # 閉じた期間 (前回の期間) は history.jsonl の隣の periods.jsonl に。
         # テストでは history を tmp に置くだけで本物の ~/Library を触らない。
         self.periods = Periods(periods_path) if periods_path is not None \
             else Periods(self.path.with_name("periods.jsonl"))
+        # 保持期間 (config の [history] retention_days)。None なら既定値。
+        self._retention_days = float(DEFAULT_RETENTION_DAYS)
+        # 解析キャッシュ: ファイルの状態 (更新時刻・サイズ・inode) が変わったとき
+        # だけ読み直す。run ループの build_cards / all_window_paces / recommend が
+        # 同じ history.jsonl を窓の数だけ解析し直さないようにするため。
+        # all_samples() は (at, window_id) 順、_by_window は窓ごとの at 順。
+        self._samples: List[Sample] = []
+        self._by_window: Dict[str, List[Sample]] = {}
+        self._samples_state: object = UNREAD
+        # ファイルはあるのに読めなかったときの例外 (export / summary が
+        # 空の成功ではなく失敗として伝えられるようにする)。読めなかった
+        # 結果はキャッシュしない (次回また読む)。
+        self.read_error: Optional[OSError] = None
+        if retention_days is not None:
+            self.retention_days = retention_days  # 検証とキャッシュ破棄は setter 側
         self._last_prune: Optional[datetime] = None
         # periods.jsonl へ保存できなかった閉じた期間。履歴サンプルとは独立に
         # 保持して record のたびに保存を再試行する。再起動で失われないよう、
@@ -124,6 +154,29 @@ class History:
         self._pending_dirty = False
 
     # ------------------------------------------------------------ public
+
+    @property
+    def retention_days(self) -> float:
+        return self._retention_days
+
+    @retention_days.setter
+    def retention_days(self, value: float) -> None:
+        """保持期間を変える。有限な正の数でなければ既定値にする。
+
+        設定の再読み込みで日数が変わったら、その場で解析キャッシュを捨てる
+        (整理の期限判定に古い日数を使い続けない)。"""
+        try:
+            days = float(value)
+        except (TypeError, ValueError):
+            days = float(DEFAULT_RETENTION_DAYS)
+        if not math.isfinite(days) or days <= 0:
+            days = float(DEFAULT_RETENTION_DAYS)
+        if days != self._retention_days:
+            self._invalidate()
+            # 短くしたときは、次の record で新しい日数の整理をすぐ効かせる
+            # (1 時間のスロットルで古い行が残り続けないように)。
+            self._last_prune = None
+        self._retention_days = days
 
     def record(self, windows: Iterable[Window], now: Optional[datetime] = None) -> List[Sample]:
         """Append a sample per window when something changed (or >=10min passed)."""
@@ -159,21 +212,82 @@ class History:
         return appended
 
     def samples(self, window_id: str) -> List[Sample]:
-        """All stored samples for one window, oldest first."""
-        found = [s for s in self._iter_file() if s.window_id == window_id]
-        found.sort(key=lambda s: s.at)
-        return found
+        """All stored samples for one window, oldest first (cached per file state)."""
+        self._ensure_samples()
+        return list(self._by_window.get(window_id, ()))
+
+    def all_samples(self) -> List[Sample]:
+        """All stored samples (every window), oldest first (export 用、読み取りのみ)。
+
+        ファイルの状態が前回と同じなら、前に解析した結果をそのまま返す
+        (run ループで build_cards / all_window_paces / recommend が同じ
+        ファイルを何度も解析し直さない)。返すのはコピーで、呼び出し側が
+        並べ替えても次の読み取りには影響しない。"""
+        self._ensure_samples()
+        return list(self._samples)
 
     def latest_by_window(self) -> "dict[str, Sample]":
         """Newest sample per window id currently on disk."""
+        self._ensure_samples()
         latest: dict = {}
-        for sample in self._iter_file():
+        for sample in self._samples:
             kept = latest.get(sample.window_id)
             if kept is None or sample.at >= kept.at:
                 latest[sample.window_id] = sample
         return latest
 
     # ----------------------------------------------------------- private
+
+    def _ensure_samples(self) -> None:
+        """ファイルが変わっていれば読み直し、解析結果をキャッシュする。
+
+        キーは (更新時刻, サイズ, inode)。record の追記・整理、外部からの
+        書き換え、retention_days の変更のあとは、古い解析結果を使わない。"""
+        state = file_state(self.path)
+        if unchanged(self._samples_state, state):
+            return
+        samples, error = self._read_file()
+        self._samples = samples
+        self._by_window = {}
+        for sample in samples:  # samples は (at, window_id) 順
+            self._by_window.setdefault(sample.window_id, []).append(sample)
+        # 読めなかったときはキャッシュ済みにしない (次回また読み直す)。
+        self._samples_state = UNREAD if error is not None else state
+        self.read_error = error
+
+    def _invalidate(self) -> None:
+        """解析キャッシュを捨てて、次の読み取りでファイルを読み直させる。"""
+        self._samples = []
+        self._by_window = {}
+        self._samples_state = UNREAD
+        self.read_error = None
+
+    def _read_file(self) -> Tuple[List[Sample], Optional[OSError]]:
+        """ファイル全体を (at, window_id) 順で読む。読めなかったら空 + 例外。
+
+        ファイルが無いだけ (まだ記録が無い) なら例外では返さない。あるのに
+        読めない (権限・I/O エラー) ときだけ read_error に残し、export /
+        summary が空の成功ではなく失敗として伝えられるようにする。"""
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return [], None
+        except OSError as exc:
+            log.warning("history.jsonl を読めません: %s", exc)
+            return [], exc
+        samples: List[Sample] = []
+        for raw_line in raw.splitlines():
+            try:
+                line = raw_line.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                continue
+            if not line:
+                continue
+            sample = decode_line(line)
+            if sample is not None:
+                samples.append(sample)
+        samples.sort(key=lambda s: (s.at, s.window_id))
+        return samples, None
 
     def _save_closed(self, period: ClosedPeriod) -> bool:
         """閉じた期間を保存する。失敗したら再試行用に保持して False。"""
@@ -280,26 +394,15 @@ class History:
             self._pending_dirty = False
 
     def _iter_file(self) -> Iterator[Sample]:
-        try:
-            lines = self.path.read_bytes().splitlines()
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            log.warning("history.jsonl を読めません: %s", exc)
-            return
-        for raw_line in lines:
-            try:
-                line = raw_line.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                continue
-            if not line:
-                continue
-            sample = decode_line(line)
-            if sample is not None:
-                yield sample
+        """互換用: 現在のファイル内容を順に返す (解析キャッシュは作らない)。"""
+        samples, _ = self._read_file()
+        yield from samples
 
     def _append(self, samples: List[Sample]) -> bool:
-        """追記できたら True。書けなくても常駐ループを止めない (次回また試す)。"""
+        """追記できたら True。書けなくても常駐ループを止めない (次回また試す)。
+
+        追記したら解析キャッシュを捨て、次の読み取りで新しい行を含めて
+        解析し直す (古い解析結果を返さない)。"""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as handle:
@@ -308,14 +411,17 @@ class History:
         except OSError as exc:
             log.warning("history.jsonl に追記できません: %s", exc)
             return False
+        self._invalidate()
         return True
 
     def _prune_old(self, now: datetime) -> None:
-        """Drop samples older than PRUNE_AFTER, rewriting the file at most
-        once per PRUNE_INTERVAL."""
+        """Drop samples older than the retention period, rewriting the file at
+        most once per PRUNE_INTERVAL."""
         if self._last_prune is not None and (now - self._last_prune) < PRUNE_INTERVAL:
             return
-        cutoff = now - PRUNE_AFTER
+        cutoff = now - timedelta(days=self.retention_days)
+        # 整理はファイルを書き換えるので、キャッシュではなく必ず読み直す
+        # (別プロセスが追記した行を、古い解析結果で上書きして消さない)。
         all_samples = list(self._iter_file())
         keep = [s for s in all_samples if s.at >= cutoff]
         if len(keep) != len(all_samples):
@@ -330,4 +436,5 @@ class History:
                 # _last_prune を進めない (1 時間のスロットルに入れない)。
                 log.warning("history.jsonl を整理できません: %s", exc)
                 return
+            self._invalidate()  # 書き換えたファイルを次回読み直す
         self._last_prune = now

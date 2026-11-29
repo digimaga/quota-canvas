@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
-from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, keychain, macpower, providers
+from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, history_export, keychain, macpower, providers
 from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
 from .config import (
     DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, apply_config_changes, brightness_for, config_from_dict,
@@ -1038,7 +1038,7 @@ def _cmd_pick(args, cfg: Config) -> int:
     now = datetime.now(timezone.utc)
     fresh, rec = _status_recommendation(now, STATUS_PATH)
     if not fresh:
-        history = History(args.history) if args.history else History()
+        history = _history_for_read(args, cfg)
         poller = Poller(history, enabled=cfg.providers.enabled(), record=False)
         usages = poller.fetch(now)
         found = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
@@ -1050,6 +1050,156 @@ def _cmd_pick(args, cfg: Config) -> int:
     else:
         print(rec["text"] if rec is not None else t("cli.pick.none"))
     return 0
+
+
+# ------------------------------------------------------- 履歴 export / 週次サマリ
+# どちらも保存済みの history.jsonl / periods.jsonl を読むだけで、サービスへの
+# 取得 (Poller.fetch) はしない。新しい予測もしない (summary はサンプルから
+# 確実に決まる値だけ)。
+
+EXPORT_FORMATS = ("json", "csv")
+
+
+def _history_for_read(args, cfg: Config) -> History:
+    """保存済みの履歴を読むための History (書き込みはしない)。"""
+    if args.history:
+        return History(args.history, retention_days=cfg.history.retention_days)
+    return History(retention_days=cfg.history.retention_days)
+
+
+def _apply_history_settings(history: History, cfg: Config) -> None:
+    """設定の再読み込みで [history] の値を反映する (run ループの設定変更時)。
+
+    History の retention_days は setter が検証し、値が変わったら解析キャッシュ
+    と整理のスロットルを捨てる。ここで一度だけ呼ぶことで、設定変更の次の
+    record から新しい日数で整理される。"""
+    history.retention_days = float(cfg.history.retention_days)
+
+
+def _warn_unreadable(history: History) -> int:
+    """保存済みの履歴が「存在するのに」読めないとき、警告して失敗を返す。
+
+    空の成功として扱うと、スクリプトが「履歴が無い」と誤解したまま先へ進む
+    (書き出したファイルが空になる)。ファイルが無いだけ (まだ記録が無い) の
+    ときは、これまでどおり空の結果で成功する。"""
+    for path, error in ((history.path, history.read_error),
+                        (history.periods.path, history.periods.read_error)):
+        if error is None:
+            continue
+        print(t("cli.history.read_failed", path=path,
+                detail=error.strerror or error), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    """2 つのパスが同じファイルを指すか (存在しない側も比較できるようにする)。"""
+    try:
+        return a.expanduser().resolve() == b.expanduser().resolve()
+    except OSError:
+        return False
+
+
+def _refuse_own_input(history: History, output: Optional[Path]) -> bool:
+    """--output に履歴の入力ファイル自身が指定されたら True (上書きしない)。
+
+    export / summary の出力先を history.jsonl や periods.jsonl にすると、
+    次回の取得で履歴が壊れる。読み取り専用のコマンドが入力を壊さないよう、
+    書き込む前に断る。"""
+    if output is None:
+        return False
+    for own in (history.path, history.periods.path):
+        if _same_file(output, own):
+            print(t("cli.history.output_is_input", path=own), file=sys.stderr)
+            return True
+    return False
+
+
+def _write_or_print(text: str, path: Optional[Path]) -> int:
+    """--output があれば原子的に書き、無ければ stdout に出す。"""
+    if path is None:
+        sys.stdout.write(text)
+        return 0
+    try:
+        history_export.write_text(Path(path).expanduser(), text)
+    except OSError as exc:
+        print(t("cli.history.write_failed", path=path,
+                detail=exc.strerror or exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _cmd_export(args, cfg: Config) -> int:
+    """export: 保存済みの履歴を JSON / CSV で出す (既定は stdout)。
+
+    --format の既定は拡張子から決める (.csv なら CSV)。--output を省略したときは
+    標準出力に書くので、パイプやリダイレクトでそのまま使える。入力の
+    history.jsonl / periods.jsonl 自身は --output に指定できない (壊さない)。"""
+    fmt = getattr(args, "format", None)
+    if fmt is None:
+        suffix = Path(args.output).suffix.lower() if args.output else ""
+        fmt = "csv" if suffix == ".csv" else "json"
+    if fmt not in EXPORT_FORMATS:
+        print(t("cli.history.export_bad_format"), file=sys.stderr)
+        return 2
+    history = _history_for_read(args, cfg)
+    if _refuse_own_input(history, args.output):
+        return 1
+    now = datetime.now(timezone.utc)
+    payload = history_export.export_payload(history, now)
+    if _warn_unreadable(history) != 0:
+        return 1  # 読めない履歴を空として書き出さない
+    if fmt == "csv":
+        # CSV は 1 行 = サンプル 1 件 (kind 列で閉じた期間と区別する)
+        text = history_export.payload_to_csv(payload)
+    else:
+        text = history_export.payload_to_json(payload)
+    if args.output is None:
+        return _write_or_print(text, None)
+    if _write_or_print(text, args.output) != 0:
+        return 1
+    rows = len(payload["samples"]) + len(payload["periods"])
+    print(t("cli.history.export_written", path=Path(args.output).expanduser(), rows=rows))
+    return 0
+
+
+SUMMARY_DAYS_DEFAULT = 7.0
+SUMMARY_DAYS_MIN = 1.0
+SUMMARY_DAYS_MAX = 366.0
+
+
+def _cmd_summary(args, cfg: Config) -> int:
+    """summary: 直近 N 日の窓ごとの履歴サマリを出す (取得はしない)。
+
+    出すのは保存済みサンプルから確実に決まる値だけ: 最新の使用率、期間内の
+    変化量、いまの期間の平均ペース (%/日)、前回の期間の最終使用率、リセット
+    時刻までの残り。先の予測 (尽きる時刻など) は作らない。"""
+    days = getattr(args, "days", None)
+    days = float(SUMMARY_DAYS_DEFAULT if days is None else days)
+    # 文言 (1〜366 日) と判定を揃える。1 日未満・非有限・366 日超は受け付けない。
+    if not math.isfinite(days) or not (SUMMARY_DAYS_MIN <= days <= SUMMARY_DAYS_MAX):
+        print(t("cli.history.bad_days"), file=sys.stderr)
+        return 2
+    history = _history_for_read(args, cfg)
+    if _refuse_own_input(history, args.output):
+        return 1
+    now = datetime.now(timezone.utc)
+    rows = history_export.summarize(history, now, days=days)
+    if _warn_unreadable(history) != 0:
+        return 1  # 読めない履歴を空のサマリとして出さない
+    if args.json:
+        text = json.dumps(
+            history_export.summary_payload(rows, now, days, history.retention_days),
+            ensure_ascii=False, indent=2) + "\n"
+    else:
+        text = history_export.format_summary(rows, now, days, history.retention_days)
+    if args.output is not None:
+        if _write_or_print(text, args.output) != 0:
+            return 1
+        print(t("cli.history.export_written", path=Path(args.output).expanduser(),
+                rows=len(rows)))
+        return 0
+    return _write_or_print(text, None)
 
 
 # ---------------------------------------------------------------- routing
@@ -1692,6 +1842,20 @@ def main(argv=None) -> int:
     p_pick = sub.add_parser("pick", help=t("cli.help.pick"))
     p_pick.add_argument("--json", action="store_true",
                         help="print the recommendation as JSON (no recommendation: {\"recommendation\": null})")
+    # export / summary: 保存済みの history.jsonl / periods.jsonl を読むだけ
+    # (サービスへの取得はしない)。--history は全コマンド共通のグローバル引数。
+    p_export = sub.add_parser("export", help=t("cli.help.export"))
+    p_export.add_argument("--format", choices=EXPORT_FORMATS, default=None,
+                          help=t("cli.help.export_format"))
+    p_export.add_argument("--output", type=Path, default=None, metavar="PATH",
+                          help=t("cli.help.export_output"))
+    p_summary = sub.add_parser("summary", help=t("cli.help.summary"))
+    p_summary.add_argument("--days", type=float, default=None, metavar="N",
+                           help=t("cli.help.summary_days"))
+    p_summary.add_argument("--json", action="store_true",
+                           help="print the summary as JSON")
+    p_summary.add_argument("--output", type=Path, default=None, metavar="PATH",
+                           help=t("cli.help.export_output"))
     # routing: status.json だけを読む軽いコマンド (サービスへの取得はしない)。
     # 重い準備 (Poller / 画面) をしないよう、サブコマンドは共通の親パーサで受ける。
     p_routing = sub.add_parser("routing", help=t("cli.help.routing"))
@@ -1778,11 +1942,16 @@ def main(argv=None) -> int:
         return _cmd_doctor(args, cfg)
     if args.command == "pick":
         return _cmd_pick(args, cfg)  # 画面も status.json も触らないので先行して抜ける
+    if args.command == "export":
+        return _cmd_export(args, cfg)  # 保存済みの履歴を読むだけ (取得しない)
+    if args.command == "summary":
+        return _cmd_summary(args, cfg)  # 同じく保存済みの履歴だけを読む
     if args.command == "routing":
         # status.json を読むだけ (取得・描画なし) のため Poller / 画面の準備前に抜ける
         return _cmd_routing(args, cfg)
 
-    history = History(args.history) if args.history else History()
+    history = History(args.history, retention_days=cfg.history.retention_days) \
+        if args.history else History(retention_days=cfg.history.retention_days)
     poller = Poller(history, enabled=cfg.providers.enabled(), local=cfg.providers.local)
     screen = None if args.no_screen else _open_screen()
     applied_brightness = _apply_brightness(screen, cfg, None)
@@ -1874,6 +2043,9 @@ def main(argv=None) -> int:
         if reloaded:
             poller.enabled = cfg.providers.enabled()
             poller.local = cfg.providers.local
+            # 保持期間を変えたときは、次の整理から新しい日数を使う
+            # (値が変わったら解析キャッシュと整理のスロットルも捨てる)
+            _apply_history_settings(poller.history, cfg)
             providers.claude.set_token_refresh(cfg.providers.claude_token_refresh)
             providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
             providers.grok.set_token_refresh(cfg.providers.grok_token_refresh)

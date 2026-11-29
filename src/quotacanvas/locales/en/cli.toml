@@ -12,6 +12,11 @@ muse_action_id = "print the Muse Action ID on one line (app integration; from th
 muse_ingest = "store the Muse response fetched by the app (stdin; app integration)"
 refresh = "ask a running engine to redraw now (app integration: creates {path})"
 pick = "print which service is best to use right now, one line (app integration)"
+export = "export saved history as JSON or CSV (never fetches)"
+export_format = "output format (default: csv when --output ends in .csv, json otherwise)"
+export_output = "output file (default: stdout)"
+summary = "history summary per window for recent days (reads saved history only)"
+summary_days = "number of days to summarize (1-366, default: 7)"
 routing = "quota-aware AI worker routing (reads status.json only; never fetches)"
 routing_line = "one-line summary of the routing verdict (only when [routing] enabled = true); always exit 0"
 routing_check = "verdict for one worker: exit 3 on stop, a note for reserve/unknown, silent otherwise"
@@ -51,6 +56,30 @@ created = "Refresh requested at {path}. A running engine redraws within 1s"
 
 [pick]
 none = "No recommendation right now"
+
+[history]
+export_bad_format = "--format must be json or csv"
+bad_days = "--days must be a number of days between 1 and 366"
+export_written = "Wrote {rows} rows to {path}"
+write_failed = "Cannot write to {path} ({detail})"
+read_failed = "Cannot read {path}; stopped ({detail})"
+output_is_input = "Refusing to write over the history file ({path}); choose another path"
+
+[summary]
+header = "History summary for the last {days} days (retention {retention} days, as of {now})"
+empty = "No saved history yet (history.jsonl is missing or has no samples)"
+head = "{window}  {latest}"
+latest = "latest {used}% ({at})"
+change = "{change}% since {since}"
+reset_in_range = "the range crosses a reset; the change is only a reference"
+change_unknown = "not enough samples in the range to measure a change"
+pace = "avg {pace}%/day (over {days} days)"
+pace_unknown = "not enough data to measure an average pace"
+previous = "previous {used}%"
+reset_unknown = "no reset time"
+reset_passed = "reset time ({at}) has passed"
+reset = "reset {at} (in {span})"
+remaining = "{used}% left"
 
 [set_key]
 unknown_provider = "Unknown provider: {provider} (one of {choices})"

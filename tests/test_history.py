@@ -123,8 +123,9 @@ def encode_line(at, used, resets=None, window_id="claude:5h"):
     )
 
 
-def test_prune_drops_samples_older_than_8_days(tmp_path):
-    history = History(tmp_path / "history.jsonl")
+def test_prune_drops_samples_older_than_retention(tmp_path):
+    # 保持期間は指定できる。8 日を指定したときの従来の挙動を固定する。
+    history = History(tmp_path / "history.jsonl", retention_days=8)
     now = T0
     old_time = now - timedelta(days=9)
     edge_time = now - timedelta(days=7)
@@ -140,9 +141,22 @@ def test_prune_drops_samples_older_than_8_days(tmp_path):
     assert [s.used_percent for s in samples] == [2.0, 10.0]  # 9日前の行は消える
 
 
+def test_default_retention_keeps_samples_from_nine_days_ago(tmp_path):
+    # 既定は 8 日より長いので、旧版で消えていた 9 日前の行が残る
+    history = History(tmp_path / "history.jsonl")
+    path = tmp_path / "history.jsonl"
+    path.write_text(
+        encode_line(T0 - timedelta(days=9), 1.0) + "\n"
+        + encode_line(T0 - timedelta(days=7), 2.0) + "\n",
+        encoding="utf-8",
+    )
+    history.record([_win(used=10.0)], now=T0)
+    assert [s.used_percent for s in history.samples("claude:5h")] == [1.0, 2.0, 10.0]
+
+
 def test_prune_rewrites_at_most_once_per_hour(tmp_path):
     path = tmp_path / "history.jsonl"
-    history = History(path)
+    history = History(path, retention_days=8)
     now = T0
 
     # 1回目の record で prune が走り、9日前の行が消える

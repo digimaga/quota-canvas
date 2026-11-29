@@ -120,6 +120,8 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 .venv/bin/quota-canvas set-key devin            # Devin（Windsurf）の API キー
 .venv/bin/quota-canvas set-key muse             # muse.ai のログイン Cookie（Cookie ヘッダー）
 .venv/bin/quota-canvas pick                     # 今使う先を 1 行で表示（--json も可）
+.venv/bin/quota-canvas export --output history.csv   # 保存済みの履歴を CSV で書き出す（--format json|csv）
+.venv/bin/quota-canvas summary                   # 直近 7 日の窓ごとの履歴サマリ（--days N、--json も可）
 ./scripts/install-agent.sh                      # ログイン時に自動起動（--uninstall で解除）
 ./scripts/install-auto-update.sh                # 10 分ごとに main の新しい commit を取り込み、常駐を再起動（--uninstall で解除）
 ```
@@ -130,6 +132,7 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 
 - `display.windows` は表示する窓の選択・順序、`display.brightness` / `display.night` は明るさと夜間減光、`display.paused` は一時停止。`display.sleep_with_mac`（既定 true）は Mac のスリープに合わせて画面を消灯・復帰し、スリープ中は取得しない。`display.gauge` は `"remaining"`（残量）または `"used"`（使用量）。
 - `poll` は取得・再描画間隔、`pacing` はペース判定の閾値。`pacing.sleep` で睡眠帯を除いた起きている時間を基準にでき、`pacing.sleep.advice = "bedtime"` ならアドバイスの残り時間を寝るまでで表示する。
+- `history.retention_days` は使用率の履歴（`history.jsonl`）を残す日数（1〜366、既定 35）。長くすると週次・月次の傾向を見られ、短くすると次の整理で古い行が消える。延ばしても既存の履歴は書き換えない。
 - `providers.*.enabled` / `providers.*.windows` でプロバイダの有効・無効と表示する窓を指定する。窓が空の `[]` なら全部。`--only` / `--interval` / `--redraw` は設定ファイルより優先し、`--config PATH` で設定の場所を変えられる。
 
 メニューバーアプリとの連携は [docs/app-contract.md](docs/app-contract.md) を参照。`run` は再描画のたびに `~/Library/Application Support/quota-canvas/` へ `status.json` と `frame.png` を原子的に書く。`display.paused = true` の間は画面に送らず、`status.json` だけを更新する。アプリは `detect --json` / `config --json` / `config --set-json` / `set-key` / `refresh` でエンジンを操作する。
@@ -166,7 +169,8 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 
 #### 履歴・ペース・推薦
 
-- 履歴は `~/Library/Application Support/quota-canvas/history.jsonl` に 8 日分保存し、日別棒グラフと直近 24 時間の速度に使う。履歴が始まる前の日は「?」。
+- 履歴は `~/Library/Application Support/quota-canvas/history.jsonl` に既定 35 日分（`[history] retention_days` で 1〜366 日）保存し、日別棒グラフと直近 24 時間の速度に使う。履歴が始まる前の日は「?」。
+- 保存した履歴は `quota-canvas export`（JSON / CSV）で書き出し、`quota-canvas summary [--days N] [--json]` で窓ごとの傾向（最新の使用率・期間内の変化・平均ペース・前回の期間）を読める。どちらも保存済みファイルを読むだけで、サービスへの取得はしない。履歴が「存在するのに」読めないときは終了コード 1、まだ無いときは空の結果で成功する。
 - 判定は窓全体の平均速度と直近速度を半々に混ぜて予測する。リセット前に 100% に届くとペース超過。届かないときは、予測の使い残し E（100 − リセット時の予測使用率）を、残り時間の割合 q（睡眠帯を設定していれば起きている時間で数え、0〜1 に収める）に応じた許容幅 `end_tolerance + (early_tolerance - end_tolerance) * q`（既定は 2 と 10 ポイント）と比べる。E が許容幅より大きければ余裕あり、許容幅の半分以下なら適正ペース、その間は順調。旧設定の `pacing.tight` / `pacing.on_track` は読み込むが判定には使わない。経過 3% 未満かつ使用 5% 未満はリセット直後。直近 2 時間の使用増加が 1% 以上、かつ速度が混合速度の 1.5 倍以上で、そのままではリセット前に尽きるときは黄色のアドバイスに枯渇時刻を表示する。同じサービスの 5 時間枠などが先に尽きるときもアドバイスで触れる。文言は `src/quotacanvas/render.py` の `advice_text()` で決まる。
 - 英語表示では「余裕あり」を `Spare`、「適正ペース」を `Maxing out` と表示する。
 - リセットのたびに最終使用率を `periods.jsonl` に窓ごとに最新 20 件保存し、次の期間のカードに前回の残量を表示する。

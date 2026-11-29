@@ -12,6 +12,11 @@ muse_action_id = "Muse の Action ID を 1 行で出す (app 連携。キャッ�
 muse_ingest = "アプリが取った Muse の応答を保存する (stdin。app 連携)"
 refresh = "ask a running engine to redraw now (app 連携: {path} を作る)"
 pick = "今使うと得なサービスを 1 行で出す (app 連携)"
+export = "保存済みの履歴を JSON / CSV で出す (取得はしない)"
+export_format = "出力形式 (既定: --output が .csv なら csv、それ以外は json)"
+export_output = "出力先ファイル (省略時は標準出力)"
+summary = "直近の履歴サマリを窓ごとに出す (保存済みの履歴だけを読む)"
+summary_days = "集計する日数 (1〜366、既定: 7)"
 routing = "残量に応じた AI ワーカー振り分け判定 (status.json を読むだけ。取得はしない)"
 routing_line = "判定の 1 行サマリ ([routing] enabled = true のときだけ出す)。常に exit 0"
 routing_check = "ワーカー 1 件の判定: stop なら exit 3、reserve / unknown は注意 1 行、他は無言"
@@ -51,6 +56,30 @@ created = "反映要求を {path} に作成しました。run 中なら 1 秒以
 
 [pick]
 none = "いまおすすめのサービスはありません"
+
+[history]
+export_bad_format = "--format には json か csv を指定してください"
+bad_days = "--days には 1〜366 の日数を指定してください"
+export_written = "{path} に書き出しました（{rows} 件）"
+write_failed = "{path} に書き出せません ({detail})"
+read_failed = "{path} を読めないため中止しました ({detail})"
+output_is_input = "出力先に履歴のファイル ({path}) は指定できません。別のパスを指定してください"
+
+[summary]
+header = "直近 {days} 日の履歴サマリ（保存期間 {retention} 日 · {now} 時点）"
+empty = "保存されている履歴がありません（history.jsonl がまだ無いか、まだサンプルがありません）"
+head = "{window}  {latest}"
+latest = "最新 {used}%（{at}）"
+change = "{since} から {change}%"
+reset_in_range = "期間をまたいだため増減は参考値"
+change_unknown = "期間内の変化はまだ測れません"
+pace = "平均 {pace}%/日（{days} 日分）"
+pace_unknown = "平均ペースはまだ測れません"
+previous = "前回 {used}%"
+reset_unknown = "リセット時刻なし"
+reset_passed = "リセット時刻（{at}）を過ぎています"
+reset = "リセット {at}（あと {span}）"
+remaining = "残り {used}%"
 
 [set_key]
 unknown_provider = "未知のサービスです: {provider}（{choices} のいずれか）"

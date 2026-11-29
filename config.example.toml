@@ -78,6 +78,14 @@ interval = 900
 # 再描画の間隔 (秒)。最小 10
 redraw = 60
 
+[history]
+# 使用率のサンプル (history.jsonl) を残す日数。1〜366、既定 35。
+# 長くすると週次・月次の傾向を見られます。短くすると次の整理で古い行が消えます。
+# 延ばしても既存の history.jsonl は書き換えません（移行時に履歴を消さない）。
+# 保存した履歴は `quota-canvas export`（JSON / CSV）で書き出し、
+# `quota-canvas summary --days N` で窓ごとの傾向を読めます（どちらも取得はしない）。
+retention_days = 35
+
 [pacing]
 # 予測使い残しの許容幅 (percentage points)。残りの起きている時間の割合に応じて補間。
 # end_tolerance は early_tolerance 以下。旧 tight / on_track は読み込むが判定には使わない。

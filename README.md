@@ -120,6 +120,8 @@ QuotaCanvas fetches usage and shows whether the current pace will exhaust a quot
 .venv/bin/quota-canvas set-key devin            # Devin (Windsurf) API key
 .venv/bin/quota-canvas set-key muse             # muse.ai login Cookie (Cookie header)
 .venv/bin/quota-canvas pick                     # show a recommendation (--json is also available)
+.venv/bin/quota-canvas export --output history.csv   # export saved history as CSV (--format json|csv)
+.venv/bin/quota-canvas summary                   # last 7 days per window (--days N, --json too)
 ./scripts/install-agent.sh                      # start at login; --uninstall removes it
 ./scripts/install-auto-update.sh                # pull new main commits every 10 minutes and restart; --uninstall removes it
 ```
@@ -130,6 +132,7 @@ The config file is `~/.config/quota-canvas/config.toml`; see [config.example.tom
 
 - `display.windows` selects and orders windows; `display.brightness` / `display.night` control brightness and night dimming; `display.paused` pauses the screen. `display.sleep_with_mac` (default true) turns the screen off and restores it with the Mac; usage is not fetched while asleep. `display.gauge` is `"remaining"` or `"used"`.
 - `poll` controls fetch and redraw intervals; `pacing` controls pace thresholds. `pacing.sleep` can judge pace using waking hours, and `pacing.sleep.advice = "bedtime"` shows time until bedtime in the advice.
+- `history.retention_days` is how many days of usage history (`history.jsonl`) to keep (1–366, default 35). A longer period shows weekly and monthly trends; a shorter one drops old rows at the next prune. Raising it never rewrites the existing history.
 - `providers.*.enabled` / `providers.*.windows` enable services and select their windows; an empty `[]` means all windows. `--only` / `--interval` / `--redraw` override the config, and `--config PATH` selects another config file.
 
 See [docs/app-contract.md](docs/app-contract.md) for menu bar app integration. On every redraw, `run` atomically writes `status.json` and `frame.png` under `~/Library/Application Support/quota-canvas/`. While `display.paused = true`, it sends nothing to the screen and updates only `status.json`. The app controls the engine via `detect --json` / `config --json` / `config --set-json` / `set-key` / `refresh`.
@@ -166,7 +169,8 @@ The Routing settings tab enables routing, sets the remaining quota floor and dat
 
 #### History, pace and recommendations
 
-- Eight days of history are stored in `~/Library/Application Support/quota-canvas/history.jsonl`, for daily bar charts and the last 24 hours' rate. Days before history began show “?”.
+- `history.retention_days` days of history are stored in `~/Library/Application Support/quota-canvas/history.jsonl` (35 by default, 1–366 via `[history] retention_days`), for daily bar charts and the last 24 hours' rate. Days before history began show “?”.
+- Saved history can be exported with `quota-canvas export` (JSON or CSV) and read per window with `quota-canvas summary [--days N] [--json]` (latest usage, change in range, average pace, previous period). Both only read the saved files and never fetch from the services. When history exists but cannot be read they exit 1; when there is no history yet they succeed with an empty result.
 - Pace prediction blends the whole-window average and recent rate equally. Reaching 100% before reset means over pace. Otherwise let E = 100 minus projected use and q be the remaining fraction of the window (using waking time when sleep is configured, clamped to 0–1). The tolerance is `end_tolerance + (early_tolerance - end_tolerance) * q` (defaults 2 and 10 percentage points). E above the tolerance is spare, E at or below half the tolerance is tight, and the rest is on track. The legacy `pacing.tight` and `pacing.on_track` keys are accepted but ignored. Less than 3% elapsed and less than 5% used is fresh. If usage rose by at least 1% in the last two hours, the rate is at least 1.5 times the blended rate, and it would exhaust the quota before reset, yellow advice shows the projected exhaustion time. Advice also mentions another window of the same service, such as a five-hour window, if it runs out first. Wording is determined by `advice_text()` in `src/quotacanvas/render.py`.
 - The English display labels the spare state `Spare` and the tight state `Maxing out`.
 - On each reset, the final usage is saved in `periods.jsonl` (the latest 20 per window) and the next period's card shows the previous remaining amount.
