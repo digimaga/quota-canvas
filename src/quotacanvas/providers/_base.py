@@ -11,12 +11,15 @@ import json
 import math
 import os
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import keychain
@@ -38,6 +41,14 @@ READ_BUDGET = 30.0
 
 class CredentialError(Exception):
     """認証情報が無い・読めない。メッセージは秘密情報を含まない。"""
+
+
+class _ReadTimeout(TimeoutError):
+    """応答本文の読み取りが総時間の上限で打ち切られた。
+
+    TimeoutError の一種だが、接続は確立していてやり直しても直りにくいので
+    共通の再試行 (_is_retryable) の対象外にする。既存の呼び出し側は
+    TimeoutError として受け取れる (isinstance で互換)。"""
 
 
 # ------------------------------------------------------------------- types
@@ -221,6 +232,101 @@ def _open(request: urllib.request.Request, timeout: float) -> Any:
     return _OPENER.open(request, timeout=timeout)
 
 
+# ------------------------------------------------------------ HTTP retry
+# 一時的な失敗 (HTTP 502/503/504 と接続のタイムアウト・一時的な接続断) だけを、
+# API 呼出し 1 回につき最大 1 回、短く待ってやり直す。429 とその他の 4xx は
+# 対象外 (429 は provider ごとのバックオフが受け持つので、ここで待つと二重になる)。
+# 応答本文の読み取り途中の打ち切り (_read_bounded の TimeoutError など) も
+# 対象外で、接続の確立・応答ヘッダ待ちの失敗だけをやり直す。
+#
+# 呼出しをまたぐ記録は持たない。以前は (method, url) の再試行記録で外側の層との
+# 二重再試行を避けていたが、別のジョブ (同じ URL への独立した取得や、別々の
+# 本文を持つ POST) の再試行まで抑止してしまうため、やり直すかどうかは
+# その呼出し自身の失敗だけで決める。
+RETRY_DELAY = 1.0         # Retry-After が無いときの待ち秒
+RETRY_AFTER_MAX = 10.0    # Retry-After を尊重する上限 (長時間は待たない)
+_RETRY_CODES = (502, 503, 504)
+
+
+def _sleep(seconds: float) -> None:
+    """待つ (テストの差し替えポイント)。"""
+    time.sleep(seconds)
+
+
+def _is_connection_reason(exc: BaseException) -> bool:
+    """URLError.reason など、包まれた接続系の失敗がやり直す価値があるか。
+
+    接続のタイムアウト・一時的な接続断 (ConnectionError 系)・一時的な DNS の
+    失敗はやり直す。応答本文の読み取り打ち切り (_ReadTimeout)・証明書の
+    検証失敗・その他の OSError (設定違い) は、やり直しても直らないので対象外。"""
+    if isinstance(exc, (_ReadTimeout, ssl.SSLError)):
+        return False  # 読み取り打ち切り・証明書の失敗はやり直しても直らない
+    if isinstance(exc, (socket.timeout, TimeoutError, ConnectionError)):
+        return True
+    if isinstance(exc, socket.gaierror):  # DNS の一時的な失敗
+        return True
+    return False
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """一時的な失敗 (HTTP 502/503/504、接続のタイムアウト・一時的な接続断) か。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _RETRY_CODES
+    if isinstance(exc, urllib.error.URLError):
+        return _is_connection_reason(exc.reason)
+    return _is_connection_reason(exc)
+
+
+def _retry_wait(exc: BaseException) -> float:
+    """やり直す前の待ち秒。Retry-After があれば優先し、RETRY_AFTER_MAX で頭打ち。"""
+    headers = getattr(exc, "headers", None)
+    raw = headers.get("Retry-After") if headers is not None else None
+    seconds: Optional[float] = None
+    if raw:
+        text = str(raw).strip()
+        try:
+            value = float(text)
+        except ValueError:
+            value = None
+            try:
+                when = parsedate_to_datetime(text)
+            except (TypeError, ValueError, OverflowError):
+                when = None
+            if when is not None:
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                value = (when - _utc_now()).total_seconds()
+        if value is not None and math.isfinite(value):
+            seconds = max(0.0, min(value, RETRY_AFTER_MAX))
+    return RETRY_DELAY if seconds is None else seconds
+
+
+def _discard_body(exc: BaseException) -> None:
+    """HTTPError などの応答本体を閉じる (閉じられなくても失敗にしない)。"""
+    close = getattr(exc, "close", None)
+    if close is not None:
+        try:
+            close()
+        except (AttributeError, OSError):
+            pass
+
+
+def _open_with_retry(request: urllib.request.Request, timeout: float) -> Any:
+    """_open に、一時的な失敗の 1 回だけのやり直しを付ける。
+
+    やり直すかどうかは、この呼出し自身の失敗だけで決める (呼出しをまたぐ
+    記録は持たないので、別のジョブの再試行を抑止しない)。"""
+    try:
+        return _open(request, timeout)
+    except Exception as exc:  # noqa: BLE001 - 一時的な失敗だけを選んでやり直す
+        if not _is_retryable(exc):
+            raise
+        _discard_body(exc)
+        _sleep(_retry_wait(exc))
+        # 2 回目も失敗したらそのまま上げる (ここでさらにやり直すことはしない)。
+        return _open(request, timeout)
+
+
 def _set_sock_timeout(response: Any, seconds: float) -> None:
     """可能なら下の socket の受信タイムアウトを seconds にする。
 
@@ -251,7 +357,7 @@ class _DeadlineSocket:
     def _arm(self) -> None:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("response read timed out")
+            raise _ReadTimeout("response read timed out")
         self._sock.settimeout(max(min(self._io_timeout, remaining), 0.1))
 
     def recv_into(self, *args: Any, **kwargs: Any) -> Any:
@@ -292,7 +398,7 @@ def _read_bounded(response: Any, timeout: float = TIMEOUT,
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("response read timed out")
+                raise _ReadTimeout("response read timed out")
             if not wrapped:  # proxy が張れない fake などは従来どおり外側で設定
                 _set_sock_timeout(response, min(timeout, remaining))
             chunk = read(READ_CHUNK)
@@ -322,25 +428,134 @@ def _json_body(response: Any, timeout: float) -> Any:
 
 
 def http_get_json(url: str, headers: Dict[str, str], timeout: float = TIMEOUT) -> Any:
-    """GET url and return the decoded JSON body."""
+    """GET url and return the decoded JSON body (一時的な失敗は 1 回だけやり直す)。"""
     request = urllib.request.Request(url, headers=dict(headers), method="GET")
-    with _open(request, timeout) as response:
+    with _open_with_retry(request, timeout) as response:
         return _json_body(response, timeout)
 
 
 def http_post_json(url: str, headers: Dict[str, str], body: Dict[str, Any],
                    timeout: float = TIMEOUT) -> Any:
-    """POST url with a JSON body and return the decoded JSON response."""
+    """POST url with a JSON body and return the decoded JSON response
+    (一時的な失敗は 1 回だけやり直す)。"""
     data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers=dict(headers), method="POST")
-    with _open(request, timeout) as response:
+    with _open_with_retry(request, timeout) as response:
         return _json_body(response, timeout)
 
 
 # ------------------------------------------------------------ error summary
 
+class ErrorKind(str, Enum):
+    """取得失敗の種類。error 文字列の prefix としてだけ表に出し、
+    status.json の形は変えない。"""
+
+    RELOGIN = "relogin"     # 再ログインが必要 (資格情報なし・期限切れ・401/403)
+    TRANSIENT = "transient"  # 一時障害 (5xx・接続断・レート制限)。時間をおいて再試行
+    PARSE = "parse"         # 応答の解析失敗 (壊れた JSON・想定外の形)
+    PERMANENT = "permanent"  # その他の失敗 (設定違い・想定外の例外)
+
+
+#: error 文字列に付ける短い prefix (英語・空白なし)。status.json を見る側が
+#: 文字列の前方一致で種類を判別できるようにする。
+ERROR_PREFIX = {
+    ErrorKind.RELOGIN: "relogin:",
+    ErrorKind.TRANSIENT: "transient:",
+    ErrorKind.PARSE: "parse:",
+    ErrorKind.PERMANENT: "permanent:",
+}
+
+
+def _classify(exc: BaseException) -> ErrorKind:
+    """例外から種類を決める。メッセージ (秘密を含みうる) は見ない。
+
+    再試行 (_is_retryable) の対象になる一時的な失敗は TRANSIENT に揃える
+    (接続のタイムアウト・一時的な接続断・DNS の一時的な失敗)。証明書の
+    検証失敗は、やり直しても直らない設定側の問題なので PERMANENT。"""
+    if isinstance(exc, (CredentialError, KeychainError)):
+        return ErrorKind.RELOGIN
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code in (401, 403):
+            return ErrorKind.RELOGIN
+        if exc.code == 429 or exc.code >= 500:
+            return ErrorKind.TRANSIENT
+        return ErrorKind.PERMANENT
+    if isinstance(exc, urllib.error.URLError):
+        # URL 層の失敗は基本もう一度で直る可能性がある (接続拒否・切断・DNS)。
+        # ただし証明書・TLS は設定側の問題なので PERMANENT。
+        return (ErrorKind.PERMANENT if isinstance(exc.reason, ssl.SSLError)
+                else ErrorKind.TRANSIENT)
+    # SSLCertVerificationError は OSError と ValueError の両方を継承するので、
+    # ValueError (PARSE) より先に判定する。
+    if isinstance(exc, ssl.SSLError):
+        return ErrorKind.PERMANENT
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError,
+                        http.client.IncompleteRead)):
+        return ErrorKind.PARSE
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return ErrorKind.PARSE
+    return _classify_reason(exc)
+
+
+def _classify_reason(exc: BaseException) -> ErrorKind:
+    """URLError.reason や裸の例外から、接続系の種類を決める。"""
+    if isinstance(exc, ssl.SSLError):
+        return ErrorKind.PERMANENT  # 証明書・プロトコルの失敗は設定側の問題
+    if isinstance(exc, (socket.timeout, TimeoutError, ConnectionError)):
+        return ErrorKind.TRANSIENT
+    if isinstance(exc, socket.gaierror):
+        return ErrorKind.TRANSIENT
+    return ErrorKind.PERMANENT
+
+
+#: _short_reason が返す例外クラス名のうち、接続系 (再試行対象) と TLS 系のもの。
+#: prefix の無い error 文字列から種類を戻すための表。
+_CONNECTION_ERROR_NAMES = (
+    "ConnectionResetError", "ConnectionError", "ConnectionRefusedError",
+    "ConnectionAbortedError", "BrokenPipeError", "gaierror",
+)
+_TLS_ERROR_NAMES = ("SSLError", "SSLCertVerificationError")
+
+
+def classify_error(value: str) -> Optional[ErrorKind]:
+    """error 文字列から種類を戻す。
+
+    prefix 付き (describe_error の出力) ならそれを、prefix の無い従来の短い
+    reason ("HTTP 401" など) なら内容から推定する。判別できなければ None。
+    """
+    if not isinstance(value, str):
+        return None
+    for kind, prefix in ERROR_PREFIX.items():
+        if value.startswith(prefix):
+            return kind
+    head = value.split(" ", 1)[0].upper()
+    if head.startswith("HTTP"):
+        try:
+            code = int(value.split(" ", 1)[1].strip())
+        except (IndexError, ValueError):
+            return None
+        if code in (401, 403):
+            return ErrorKind.RELOGIN
+        if code == 429 or code >= 500:
+            return ErrorKind.TRANSIENT
+        return ErrorKind.PERMANENT
+    if value in ("timeout", "network error"):
+        return ErrorKind.TRANSIENT
+    if value in _CONNECTION_ERROR_NAMES:
+        return ErrorKind.TRANSIENT
+    if value in _TLS_ERROR_NAMES:
+        return ErrorKind.PERMANENT
+    if value in ("invalid JSON", "IncompleteRead", "ValueError", "KeyError",
+                 "TypeError", "UnicodeDecodeError", "JSONDecodeError"):
+        return ErrorKind.PARSE
+    return None
+
+
 def _short_reason(exc: BaseException) -> str:
-    """Short, secret-free description of a fetch failure."""
+    """Short, secret-free description of a fetch failure.
+
+    従来どおり prefix は付けない (status.json と既存テストの互換のため)。
+    種類も一緒に出したいときは describe_error を使う。"""
     if isinstance(exc, (CredentialError, KeychainError)):
         return str(exc)
     if isinstance(exc, urllib.error.HTTPError):
@@ -354,6 +569,15 @@ def _short_reason(exc: BaseException) -> str:
     if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
         return "invalid JSON"
     return type(exc).__name__  # never embed exception text (may contain secrets)
+
+
+def describe_error(exc: BaseException) -> str:
+    """例外を「種類の prefix + 短い理由」の文字列にする。秘密は含めない。
+
+    例: "transient:HTTP 503", "relogin:HTTP 401", "parse:invalid JSON"。
+    _short_reason の出力の前に ERROR_PREFIX を足した形なので、前方一致で
+    種類を判別できる。"""
+    return ERROR_PREFIX[_classify(exc)] + _short_reason(exc)
 
 
 def locate_api_key(provider: str, variable: str) -> Tuple[str, str]:

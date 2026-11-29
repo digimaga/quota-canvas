@@ -429,7 +429,7 @@ class Poller:
                     # 失敗中も最後の成功データを表示し続ける (経過時間は問わない)。
                     # 表示用に失敗理由だけ添える (last_good 本体・last-good.json
                     # は stale_error を含まないまま)。
-                    u = replace(prev, stale_error=u.error)
+                    u = replace(prev, stale_error=u.error, error_kind=u.error_kind)
             else:
                 self._clear_backoff(pid)
                 self.last_good[u.provider] = u

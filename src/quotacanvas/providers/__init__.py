@@ -19,9 +19,10 @@ from ..i18n import t
 from ..models import ProviderUsage, Window  # noqa: F401  (re-export)
 from ._base import (  # noqa: F401  (re-export)
     TIMEOUT, USER_AGENT,
-    CredentialError, Detection, Provider,
-    _from_epoch, _from_epoch_millis, _parse_iso, _short_reason, _utc_now,
-    _window_identity, http_get_json, http_post_json,
+    CredentialError, Detection, ErrorKind, Provider,
+    _classify, _from_epoch, _from_epoch_millis, _parse_iso, _short_reason,
+    _utc_now, _window_identity, classify_error, describe_error, http_get_json,
+    http_post_json,
 )
 from . import claude, codex, gemini, glm, grok, openrouter, deepseek, kimi, opencode, devin, muse, opendesign, commandcode, local  # noqa: F401
 
@@ -80,6 +81,7 @@ def fetch_all(now: Optional[datetime] = None,
     `enabled` が集合なら、その中に含まれる provider だけを取得する。
     HTTP 429 のときは error "HTTP 429" に加えて Retry-After (秒) を
     ProviderUsage.retry_after に入れる (ヘッダが無ければ None)。
+    失敗の種類は error_kind に入れる (error の文字列は従来の短い理由のまま)。
     """
     moment = now if now is not None else _utc_now()
     results: List[ProviderUsage] = []
@@ -89,11 +91,13 @@ def fetch_all(now: Optional[datetime] = None,
         try:
             usage = provider.fetch(moment)
         except urllib.error.HTTPError as exc:
-            usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment)
+            usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
+                                  error_kind=_classify(exc).value)
             if exc.code == 429:
                 usage.retry_after = _retry_after_seconds(exc, moment)
         except Exception as exc:  # noqa: BLE001 - 常に usage に変換する
-            usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment)
+            usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
+                                  error_kind=_classify(exc).value)
         if usage.fetched_at is None:
             usage.fetched_at = moment
         results.append(usage)
@@ -163,7 +167,8 @@ def detect_all(now: Optional[datetime] = None) -> List[Dict[str, Any]]:
                 usage = provider.fetch(moment)
             except Exception as exc:  # noqa: BLE001
                 usage = ProviderUsage(pid, provider.name, [],
-                                      _short_reason(exc), moment)
+                                      _short_reason(exc), moment,
+                                      error_kind=_classify(exc).value)
         out.append(_detect_entry(provider, detection, usage))
     return out
 

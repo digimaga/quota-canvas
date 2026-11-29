@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from quotacanvas import providers
-from quotacanvas.providers import CredentialError, opendesign
+from quotacanvas.providers import CredentialError, _base, opendesign
 
 NOW = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 UTC = timezone.utc
@@ -570,93 +570,124 @@ def test_fetch_non_json_snapshot_is_error(monkeypatch):
 
 
 # ------------------------------------------------------------------ retry
+# 再試行は OpenDesign 独自の層ではなく、共通 helper (http_get_json →
+# _base._open_with_retry) が API 呼出し 1 回につき 1 回だけ行う。
+# ここでは _base._open / _base._sleep を差し替えて、実際に待たずに回数を数える。
+
+CURRENT_URL = "https://amr-api.open-design.ai/api/v1/workspaces/current"
+SNAPSHOT_URL = (
+    "https://amr-api.open-design.ai/api/v1/workspaces/ws-dummy/billing/snapshot")
+
+
+class _JsonResponse:
+    """_read_bounded が読める最小の応答 (JSON 本文つき)。"""
+
+    def __init__(self, payload) -> None:
+        self._body = json.dumps(payload).encode("utf-8")
+        self.length = None
+        self.fp = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read1(self, amt=None):
+        chunk, self._body = self._body[:amt], self._body[amt:]
+        return chunk
+
+    read = read1
+
 
 def _record_sleep(monkeypatch):
-    """time.sleep の呼び出しを記録し、実際には待たないようにする。"""
-    import time as time_module
+    """_base._sleep を記録だけにして、実際には待たないようにする。"""
     sleeps = []
-    monkeypatch.setattr(time_module, "sleep", sleeps.append)
+    monkeypatch.setattr(_base, "_sleep", sleeps.append)
     return sleeps
+
+
+def _patch_open(monkeypatch, handler):
+    """_base._open を handler(url, count) に差し替え、呼ばれた URL を記録する。"""
+    calls = []
+
+    def fake_open(request, timeout):
+        calls.append(request.full_url)
+        outcome = handler(request.full_url, len(calls))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return _JsonResponse(outcome)
+
+    monkeypatch.setattr(_base, "_open", fake_open)
+    return calls
+
+
+def _ok(url: str):
+    return {"workspaceId": "ws-dummy"} if url.endswith("/workspaces/current") \
+        else SNAPSHOT
 
 
 @pytest.mark.parametrize("code", [502, 503, 504])
 def test_fetch_retries_5xx_then_succeeds(monkeypatch, code):
-    """一時的な 502/503/504 は RETRY_DELAY 秒待って 1 回だけやり直す。"""
+    """一時的な 502/503/504 は共通 helper が 1 回だけやり直す。"""
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
-    monkeypatch.setattr(opendesign, "RETRY_DELAY", 7.0)
     sleeps = _record_sleep(monkeypatch)
-    calls = []
 
-    def flaky(url, headers, timeout=providers.TIMEOUT):
-        calls.append({"url": url, "timeout": timeout})
-        if len(calls) == 1:
-            raise urllib.error.HTTPError(url, code, "err", None, None)
-        if url.endswith("/api/v1/workspaces/current"):
-            return {"workspaceId": "ws-dummy"}
-        return SNAPSHOT
+    def handler(url, count):
+        if count == 1:
+            return urllib.error.HTTPError(url, code, "err", None, None)
+        return _ok(url)
 
-    monkeypatch.setattr(opendesign, "http_get_json", flaky)
+    calls = _patch_open(monkeypatch, handler)
     usage = opendesign.fetch(NOW)
     assert usage.error is None
     assert [w.id for w in usage.windows] == [
         "opendesign:5h", "opendesign:weekly"]
-    assert len(calls) == 3  # current 2 回 + snapshot 1 回
-    assert sleeps == [7.0]  # RETRY_DELAY で 1 回だけ待つ
-    # 2 回目の GET は最悪の所要時間を抑えるため timeout=TIMEOUT/2
-    assert calls[0]["timeout"] == providers.TIMEOUT
-    assert calls[1]["timeout"] == providers.TIMEOUT / 2
-    assert calls[2]["timeout"] == providers.TIMEOUT
+    assert calls == [CURRENT_URL, CURRENT_URL, SNAPSHOT_URL]
+    assert sleeps == [_base.RETRY_DELAY]      # 待つのは 1 回だけ
 
 
 def test_fetch_retries_503_on_snapshot_too(monkeypatch):
     """やり直しは workspaces/current と billing/snapshot の各 GET ごと。"""
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
-    monkeypatch.setattr(opendesign, "RETRY_DELAY", 0)
-    calls = []
+    _record_sleep(monkeypatch)
 
-    def flaky(url, headers, timeout=providers.TIMEOUT):
-        calls.append(url)
-        if url.endswith("/billing/snapshot") and len(calls) == 2:
-            raise urllib.error.HTTPError(url, 503, "err", None, None)
-        if url.endswith("/api/v1/workspaces/current"):
-            return {"workspaceId": "ws-dummy"}
-        return SNAPSHOT
+    def handler(url, count):
+        if count == 2:  # snapshot の 1 回目
+            return urllib.error.HTTPError(url, 503, "err", None, None)
+        return _ok(url)
 
-    monkeypatch.setattr(opendesign, "http_get_json", flaky)
+    calls = _patch_open(monkeypatch, handler)
     usage = opendesign.fetch(NOW)
     assert usage.error is None
-    assert len(calls) == 3  # current 1 回 + snapshot 2 回
+    assert calls == [CURRENT_URL, SNAPSHOT_URL, SNAPSHOT_URL]
 
 
-def test_fetch_second_503_is_failure(monkeypatch):
-    """2 回目も 503 なら今までどおりの失敗扱い (呼び出しは 2 回で終わる)。"""
+def test_fetch_second_503_is_failure_without_extra_retry(monkeypatch):
+    """2 回目も 503 なら失敗で終わる (共通 helper の 1 回を超えてやり直さない)。"""
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
-    monkeypatch.setattr(opendesign, "RETRY_DELAY", 0)
-    calls = []
+    sleeps = _record_sleep(monkeypatch)
 
-    def always_503(url, headers, timeout=providers.TIMEOUT):
-        calls.append(url)
-        raise urllib.error.HTTPError(url, 503, "err", None, None)
+    def handler(url, count):
+        return urllib.error.HTTPError(url, 503, "err", None, None)
 
-    monkeypatch.setattr(opendesign, "http_get_json", always_503)
+    calls = _patch_open(monkeypatch, handler)
     with pytest.raises(urllib.error.HTTPError) as excinfo:
         opendesign.fetch(NOW)
     assert excinfo.value.code == 503
-    assert len(calls) == 2
+    assert len(calls) == 2                 # 1 回 + やり直し 1 回だけ
+    assert len(sleeps) == 1                # 二重に待たない
 
 
 def test_fetch_does_not_retry_401(monkeypatch):
     """401 は 1 回で終わる (CredentialError。sleep も呼ばない)。"""
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
-    monkeypatch.setattr(opendesign, "RETRY_DELAY", 0)
     sleeps = _record_sleep(monkeypatch)
-    calls = []
 
-    def unauthorized(url, headers, timeout=providers.TIMEOUT):
-        calls.append(url)
-        raise urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
+    def handler(url, count):
+        return urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
 
-    monkeypatch.setattr(opendesign, "http_get_json", unauthorized)
+    calls = _patch_open(monkeypatch, handler)
     with pytest.raises(CredentialError):
         opendesign.fetch(NOW)
     assert len(calls) == 1
@@ -666,15 +697,12 @@ def test_fetch_does_not_retry_401(monkeypatch):
 @pytest.mark.parametrize("code", [400, 404, 429])
 def test_fetch_does_not_retry_other_4xx(monkeypatch, code):
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
-    monkeypatch.setattr(opendesign, "RETRY_DELAY", 0)
     sleeps = _record_sleep(monkeypatch)
-    calls = []
 
-    def fail(url, headers, timeout=providers.TIMEOUT):
-        calls.append(url)
-        raise urllib.error.HTTPError(url, code, "err", None, None)
+    def handler(url, count):
+        return urllib.error.HTTPError(url, code, "err", None, None)
 
-    monkeypatch.setattr(opendesign, "http_get_json", fail)
+    calls = _patch_open(monkeypatch, handler)
     with pytest.raises(urllib.error.HTTPError):
         opendesign.fetch(NOW)
     assert len(calls) == 1
@@ -689,39 +717,63 @@ def test_fetch_does_not_retry_other_4xx(monkeypatch, code):
 def test_fetch_retries_timeout_then_succeeds(monkeypatch, exc):
     """接続・応答待ちのタイムアウトも 1 回だけやり直す。"""
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
-    monkeypatch.setattr(opendesign, "RETRY_DELAY", 0)
-    calls = []
+    _record_sleep(monkeypatch)
 
-    def flaky(url, headers, timeout=providers.TIMEOUT):
-        calls.append(url)
-        if len(calls) == 1:
-            raise exc
-        if url.endswith("/api/v1/workspaces/current"):
-            return {"workspaceId": "ws-dummy"}
-        return SNAPSHOT
+    def handler(url, count):
+        if count == 1:
+            return exc
+        return _ok(url)
 
-    monkeypatch.setattr(opendesign, "http_get_json", flaky)
+    calls = _patch_open(monkeypatch, handler)
     usage = opendesign.fetch(NOW)
     assert usage.error is None
-    assert len(calls) == 3
+    assert calls == [CURRENT_URL, CURRENT_URL, SNAPSHOT_URL]
 
 
 def test_fetch_does_not_retry_other_url_errors(monkeypatch):
-    """タイムアウト以外の URLError (例 接続拒否) はやり直さない。"""
+    """タイムアウト以外の URLError (例 接続拒否の素の OSError) はやり直さない。"""
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
-    monkeypatch.setattr(opendesign, "RETRY_DELAY", 0)
     sleeps = _record_sleep(monkeypatch)
-    calls = []
 
-    def refused(url, headers, timeout=providers.TIMEOUT):
-        calls.append(url)
-        raise urllib.error.URLError(OSError("connection refused"))
+    def handler(url, count):
+        return urllib.error.URLError(OSError("connection refused"))
 
-    monkeypatch.setattr(opendesign, "http_get_json", refused)
+    calls = _patch_open(monkeypatch, handler)
     with pytest.raises(urllib.error.URLError):
         opendesign.fetch(NOW)
     assert len(calls) == 1
     assert sleeps == []
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_fetch_all_classifies_auth_failure_as_relogin(monkeypatch, code):
+    """401/403 は CredentialError → error_kind が relogin 系になり、
+    従来の error 文字列 (vela login を促す日本語) は変えない。"""
+    monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
+    _record_sleep(monkeypatch)
+
+    def handler(url, count):
+        return urllib.error.HTTPError(url, code, "Denied", None, None)
+
+    _patch_open(monkeypatch, handler)
+    usage = providers.fetch_all(NOW, enabled={"opendesign"})[0]
+    assert usage.error_kind == _base.ErrorKind.RELOGIN.value
+    assert "vela login" in usage.error       # 従来の短い理由のまま
+    assert not usage.error.startswith("relogin:")
+
+
+def test_fetch_all_classifies_second_502_failure_as_transient(monkeypatch):
+    """2 回続けて一時障害でも error_kind は transient、error は "HTTP 502"。"""
+    monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
+    _record_sleep(monkeypatch)
+
+    def handler(url, count):
+        return urllib.error.HTTPError(url, 502, "err", None, None)
+
+    _patch_open(monkeypatch, handler)
+    usage = providers.fetch_all(NOW, enabled={"opendesign"})[0]
+    assert usage.error == "HTTP 502"          # 既存判定の互換
+    assert usage.error_kind == _base.ErrorKind.TRANSIENT.value
 
 
 # ---------------------------------------------------------------- provider

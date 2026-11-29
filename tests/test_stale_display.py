@@ -84,6 +84,23 @@ def test_failure_uses_old_last_good_with_stale_error(tmp_path, monkeypatch):
     assert "stale_error" not in on_disk["claude"]
 
 
+def test_failure_keeps_error_kind_on_last_good(tmp_path, monkeypatch):
+    """stale 表示へ失敗の種類も載せる (401/403 と一時失敗を区別できる)。"""
+    good = _usage("claude", [_win("claude", "weekly", 30.0)], fetched_at=OLD)
+    LastGood(tmp_path / LAST_GOOD).set(good)
+
+    def failing(pid, now):
+        usage = _usage(pid, error="HTTP 401", fetched_at=now)
+        usage.error_kind = "relogin"
+        return usage
+
+    FakeFetch(monkeypatch, failing)
+    shown = _poller(tmp_path).fetch(NOW)[0]
+    assert shown.stale_error == "HTTP 401"
+    assert shown.error_kind == "relogin"
+    assert shown.error is None  # error 文字列の互換は変えず、内部属性だけ残す
+
+
 def test_429_backoff_uses_old_last_good_with_stale_error(tmp_path, monkeypatch):
     # (b) 429 バックオフ中 (_deferred_usage) も last_good を stale_error 付きで
     good = _usage("claude", [_win("claude", "weekly", 30.0)], fetched_at=OLD)

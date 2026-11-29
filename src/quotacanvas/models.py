@@ -103,6 +103,10 @@ class ProviderUsage:
     stale_error: Optional[str] = None    # current fetch failure while showing last good data
     balances: List[Balance] = field(default_factory=list)
     slots: Optional[LocalSlots] = None   # providers.local.<名前> の並列枠 (成功時)
+    # 失敗の種類 (providers._base.ErrorKind の値の文字列)。error の短い理由とは
+    # 別に、機械が再試行・再ログインを判断するために持つ内部属性。status.json や
+    # last-good.json には書き出さない。既存の位置引数を壊さないよう末尾に置く。
+    error_kind: Optional[str] = None
 
 
 @dataclass
