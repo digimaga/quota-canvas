@@ -734,6 +734,25 @@ not reuse it for an empty answer (a cancelled plan) or after a 401/403 (the
 cached subscription is cleared and the login error is reported). A 401/403 means
 the login expired (`cmd login` again).
 
+### Additional API key accounts
+
+The engine accepts `[providers.<provider>.accounts.<name>]` for `glm`,
+`opendesign`, `commandcode`, `opencode`, `devin`, `openrouter`, `deepseek`,
+and `kimi`. Account names use 1–40 lowercase ASCII letters, digits, underscores,
+or hyphens, start with a letter or digit, and reserve `default`. Each entry has
+its own `enabled` flag (default `true`) and `windows` display list (empty =
+all). An enabled extra account still fetches when its base provider is disabled,
+for example with `enabled = false` in `[providers.glm]`.
+
+The provider ID is `<provider>@<name>` and the window ID is
+`<provider>@<name>:<window>`. Use `quota-canvas set-key glm@work` to store a key
+for `[providers.glm.accounts.work]`. The engine reads that exact Keychain item,
+reports quotas separately, and does not select or inject credentials into
+workers. The CLI exposes the extra-account data. On TURZX, add the ID to
+`layout.panels` to display it. The menu bar does not display it. Routing
+requires an explicit account ID in `[routing.workers]`,
+such as `glm-work = ["glm@work:*"]`.
+
 ## Config keys the app edits
 
 | key | type | UI |

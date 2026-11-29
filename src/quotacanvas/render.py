@@ -31,6 +31,7 @@ from typing import Collection, Dict, List, Optional, Sequence, Tuple, Union
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .accounts import account_identity, base_provider
 from .platform_support import appearance
 from .i18n import t
 from .models import Balance, Pace, PaceStatus, ProviderUsage, Window
@@ -130,7 +131,8 @@ def _brand_color(colors, provider):
     """Theme color for `provider`: caller override first, then BRAND_COLORS,
     then the neutral gray default. local:<名前> は個別指定が無ければ "local"
     の色 (ローカルサーバーは名前が設定依存なので 1 色に統一)。"""
-    c = (colors or {}).get(provider) or BRAND_COLORS.get(provider)
+    base = base_provider(provider)
+    c = (colors or {}).get(provider) or (colors or {}).get(base) or BRAND_COLORS.get(base)
     if c is None and provider.startswith("local:"):
         c = BRAND_COLORS.get("local")
     if c is None:
@@ -1050,7 +1052,8 @@ def auto_layout(cards):
     small columns so everything fits in AUTO_COLUMNS columns (n=5: large3+
     small2, ..., n=8: small8). More than MAX_SERVICES services are dropped.
     An error service becomes a panel with main = provider id."""
-    groups = _group_services(cards)[:MAX_SERVICES]
+    groups = _group_services([(pu, pace) for pu, pace in cards
+                              if account_identity(pu.provider) is None])[:MAX_SERVICES]
     n = len(groups)
     n_large = n if n <= AUTO_COLUMNS else MAX_SERVICES - n   # n=5..8 -> 3, 2, 1, 0
     # Balance-only panels occupy small slots; retain the old layout otherwise.
@@ -1142,7 +1145,7 @@ def _resolve_second(g, main_win, spec):
             if p.window.id == wanted:
                 return (g, pu, p)
         return None
-    if spec.second_bar is None and g["provider"] not in SECOND_BAR_AUTO:
+    if spec.second_bar is None and base_provider(g["provider"]) not in SECOND_BAR_AUTO:
         return None
     day = timedelta(days=1)
     if main_win.length < day:
@@ -1326,7 +1329,7 @@ def calendar_marks(cards, year, month):
     order = []  # type: List[Tuple[str, str]]
     found = {}  # type: Dict[str, set]
     for pu, pace in cards:
-        if pace is None:
+        if pace is None or account_identity(pu.provider):
             continue
         win = pace.window
         if win.resets_at is None or win.length <= timedelta(days=1):

@@ -23,6 +23,7 @@ from ..models import Balance, ProviderUsage, Window
 from ._base import (
     USER_AGENT, CredentialError, Detection, Provider,
     _parse_iso, _window_identity, finite_number, http_get_json,
+    read_account_key,
 )
 
 DEFAULT_API_URL = "https://amr-api.open-design.ai"
@@ -221,8 +222,11 @@ def _workspace_id(data: Any) -> str:
     return workspace_id.strip()
 
 
-def fetch(now: datetime) -> ProviderUsage:
-    key, api_url, _source = locate_opendesign_credentials()
+def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
+    if account:
+        key, api_url = read_account_key(account), DEFAULT_API_URL
+    else:
+        key, api_url, _source = locate_opendesign_credentials()
     headers = {
         "Authorization": "Bearer " + key,
         "Accept": "application/json",

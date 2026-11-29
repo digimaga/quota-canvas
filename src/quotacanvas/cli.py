@@ -22,6 +22,7 @@ from PIL import Image
 
 from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, history_export, keychain, macpower, providers
 from . import service_status
+from .accounts import ApiAccount, account_identity
 from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
 from .config import (
     DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, apply_config_changes, brightness_for, config_from_dict,
@@ -307,9 +308,11 @@ class Poller:
     def __init__(self, history: History, enabled: Optional[Set[str]] = None,
                  last_good_path: Optional[Path] = None, record: bool = True,
                  local: Optional[Dict[str, Any]] = None,
-                 backoff_path: Optional[Path] = None):
+                 backoff_path: Optional[Path] = None,
+                 accounts: Optional[Dict[str, ApiAccount]] = None):
         self.history = history
         self.enabled = enabled  # None なら全部、集合ならその provider だけ取得
+        self.accounts = dict(accounts or {})
         # ローカル LLM サーバー ([providers.local.<名前>] の {名前: 設定})。
         # REGISTRY とは別経路で毎回 /metrics を読む (last-good を使わない)。
         self.local: Dict[str, Any] = dict(local) if local else {}
@@ -403,7 +406,9 @@ class Poller:
                            failed_at=err.fetched_at if err else None)
         if err is not None:
             return err
-        return ProviderUsage(pid, providers.REGISTRY[pid].name, [], "HTTP 429",
+        entry = self.accounts.get(pid)
+        provider = providers.account_provider(entry) if entry else providers.REGISTRY[pid]
+        return ProviderUsage(pid, provider.name, [], "HTTP 429",
                              error_kind="transient")
 
     # -------------------------------------------------------------- fetch
@@ -412,7 +417,8 @@ class Poller:
         fetch_enabled: Optional[Set[str]] = \
             set(self.enabled) if self.enabled is not None else None
         # fetch_all と同じ順序 (REGISTRY 順) を保つため、枠を先に計算する。
-        order = [pid for pid in providers.REGISTRY
+        order = [pid for pid in (*providers.REGISTRY,
+                                 *(a.id for a in self.accounts.values() if a.enabled))
                  if fetch_enabled is None or pid in fetch_enabled]
         deferred: Dict[str, ProviderUsage] = {}
         active: Set[str] = set()
@@ -425,7 +431,8 @@ class Poller:
         if deferred:
             # バックオフ中のサービスは取りに行かない (enabled を絞る)。
             fetch_enabled = active
-        fetched = providers.fetch_all(now, enabled=fetch_enabled)
+        account_options = {"accounts": self.accounts} if self.accounts else {}
+        fetched = providers.fetch_all(now, enabled=fetch_enabled, **account_options)
         by_pid = {u.provider: u for u in fetched}
         result: List[ProviderUsage] = []
         for pid in order:
@@ -881,8 +888,10 @@ def _cmd_config(args, cfg: Config) -> int:
     print()
     print(t("cli.config.window_ids"))
     enabled = cfg.providers.enabled()
-    usages = {u.provider: u for u in providers.fetch_all(datetime.now(timezone.utc), enabled=enabled)}
-    for name in PROVIDERS:
+    account_options = {"accounts": cfg.providers.accounts} if cfg.providers.accounts else {}
+    usages = {u.provider: u for u in providers.fetch_all(
+        datetime.now(timezone.utc), enabled=enabled, **account_options)}
+    for name in (*PROVIDERS, *cfg.providers.accounts):
         if name not in enabled:
             print("  %-7s %s" % (name, t("cli.config.disabled", name=name)))
             continue
@@ -991,8 +1000,8 @@ def _cmd_config_set_json(args) -> int:
     """config --set-json: stdin の JSON で設定を丸ごと置き換えて保存する。"""
     raw = sys.stdin.read()
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        data = json.loads(raw, object_pairs_hook=_unique_config_keys)
+    except ValueError as exc:
         return _fail(t("cli.set_json.bad_json", detail=exc))
     try:
         cfg = config_from_dict(data)
@@ -1012,7 +1021,7 @@ def _cmd_config_set_json(args) -> int:
 
 def _cmd_config_apply_json(args) -> int:
     try:
-        data = json.loads(sys.stdin.read())
+        data = json.loads(sys.stdin.read(), object_pairs_hook=_unique_config_keys)
         if not isinstance(data, dict) or not isinstance(data.get("original"), dict) or not isinstance(data.get("edited"), dict):
             raise ConfigError("original and edited must be JSON objects")
         cfg = apply_config_changes(data["original"], data["edited"], args.config)
@@ -1023,6 +1032,15 @@ def _cmd_config_apply_json(args) -> int:
                        detail=exc.strerror or exc))
     _print_json(config_to_dict(cfg))
     return 0
+
+
+def _unique_config_keys(pairs: List[Tuple[str, Any]]) -> dict:
+    data: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError(t("config.duplicate_key", name=key))
+        data[key] = value
+    return data
 
 
 def _cmd_notifications_plan() -> int:
@@ -1708,7 +1726,12 @@ def _cmd_set_key(args) -> int:
     """
     if args.provider.startswith("local:"):
         return _set_local_key(args.provider[len("local:"):], args)
-    provider = providers.REGISTRY.get(args.provider)
+    identity = account_identity(args.provider)
+    if identity:
+        base, name, pid = identity
+        provider = providers.account_provider(ApiAccount(base, name, pid))
+    else:
+        provider = providers.REGISTRY.get(args.provider)
     if provider is None:
         return _fail(t("cli.set_key.unknown_provider", provider=args.provider,
                        choices=" / ".join(providers.REGISTRY)))
@@ -2017,7 +2040,8 @@ def main(argv=None) -> int:
 
     history = History(args.history, retention_days=cfg.history.retention_days) \
         if args.history else History(retention_days=cfg.history.retention_days)
-    poller = Poller(history, enabled=cfg.providers.enabled(), local=cfg.providers.local)
+    poller = Poller(history, enabled=cfg.providers.enabled(), local=cfg.providers.local,
+                    accounts=cfg.providers.accounts)
     screen = None if args.no_screen else _open_screen()
     applied_brightness = _apply_brightness(screen, cfg, None)
 
@@ -2027,7 +2051,7 @@ def main(argv=None) -> int:
         cards = build_cards(usages, history, now, order=_window_order(args, cfg),
                             early_tolerance=cfg.pacing.early_tolerance, end_tolerance=cfg.pacing.end_tolerance,
                             provider_windows={name: cfg.providers.windows_for(name)
-                                              for name in PROVIDERS},
+                                              for name in cfg.providers.windows},
                             sleep=cfg.pacing.sleep)
         rec = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                         end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
@@ -2123,6 +2147,7 @@ def main(argv=None) -> int:
                 hook_runner.invalidate()
                 poller.enabled = cfg.providers.enabled()
                 poller.local = cfg.providers.local
+                poller.accounts = cfg.providers.accounts
                 # 保持期間を変えたときは、次の整理から新しい日数を使う
                 # (値が変わったら解析キャッシュと整理のスロットルも捨てる)
                 _apply_history_settings(poller.history, cfg)
@@ -2212,13 +2237,14 @@ def main(argv=None) -> int:
             # local:<名前> は providers.<名前> の有効判定とは別 ([providers.local]
             # 側の enabled で fetch_all が既に絞っている) のでそのまま通す。
             # 取得の合間にリセット時刻をまたいでも、この周回の now でリセット済みにする
+            enabled = cfg.providers.enabled()
             visible_usages = [_rolled_usage(u, now) for u in usages
-                              if u.provider in cfg.providers.enabled()
+                              if u.provider in enabled
                               or u.provider.startswith("local:")]
             cards = build_cards(visible_usages, history, now, order=_window_order(args, cfg),
                                 early_tolerance=cfg.pacing.early_tolerance, end_tolerance=cfg.pacing.end_tolerance,
                                 provider_windows={name: cfg.providers.windows_for(name)
-                                                  for name in PROVIDERS},
+                                                  for name in cfg.providers.windows},
                                 sleep=cfg.pacing.sleep)
             # status.json の "windows" (表示フィルタ前の全窓) 用。判定材料なので
             # [routing].enabled に関係なく毎周回作る (compute_pace は純粋計算だけ)。

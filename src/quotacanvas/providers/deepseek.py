@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..i18n import t
 from ..models import Balance, ProviderUsage
 from ._base import (
     USER_AGENT, Detection, Provider, detect_api_key, finite_number,
     http_get_json, locate_api_key,
+    read_account_key,
 )
 
 BALANCE_URL = "https://api.deepseek.com/user/balance"
@@ -35,9 +36,9 @@ def parse_balance(data: Dict[str, Any]) -> List[Balance]:
     return result
 
 
-def fetch(now: datetime) -> ProviderUsage:
+def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
     """Fetch DeepSeek balances with the configured API key."""
-    key, _ = locate_api_key("deepseek", "DEEPSEEK_API_KEY")
+    key = read_account_key(account) if account else locate_api_key("deepseek", "DEEPSEEK_API_KEY")[0]
     data = http_get_json(BALANCE_URL, {"Authorization": "Bearer " + key, "User-Agent": USER_AGENT})
     return ProviderUsage("deepseek", "DeepSeek", [], None, now, balances=parse_balance(data))
 

@@ -392,7 +392,7 @@ def test_browser_block_dir_can_be_preserved(monkeypatch, tmp_path):
     shutil.rmtree(base, ignore_errors=True)
 
 
-def test_security_boundary_preserves_provider_errors(monkeypatch):
+def test_security_boundary_preserves_provider_errors(monkeypatch, mocked_keychain_transport):
     calls = []
     def run(args, **kwargs):
         calls.append((args, kwargs))
@@ -405,7 +405,7 @@ def test_security_boundary_preserves_provider_errors(monkeypatch):
     assert calls[1][0] == ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"]
 
 
-def test_security_unavailable_and_timeout_remain_distinct(monkeypatch):
+def test_security_unavailable_and_timeout_remain_distinct(monkeypatch, mocked_keychain_transport):
     def fail(*args, **kwargs):
         raise OSError("missing")
     monkeypatch.setattr(security.subprocess, "run", fail)

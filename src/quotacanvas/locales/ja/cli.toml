@@ -82,7 +82,7 @@ reset = "リセット {at}（あと {span}）"
 remaining = "残り {used}%"
 
 [set_key]
-unknown_provider = "未知のサービスです: {provider}（{choices} のいずれか）"
+unknown_provider = "未知のサービスです: {provider}（既知のサービス: {choices}。追加アカウントの例: glm@work）"
 bad_local_name = "ローカルサーバー名が不正です: {name}（半角英数字と . _ - で 1〜40 文字）"
 no_key_needed = "{name} は API キーを使わないので set-key は不要です"
 deleted = "{name} の API キーをキーチェーンから削除しました"

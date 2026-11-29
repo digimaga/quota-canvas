@@ -170,6 +170,22 @@ The Routing settings tab enables routing, sets the remaining quota floor and dat
 - Command Code reads Keychain `quota-canvas/commandcode` (saved with `set-key commandcode`), then `COMMANDCODE_API_KEY`, then `apiKey` in the `cmd login` credentials at `~/.commandcode/auth.json`. It uses the same unofficial `alpha` endpoints as the CLI's `/usage` (`/alpha/billing/credits` and `/alpha/billing/subscriptions`, which may change). The windows are `commandcode:5h` and `commandcode:weekly` (dollar-credit caps that open on the first request, so the reset is empty until then) and `commandcode:30d` (the plan's monthly credits as a pool over the billing period). When the subscriptions request fails temporarily, the last subscription already read for the same key and org is reused so the monthly window survives within the same billing period; it is not reused after a 401/403 or a cancelled plan. Purchased and free credits show as a USD balance. A 401/403 means the login expired (`cmd login` again).
 - Gemini uses Antigravity CLI's `agy -p "/usage" --output-format json --print-timeout 90s`. Before that it checks `agy --version` and does not run `/usage` when the version is below 1.1.11 or cannot be read (older versions can turn the slash command into a model prompt). It runs with a temporary stub for `open` / `xdg-open` so a logged-out CLI cannot open a browser. This does not invoke a model or consume quota, and agy refreshes its own token. `providers.gemini.token_refresh` is accepted for compatibility but is no longer used. The windows are `gemini:weekly`, `gemini:5h`, `gemini:argon` and any other per-model weekly window (any `gemini-<model>-wtu-weekly` bucket becomes `gemini:<model>`, and a window appears only when `agy` returns it for your plan). Hydrogen shares the `gemini:weekly` / `gemini:5h` windows with Gemini 3.8 Flash on Pro (confirmed from the `/usage` group list); whether Carbon gets its own bucket on Ultra is unconfirmed, and `gemini:claude` / `gemini:claude_5h` for Claude / GPT through Antigravity. A panel shows its main window plus at most 3 sub-windows, so with many windows (e.g. on Ultra) pick which ones to show in the layout settings. The plan name is shown if it can be obtained with the Keychain token for service `gemini` / account `antigravity`; otherwise it is shown as “Gemini”.
 
+#### Additional API key accounts
+
+Configure an extra account for `glm`, `opendesign`, `commandcode`, `opencode`,
+`devin`, `openrouter`, `deepseek`, or `kimi` under
+`[providers.<provider>.accounts.<name>]`. Its ID is `<provider>@<name>`. For
+example, add `[providers.glm.accounts.work]` with `enabled = true` and save its
+Keychain key with `quota-canvas set-key glm@work`. Each account has its own
+`enabled` flag, so setting `enabled = false` in `[providers.glm]` still fetches
+an enabled `glm@work`.
+
+Extra accounts are available in the CLI. Add an account to `layout.panels` to
+show it on TURZX. The menu bar hides extra accounts. Routing includes an account
+only when its ID is named in `[routing.workers]`, for example
+`glm-work = ["glm@work:*"]`. QuotaCanvas reports each account separately. It
+does not combine quotas, select keys automatically, or inject keys into workers.
+
 #### History, pace and recommendations
 
 - `history.retention_days` days of history are stored in `~/Library/Application Support/quota-canvas/history.jsonl` (35 by default, 1–366 via `[history] retention_days`), for daily bar charts and the last 24 hours' rate. Days before history began show “?”.

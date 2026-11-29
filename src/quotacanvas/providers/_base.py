@@ -659,6 +659,14 @@ def locate_api_key(provider: str, variable: str) -> Tuple[str, str]:
     raise CredentialError(t("providers.api_key_not_set"))
 
 
+def read_account_key(account: str) -> str:
+    """Extra accounts read only their own Keychain item."""
+    key = keychain.read(account)
+    if not key:
+        raise CredentialError(t("providers.api_key_not_set"))
+    return key
+
+
 def detect_api_key(provider: str, name: str, variable: str) -> Detection:
     """Describe whether the provider has a locally available API key."""
     try:

@@ -13,9 +13,11 @@ from __future__ import annotations
 import concurrent.futures
 import math
 import urllib.error
+from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Mapping, Optional, Set
 
+from ..accounts import API_KEY_PROVIDERS, ApiAccount
 from ..i18n import t
 from ..models import ProviderUsage, Window  # noqa: F401  (re-export)
 from ._base import (  # noqa: F401  (re-export)
@@ -23,7 +25,7 @@ from ._base import (  # noqa: F401  (re-export)
     CredentialError, Detection, ErrorKind, Provider,
     _classify, _from_epoch, _from_epoch_millis, _parse_iso, _short_reason,
     _utc_now, _window_identity, classify_error, describe_error, http_get_json,
-    http_post_json,
+    http_post_json, read_account_key,
 )
 from . import claude, codex, gemini, glm, grok, openrouter, deepseek, kimi, opencode, devin, muse, opendesign, commandcode, local  # noqa: F401
 
@@ -46,6 +48,23 @@ parse_reset_credits = codex.parse_reset_credits
 # 定義できるので REGISTRY に入れず、providers.local 経由で別途取得する。
 _MODULES = (claude, codex, glm, grok, gemini, openrouter, deepseek, kimi, opencode, devin, muse, opendesign, commandcode)
 REGISTRY: Dict[str, Provider] = {m.PROVIDER.id: m.PROVIDER for m in _MODULES}
+_ACCOUNT_MODULES = {m.PROVIDER.id: m for m in _MODULES if m.PROVIDER.id in API_KEY_PROVIDERS}
+
+
+def account_provider(account: ApiAccount) -> Provider:
+    parent = REGISTRY[account.provider]
+    name = f"{parent.name} · {account.name}"
+
+    def detect() -> Detection:
+        read_account_key(account.id)
+        return Detection(True, t("providers.detect.keychain", provider=account.id))
+
+    def fetch(now: datetime) -> ProviderUsage:
+        usage = _ACCOUNT_MODULES[account.provider].fetch(now, account=account.id)
+        return replace(usage, provider=account.id, name=f"{usage.name} · {account.name}",
+                       windows=[replace(w, provider=account.id) for w in usage.windows])
+
+    return Provider(account.id, name, True, detect, fetch, recommendable=False)
 
 
 def _retry_after_seconds(exc: urllib.error.HTTPError, now: datetime) -> Optional[float]:
@@ -76,8 +95,8 @@ def _retry_after_seconds(exc: urllib.error.HTTPError, now: datetime) -> Optional
 
 
 # 同時に取得する provider の数。1 件の取得はほとんどが HTTP 待ち (最大 TIMEOUT
-# 秒) なので、控えめに 3 件まで並べると 13 サービスでも待ち時間が縮む。各
-# サービスへは 1 接続のままなので、429 を誘うほど同時接続は増えない。
+# 秒) なので、控えめに 3 件まで並べると待ち時間が縮む。追加アカウントを
+# 含めた同時取得もこの枠内に収める。
 MAX_FETCH_WORKERS = 3
 
 
@@ -102,7 +121,8 @@ def _fetch_usage(pid: str, provider: Provider, moment: datetime) -> ProviderUsag
 
 
 def fetch_all(now: Optional[datetime] = None,
-              enabled: Optional[Set[str]] = None) -> List[ProviderUsage]:
+              enabled: Optional[Set[str]] = None,
+              accounts: Optional[Mapping[str, ApiAccount]] = None) -> List[ProviderUsage]:
     """Fetch every provider; each failure becomes ProviderUsage.error.
 
     `enabled` が集合なら、その中に含まれる provider だけを取得する。
@@ -115,6 +135,9 @@ def fetch_all(now: Optional[datetime] = None,
     moment = now if now is not None else _utc_now()
     targets = [(pid, provider) for pid, provider in REGISTRY.items()
                if enabled is None or pid in enabled]
+    targets.extend((entry.id, account_provider(entry))
+                   for entry in (accounts or {}).values()
+                   if entry.enabled and (enabled is None or entry.id in enabled))
     if not targets:
         return []
     # provider ごとに 1 回だけ submit する。future.result() は REGISTRY 順に

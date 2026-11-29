@@ -22,10 +22,10 @@ from quotacanvas.i18n import t
 from quotacanvas.platform_support import security
 from quotacanvas.providers import CredentialError, claude, gemini, glm, opencode
 
-# conftest は実ログインを読ませないため gemini._read_entry を差し替える。
-# 本物 (keychain.read を通る版) をここで覚えておき、必要なテストだけ戻す。
+pytestmark = pytest.mark.usefixtures("mocked_keychain_transport")
+
+# conftest が差し替える Gemini の読み取り処理を、必要なテストだけ戻す。
 _REAL_GEMINI_READ = gemini._read_entry
-_REAL_KEYCHAIN_READ = keychain.read  # conftest のラッパー (service 非対応) を外す
 
 GLM_ITEM = (keychain.SERVICE, "glm")
 
@@ -279,7 +279,6 @@ def test_gemini_antigravity_entry_does_not_launch_security_while_disabled(
         monkeypatch, clock):
     """停止スイッチ中は gemini/antigravity の読み出しでも security を起動しない。"""
     monkeypatch.setattr(gemini, "_read_entry", _REAL_GEMINI_READ)
-    monkeypatch.setattr(keychain, "read", _REAL_KEYCHAIN_READ)
     stub = SecurityStub(monkeypatch, proc(stdout="go-keyring-base64:e30="))
     monkeypatch.setenv(security.DISABLE_ENV, "1")
 
@@ -294,7 +293,6 @@ def test_gemini_antigravity_entry_does_not_launch_security_while_disabled(
 def test_claude_failure_does_not_block_gemini_read(monkeypatch, clock):
     """Claude の項目の失敗は、Gemini の項目 (別 service) を止めない。"""
     monkeypatch.setattr(gemini, "_read_entry", _REAL_GEMINI_READ)
-    monkeypatch.setattr(keychain, "read", _REAL_KEYCHAIN_READ)
     stub = SecurityStub(monkeypatch, proc(returncode=51), not_found())
 
     with pytest.raises(claude.CredentialError):
@@ -311,7 +309,6 @@ def test_claude_failure_does_not_block_gemini_read(monkeypatch, clock):
 
 def test_claude_failure_does_not_block_other_provider_env_key(monkeypatch, clock):
     """Claude のキー読み取り失敗 1 回で、GLM の env key まで使えなくしない。"""
-    monkeypatch.setattr(keychain, "read", _REAL_KEYCHAIN_READ)
     stub = SecurityStub(monkeypatch, proc(returncode=51), not_found())
     monkeypatch.setenv("ZAI_API_KEY", "dummy-zai-key")
 
@@ -330,7 +327,6 @@ def test_claude_failure_does_not_block_other_provider_env_key(monkeypatch, clock
 
 def test_same_provider_failure_uses_env_fallback(monkeypatch, clock):
     """GLM の項目が失敗して冷却中でも、GLM は env key で取得を続けられる。"""
-    monkeypatch.setattr(keychain, "read", _REAL_KEYCHAIN_READ)
     stub = SecurityStub(monkeypatch, proc(returncode=51), not_found())
     monkeypatch.setenv("ZAI_API_KEY", "dummy-zai-key")
 
@@ -346,7 +342,6 @@ def test_same_provider_failure_uses_env_fallback(monkeypatch, clock):
 
 def test_disable_switch_falls_back_to_env_key(monkeypatch, clock):
     """停止スイッチ中でも、env var で動ける provider は失敗にしない。"""
-    monkeypatch.setattr(keychain, "read", _REAL_KEYCHAIN_READ)
     stub = SecurityStub(monkeypatch, proc(stdout="keychain-key"))
     monkeypatch.setenv(security.DISABLE_ENV, "1")
     monkeypatch.setenv("ZAI_API_KEY", "dummy-zai-key")
@@ -360,7 +355,6 @@ def test_disable_switch_falls_back_to_env_key(monkeypatch, clock):
 
 def test_disable_switch_falls_back_to_cli_auth_file(monkeypatch, clock, tmp_path):
     """停止スイッチ中でも、CLI の auth ファイルで動ける provider は失敗にしない。"""
-    monkeypatch.setattr(keychain, "read", _REAL_KEYCHAIN_READ)
     stub = SecurityStub(monkeypatch, proc(stdout="keychain-key"))
     monkeypatch.setenv(security.DISABLE_ENV, "1")
     monkeypatch.delenv("OPENCODE_API_KEY", raising=False)

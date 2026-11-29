@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 # 列の組み立ては render と共通の規則 (1 列 = large 1 枚 or small 2 枚)。
 from .render import MAX_COLUMNS as MAX_PANEL_COLUMNS, group_columns
+from .accounts import API_KEY_PROVIDERS, ApiAccount, account_identity
 from .i18n import LANGUAGE_CHOICES, t
 from .platform_support.paths import config_path
 from .platform_support.config_lock import config_lock
@@ -291,10 +292,13 @@ class Providers:
     windows: Dict[str, List[str]] = field(default_factory=dict)  # provider → 窓 key 一覧。空 = 全部
     colors: Dict[str, str] = field(default_factory=dict)  # provider → テーマ色 ("#RRGGBB")。省略可
     local: Dict[str, LocalProvider] = field(default_factory=dict)  # [providers.local.<名前>] (台数分)
+    accounts: Dict[str, ApiAccount] = field(default_factory=dict)  # ID → 追加アカウント
 
     def enabled(self) -> Set[str]:
         """取得する provider 名の集合。"""
-        return {name for name in PROVIDERS if getattr(self, name)}
+        return {name for name in PROVIDERS if getattr(self, name)} | {
+            entry.id for entry in self.accounts.values() if entry.enabled
+        }
 
     def windows_for(self, provider: str) -> Set[str]:
         """その provider で表示する窓 key の集合。空集合 = 制限なし（全部）。"""
@@ -563,6 +567,8 @@ def _build(data: Dict[str, Any], path: Path,
                         cfg.providers.windows[key] = items
                 elif sub == "color":
                     cfg.providers.colors[key] = _color(sub_value, sub_key + ".color", path)
+                elif sub == "accounts":
+                    _build_accounts(cfg.providers, key, sub_value, path)
                 else:
                     _unknown(path, "%s.%s" % (sub_key, sub))
 
@@ -646,6 +652,27 @@ def _string_array(value: Any, key: str, path: Path, example: str) -> List[str]:
     if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
         raise ConfigError(t("config.list_required", path=path, name=key, example=example))
     return list(value)
+
+
+def _build_accounts(providers: Providers, provider: str, value: Any, path: Path) -> None:
+    prefix = f"providers.{provider}.accounts"
+    if provider not in API_KEY_PROVIDERS:
+        raise ConfigError(t("config.accounts_unsupported", path=path, name=prefix))
+    _need_table(value, prefix, path)
+    for name, table in value.items():
+        identity = account_identity(provider, name) if isinstance(name, str) else None
+        if identity is None:
+            raise ConfigError(t("config.account_name", path=path, name=name))
+        _, _, pid = identity
+        key = f"{prefix}.{name}"
+        _need_table(table, key, path)
+        for field in table.keys() - {"enabled", "windows"}:
+            _unknown(path, f"{key}.{field}")
+        enabled = _bool(table.get("enabled", True), key + ".enabled", path)
+        windows = _windows_list(table.get("windows", []), key + ".windows", path)
+        if windows:
+            providers.windows[pid] = windows
+        providers.accounts[pid] = ApiAccount(provider, name, pid, enabled)
 
 
 def _worker_order_list(order: Any, path: Path) -> Optional[List[str]]:
@@ -1362,6 +1389,13 @@ def format_toml(cfg: Config) -> str:
             ]
         else:
             lines += ["# テーマ色を既定から変えるなら例のように書く: color = \"#D97757\""]
+        for account_name, account in _account_entries(cfg, name).items():
+            lines += [
+                "",
+                f"[providers.{name}.accounts.{_toml_key(account_name)}]",
+                "enabled = " + ("true" if account["enabled"] else "false"),
+                "windows = " + json.dumps(account["windows"], ensure_ascii=False),
+            ]
     for entry in cfg.providers.local.values():
         lines += [
             "",
@@ -1495,7 +1529,18 @@ def _provider_entry(cfg: Config, name: str) -> Dict[str, Any]:
     color = cfg.providers.colors.get(name)
     if color:
         entry["color"] = color
+    accounts = _account_entries(cfg, name)
+    if accounts:
+        entry["accounts"] = accounts
     return entry
+
+
+def _account_entries(cfg: Config, provider: str) -> Dict[str, Any]:
+    return {
+        entry.name: {"enabled": entry.enabled,
+                     "windows": list(cfg.providers.windows.get(entry.id) or ())}
+        for entry in cfg.providers.accounts.values() if entry.provider == provider
+    }
 
 
 def _local_entries(cfg: Config) -> Dict[str, Any]:

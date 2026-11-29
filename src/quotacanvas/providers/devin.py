@@ -37,6 +37,7 @@ from ..models import Balance, ProviderUsage, Window
 from ._base import (
     USER_AGENT, CredentialError, Detection, Provider,
     _from_epoch, _window_identity, finite_number, http_post_json,
+    read_account_key,
 )
 
 DEVIN_SERVER = "https://server.codeium.com"
@@ -315,8 +316,11 @@ def parse_devin(data: Any, now: Optional[datetime] = None) \
 
 # ---------------------------------------------------------------- fetch
 
-def fetch(now: datetime) -> ProviderUsage:
-    key, server, _source = locate_devin_key()
+def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
+    if account:
+        key, server = read_account_key(account), DEVIN_SERVER
+    else:
+        key, server, _source = locate_devin_key()
     url = server.rstrip("/") + DEVIN_STATUS_PATH
     body = {"metadata": {
         "apiKey": key,
@@ -332,7 +336,8 @@ def fetch(now: datetime) -> ProviderUsage:
         "User-Agent": USER_AGENT,
     }, body)
     name, windows, balances = parse_devin(data, now)
-    windows.append(free_limit_window(now))
+    if account is None:
+        windows.append(free_limit_window(now))
     return ProviderUsage("devin", name, windows, None, now, balances=balances)
 
 

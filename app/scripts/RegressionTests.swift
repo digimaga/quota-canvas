@@ -480,6 +480,35 @@ struct RegressionTests {
         check(balanceStatus.balances?.last?.fetchedAt == nil, "optional balance fetched_at")
         check(balanceStatus.balances?.last?.displayText == "残高 ¥110.00", "default balance label precedes the amount")
 
+        let accountsJSON = """
+        {
+            "cards": [{"provider":"glm"}, {"provider":"glm@work"}, {"provider":"other"}],
+            "errors": [{"provider":"glm@work"}, {"provider":"other"}],
+            "balances": [
+                {"provider":"kimi@work","name":"Kimi · Work","currency":"USD","amount":10},
+                {"provider":"kimi","name":"Kimi","currency":"USD","amount":20}
+            ],
+            "windows": [{"provider":"glm@work"}, {"provider":"glm"}],
+            "colors": {"glm":"#123456","glm@work":"#123456"},
+            "reset_credits": {"glm":[{}],"glm@work":[{}]},
+            "routing": {"workers":[
+                {"name":"work","provider":"glm@work"},
+                {"name":"mixed","windows":["glm:5h","glm@work:weekly"]},
+                {"name":"glm","provider":"glm","windows":["glm:weekly"]},
+                {"name":"other","provider":"other","windows":["other:key@detail"]}
+            ]}
+        }
+        """
+        let accountsStatus = try JSONDecoder().decode(EngineStatus.self, from: Data(accountsJSON.utf8))
+        check(accountsStatus.cards?.compactMap(\.provider) == ["glm", "other"], "menu bar hides extra accounts only")
+        check(accountsStatus.errors?.compactMap(\.provider) == ["other"], "menu bar hides extra account errors")
+        check(accountsStatus.balances?.map(\.provider) == ["kimi"], "menu bar hides extra account balances")
+        check(accountsStatus.windows?.compactMap(\.provider) == ["glm"], "menu bar hides extra account windows")
+        check(accountsStatus.colors == ["glm":"#123456"], "menu bar hides extra account colors")
+        check(accountsStatus.resetCredits?.keys.sorted() == ["glm"], "menu bar hides extra account reset credits")
+        check(accountsStatus.routing?.workers?.compactMap(\.name) == ["glm", "other"],
+              "menu bar hides routing with extra account providers or window providers only")
+
         let input = Data(repeating: 65, count: 1_000_000)
         let code = "import sys; sys.stderr.buffer.write(b'e'*1000000); sys.stderr.flush(); sys.stdout.buffer.write(b'o'*1000000); sys.stdout.flush(); data=sys.stdin.buffer.read(); sys.stdout.buffer.write(str(len(data)).encode())"
         let output = try await EngineClient(enginePathOverride: "/usr/bin/python3").run(["-c", code], stdin: input)

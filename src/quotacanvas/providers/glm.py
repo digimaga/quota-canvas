@@ -22,6 +22,7 @@ from ..models import Balance, ProviderUsage, ResetCredit, Window
 from ._base import (
     USER_AGENT, CredentialError, Detection, Provider,
     _from_epoch_millis, _short_reason, _window_identity, http_get_json,
+    read_account_key,
 )
 
 GLM_USAGE_URL = "https://api.z.ai/api/monitor/usage/quota/limit"
@@ -296,20 +297,23 @@ def parse_glm_reset_credits(data: Dict[str, Any], now: datetime) -> List[ResetCr
 
 
 _RESET_CACHE: Dict[str, Any] = {"at": None, "credits": [], "key_id": None}
+_ACCOUNT_RESET_CACHES: Dict[str, Dict[str, Any]] = {}
 
 
 def _unexpired(credits: List[ResetCredit], now: datetime) -> List[ResetCredit]:
     return [c for c in credits if c.expires_at is None or c.expires_at > now]
 
 
-def fetch_reset_credits(now: datetime, key: str) -> List[ResetCredit]:
+def fetch_reset_credits(now: datetime, key: str, *, account: Optional[str] = None) -> List[ResetCredit]:
     """リセット権の一覧を GET する (15 分に 1 回まで)。失敗しても例外は出さず、
     同じキーの前回結果 (無ければ空) を返す。キーそのものは保持・ログ出力しない。"""
     key_id = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    same_key = _RESET_CACHE.get("key_id") == key_id
-    cached_at = _RESET_CACHE["at"]
+    cache = _RESET_CACHE if account is None else _ACCOUNT_RESET_CACHES.setdefault(
+        account, {"at": None, "credits": [], "key_id": None})
+    same_key = cache.get("key_id") == key_id
+    cached_at = cache["at"]
     if same_key and cached_at is not None and now - cached_at < RESET_CREDITS_TTL:
-        return _unexpired(list(_RESET_CACHE["credits"]), now)
+        return _unexpired(list(cache["credits"]), now)
     try:
         data = http_get_json(GLM_RESET_CREDITS_URL, _headers(key))
         if (not isinstance(data, dict) or data.get("success") is False
@@ -318,8 +322,8 @@ def fetch_reset_credits(now: datetime, key: str) -> List[ResetCredit]:
         credits = parse_glm_reset_credits(data, now)
     except Exception as exc:  # noqa: BLE001 - 利用量の取得を壊さない
         log.warning("GLM のリセット権一覧を取得できません: %s", _short_reason(exc))
-        return _unexpired(list(_RESET_CACHE["credits"]), now) if same_key else []
-    _RESET_CACHE.update(at=now, credits=credits, key_id=key_id)
+        return _unexpired(list(cache["credits"]), now) if same_key else []
+    cache.update(at=now, credits=credits, key_id=key_id)
     return _unexpired(list(credits), now)
 
 
@@ -333,8 +337,8 @@ def _headers(key: str) -> Dict[str, str]:
     }
 
 
-def fetch(now: datetime) -> ProviderUsage:
-    key = read_glm_api_key()
+def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
+    key = read_account_key(account) if account else read_glm_api_key()
     data = http_get_json(GLM_USAGE_URL, _headers(key))
     name, windows = parse_glm(data, now)
     windows = _attach_mcp(windows, data)
@@ -342,7 +346,7 @@ def fetch(now: datetime) -> ProviderUsage:
     usage = ProviderUsage("glm", name, windows, None, now,
                           balances=[balance] if balance is not None else [])
     # リセット権は付随情報。失敗しても利用量には影響しない (内部で警告だけ)。
-    usage.reset_credits = fetch_reset_credits(now, key)
+    usage.reset_credits = fetch_reset_credits(now, key, account=account)
     if not usage.windows and not usage.balances and not usage.reset_credits:
         # 窓も残高もリセット権も読めない 200 応答だけを取得失敗にする。
         # CREDIT_LIMIT で残高だけ読める (window は unit 未知などで作れない)

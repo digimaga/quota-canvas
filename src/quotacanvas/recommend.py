@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import AbstractSet, Any, Dict, List, Optional, Sequence
 
+from .accounts import account_identity
 from .i18n import t
 from .config import sleep_for, wants_bedtime  # pacing.sleep → provider ごとの適用判定
 from .gate import DISPLAY_ONLY_WINDOWS
@@ -140,7 +141,7 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
     """
     candidates: List[Dict[str, Any]] = []
     for usage in usages:
-        if usage.error:
+        if usage.error or account_identity(usage.provider):
             continue
         if exclude and usage.provider in exclude:
             continue  # 監視のみ: 残量は見せるが「使う先」には出さない

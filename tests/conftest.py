@@ -93,20 +93,37 @@ def _no_real_routing_environment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_real_balance_credentials(monkeypatch):
-    """The suite must never read or use real credentials for new API providers."""
+def _no_real_api_credentials(monkeypatch):
+    """Hide API provider credentials unless a test explicitly supplies a mock."""
     from quotacanvas import keychain
+    from quotacanvas.accounts import API_KEY_PROVIDERS
+
     original = keychain.read
-    def read(provider):
-        if provider in {"openrouter", "deepseek", "kimi", "opencode", "devin",
-                        "muse", "commandcode"}:
+
+    def read(provider, service=keychain.SERVICE):
+        if provider in API_KEY_PROVIDERS or provider == "muse" or "@" in provider:
             return None
-        return original(provider)
+        return original(provider, service)
+
     monkeypatch.setattr(keychain, "read", read)
     for variable in ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
-                     "OPENCODE_API_KEY", "MUSE_COOKIE", "VELA_CONTROL_KEY",
+                     "ZAI_API_KEY", "OPENCODE_API_KEY", "MUSE_COOKIE", "VELA_CONTROL_KEY",
                      "VELA_API_URL", "AMR_PROFILE", "COMMANDCODE_API_KEY"):
         monkeypatch.delenv(variable, raising=False)
+    return original
+
+
+@pytest.fixture
+def mocked_keychain_transport(monkeypatch, _no_real_api_credentials):
+    """For Keychain unit tests, exercise its real logic behind a mock subprocess."""
+    from quotacanvas import keychain
+    from quotacanvas.platform_support import security
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Keychain unit test must stub the security command")
+
+    monkeypatch.setattr(security.subprocess, "run", unexpected)
+    monkeypatch.setattr(keychain, "read", _no_real_api_credentials)
 
 
 @pytest.fixture(autouse=True)

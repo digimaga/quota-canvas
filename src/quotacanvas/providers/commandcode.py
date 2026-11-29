@@ -44,6 +44,7 @@ from ._base import (
     TIMEOUT, USER_AGENT, CredentialError, Detection, Provider,
     _from_epoch, _from_epoch_millis, _parse_iso, _window_identity,
     finite_number, http_get_json,
+    read_account_key,
 )
 
 COMMANDCODE_API_URL = "https://api.commandcode.ai"
@@ -91,7 +92,7 @@ log = logging.getLogger("quotacanvas.commandcode")
 # 最後に取得できた購読 (subscriptions) の "data"。subscriptions の一時的な失敗で
 # 月間枠が消えないよう、同じ API キー・org・まだ終わっていない同じ請求期間の範囲で
 # だけ補う。プロセス内だけに持ち、ファイルには保存しない。
-_last_subscription: Optional[Dict[str, Any]] = None
+_last_subscriptions: Dict[Optional[str], Dict[str, Any]] = {}
 _subscription_lock = threading.Lock()
 
 # ----------------------------------------------------------- credentials
@@ -308,9 +309,9 @@ def _subscription_state(subscription: Any) -> str:
     return "transient"
 
 
-def _remember_subscription(subscription: Any, key: str, org_id: Optional[str]) -> None:
+def _remember_subscription(subscription: Any, key: str, org_id: Optional[str],
+                           account: Optional[str]) -> None:
     """取得できた購読を次の一時的な失敗のためにプロセス内へ控える。"""
-    global _last_subscription
     data = subscription.get("data") if isinstance(subscription, dict) else None
     if not isinstance(data, dict) or not data:
         return
@@ -321,17 +322,16 @@ def _remember_subscription(subscription: Any, key: str, org_id: Optional[str]) -
         "period_end": _parse_iso(data.get("currentPeriodEnd")),
     }
     with _subscription_lock:
-        _last_subscription = entry
+        _last_subscriptions[account] = entry
 
 
-def _clear_subscription() -> None:
-    global _last_subscription
+def _clear_subscription(account: Optional[str] = None) -> None:
     with _subscription_lock:
-        _last_subscription = None
+        _last_subscriptions.pop(account, None)
 
 
 def _fallback_subscription(
-    now: datetime, key: str, org_id: Optional[str],
+    now: datetime, key: str, org_id: Optional[str], account: Optional[str],
 ) -> Optional[Dict[str, Any]]:
     """前回の購読。同じ API キー・org で、まだ終わっていない同じ請求期間のときだけ。
 
@@ -340,7 +340,7 @@ def _fallback_subscription(
     請求期間の始まりが未来のとき (時計ずれ・壊れた値) も使わない。
     """
     with _subscription_lock:
-        cached = _last_subscription
+        cached = _last_subscriptions.get(account)
     if not cached:
         return None
     if cached.get("identity") != _subscription_identity(key, org_id):
@@ -355,8 +355,8 @@ def _fallback_subscription(
     return {"success": True, "data": cached["data"]}
 
 
-def fetch(now: datetime) -> ProviderUsage:
-    key = read_commandcode_api_key()
+def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
+    key = read_account_key(account) if account else read_commandcode_api_key()
     try:
         org_id = _org_id(_optional(WHOAMI_PATH + "?limits=1", key, None))
         credits = _get(CREDITS_PATH, key, org_id, TIMEOUT)
@@ -364,17 +364,17 @@ def fetch(now: datetime) -> ProviderUsage:
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             # 認証切れ: 前回の購読も使わない (別のログインや古いプランを出さない)
-            _clear_subscription()
+            _clear_subscription(account)
             raise CredentialError(t("providers.commandcode_login_expired")) from None
         raise
     state = "transient" if subscription is None else _subscription_state(subscription)
     if state == "ok":
-        _remember_subscription(subscription, key, org_id)
+        _remember_subscription(subscription, key, org_id, account)
     elif state == "none":
-        _clear_subscription()  # 解約など: 古い月間枠を出し続けない
+        _clear_subscription(account)  # 解約など: 古い月間枠を出し続けない
     else:
         # 一時的な失敗 (取得できなかった・success が false) だけ前回の購読で補う
-        subscription = _fallback_subscription(now, key, org_id)
+        subscription = _fallback_subscription(now, key, org_id, account)
     name, windows, balances = parse_commandcode(credits, subscription, now)
     return ProviderUsage("commandcode", name, windows, None, now, balances=balances)
 

@@ -170,6 +170,22 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 - Command Code はキーチェーン `quota-canvas/commandcode`（`set-key commandcode` で保存）を優先し、次に環境変数 `COMMANDCODE_API_KEY`、次に `cmd login` のログイン `~/.commandcode/auth.json` の `apiKey` を読む。公式 CLI の `/usage` と同じ非公式の `alpha` エンドポイント（`/alpha/billing/credits` と `/alpha/billing/subscriptions`。変わる可能性がある）を使う。取得できる窓は `commandcode:5h`・`commandcode:weekly`（ドル建てクレジットの上限。最初のリクエストで開くので、それまでリセット時刻は空）と `commandcode:30d`（プランの月間クレジットを課金期間で使い切るプールとして）。subscriptions が一時的に失敗したときは、同じ API キー・org ですでに読んだ購読が同じ請求期間の途中ならそれだけを使って月間の窓を保つ。401/403 や解約では前回の購読を使わない。追加購入・無料クレジットは USD の残高として出す。401/403 はログイン切れ（`cmd login` し直し）。
 - Gemini は Antigravity CLI の `agy -p "/usage" --output-format json --print-timeout 90s` から取得する。実行前に `agy --version` を確かめ、1.1.11 未満や版を読めないときは `/usage` を実行しない（古い版はスラッシュコマンドをモデルへのプロンプトに変えてしまうことがある）。実行時は `open` / `xdg-open` の一時的な失敗スタブを PATH の先頭に置き、ログイン切れでブラウザが開かないようにする。モデルを呼ばず枠を消費せず、トークンも agy が更新する。`providers.gemini.token_refresh` は旧設定との互換用で現在は使われない。窓は `gemini:weekly`、`gemini:5h`、`gemini:argon` とそのほかのモデル別の週間枠（`gemini-<モデル名>-wtu-weekly` の形のバケットは `gemini:<モデル名>` になり、プランに含まれ `agy` が返したものだけ窓になる）。Pro では Hydrogen は Gemini 3.8 Flash と共有の `gemini:weekly` / `gemini:5h` に含まれる（`/usage` のグループ一覧で確認）。Carbon が Ultra で別枠になるかは未確認、Antigravity 経由の Claude / GPT の `gemini:claude` と `gemini:claude_5h`。パネルに出るのは主枠＋サブ窓 3 行までなので、窓が多い（Ultra など）ときはレイアウト設定で表示する窓を選ぶ。プラン名はキーチェーン service `gemini` / account `antigravity` のトークンで取得できれば表示し、取れなければ「Gemini」とする。
 
+#### API キーを使う追加アカウント
+
+`glm`、`opendesign`、`commandcode`、`opencode`、`devin`、`openrouter`、
+`deepseek`、`kimi` は `[providers.<provider>.accounts.<name>]` で追加アカウントを
+設定できます。ID は `<provider>@<name>` です。たとえば
+`[providers.glm.accounts.work]` に `enabled = true` を設定し、
+`quota-canvas set-key glm@work` で専用キーをキーチェーンに保存します。
+有効・無効はアカウントごとに設定するため、`[providers.glm]` の
+`enabled = false` で親の GLM を無効にしても、有効な `glm@work` の利用枠は取得します。
+
+追加アカウントは CLI で確認できます。`layout.panels` に明示すると TURZX 画面に
+表示されます。メニューバーには表示されません。
+振り分けには `[routing.workers]` に `glm-work = ["glm@work:*"]` のように
+アカウント ID を明示したときだけ使われます。利用枠はアカウントごとに表示し、
+合算や API キーの自動選択・ワーカーへの注入は行いません。
+
 #### 履歴・ペース・推薦
 
 - 履歴は `~/Library/Application Support/quota-canvas/history.jsonl` に既定 35 日分（`[history] retention_days` で 1〜366 日）保存し、日別棒グラフと直近 24 時間の速度に使う。履歴が始まる前の日は「?」。

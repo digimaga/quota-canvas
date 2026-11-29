@@ -11,6 +11,7 @@ from ..models import Balance, ProviderUsage, Window
 from ._base import (
     USER_AGENT, Detection, Provider, _short_reason, detect_api_key,
     finite_number, http_get_json, locate_api_key,
+    read_account_key,
 )
 
 KEY_URL = "https://openrouter.ai/api/v1/key"
@@ -79,10 +80,10 @@ def parse_credits(data: Dict[str, Any]) -> Balance:
                    finite_number(payload["total_usage"]))
 
 
-def fetch(now: datetime) -> ProviderUsage:
+def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
     """Fetch key information and, when permitted, account credits."""
     global _credits_warning_logged
-    key, _ = locate_api_key("openrouter", "OPENROUTER_API_KEY")
+    key = read_account_key(account) if account else locate_api_key("openrouter", "OPENROUTER_API_KEY")[0]
     headers = {"Authorization": "Bearer " + key, "User-Agent": USER_AGENT}
     windows, balances = parse_key(http_get_json(KEY_URL, headers), now)
     try:

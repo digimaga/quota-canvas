@@ -82,7 +82,7 @@ reset = "reset {at} (in {span})"
 remaining = "{used}% left"
 
 [set_key]
-unknown_provider = "Unknown provider: {provider} (one of {choices})"
+unknown_provider = "Unknown provider: {provider} (known providers: {choices}. Example extra account: glm@work)"
 bad_local_name = "Invalid local server name: {name} (1-40 chars of A-Z a-z 0-9 . _ -)"
 no_key_needed = "{name} does not use an API key; set-key is not needed"
 deleted = "Deleted the {name} API key from the Keychain"

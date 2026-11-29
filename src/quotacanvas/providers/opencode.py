@@ -27,6 +27,7 @@ from ..models import ProviderUsage, Window
 from ._base import (
     USER_AGENT, CredentialError, Detection, Provider,
     _from_epoch, _parse_iso, _window_identity, http_get_json,
+    read_account_key,
 )
 
 OPENCODE_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
@@ -198,14 +199,15 @@ def parse_opencode(data: Dict[str, Any], now: Optional[datetime] = None) -> Tupl
 
 # ---------------------------------------------------------------- fetch
 
-def fetch(now: datetime) -> ProviderUsage:
-    key = read_opencode_api_key()
+def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
+    key = read_account_key(account) if account else read_opencode_api_key()
     data = http_get_json(OPENCODE_USAGE_URL, {
         "Authorization": "Bearer " + key,
         "User-Agent": USER_AGENT,
     })
     name, windows = parse_opencode(data, now)
-    windows.append(free_limit_window(now))
+    if account is None:
+        windows.append(free_limit_window(now))
     return ProviderUsage("opencode", name, windows, None, now)
 
 

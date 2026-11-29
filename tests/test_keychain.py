@@ -7,6 +7,8 @@ import pytest
 from quotacanvas import keychain
 from quotacanvas.keychain import KeychainError
 
+pytestmark = pytest.mark.usefixtures("mocked_keychain_transport")
+
 
 class FakeProc:
     def __init__(self, returncode=0, stdout="", stderr=""):

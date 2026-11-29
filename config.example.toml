@@ -159,6 +159,7 @@ argv = []
 # claude = ["claude:*"]
 # codex = ["codex:*"]
 # glm = ["glm:5h"]
+# glm-work = ["glm@work:*"]  # 追加アカウントは ID を明示したときだけ判定に使う
 # grok = ["grok:*"]
 
 # モデル台帳。モデル名ごとに、使うワーカー・役割・編集の可否・呼び方を書くと、
@@ -208,6 +209,17 @@ enabled = true
 [providers.glm]
 enabled = true
 # color = "#3B82F6"
+
+# 追加アカウント対応: glm, opendesign, commandcode, opencode, devin, openrouter, deepseek, kimi。
+# [providers.<provider>.accounts.<name>] の ID は <provider>@<name>。
+# 例のキーは `quota-canvas set-key glm@work` でキーチェーンに保存する。
+# 親の [providers.glm] が enabled = false でも、追加側が有効なら取得する。
+# TURZX 画面に出す場合は [[layout.panels]] に main = "glm@work:weekly" などで指定する。
+# メニューバーには表示しない。振り分けは上の [routing.workers] の設定例を参照。
+# 利用枠の合算やキーの自動選択・ワーカーへの注入は行わない。
+# [providers.glm.accounts.work]
+# enabled = true
+# windows = []  # 空配列ならすべての窓を表示
 
 [providers.grok]
 enabled = true

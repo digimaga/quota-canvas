@@ -2,6 +2,8 @@
 from datetime import datetime
 from typing import Any
 
+from .accounts import account_identity
+
 
 def _string(value: Any):
     return value if isinstance(value, str) else None
@@ -41,7 +43,9 @@ def plan(previous: dict | None, current: dict, now: datetime | float, notified: 
     """Return candidates without I/O, persistence, or OS notification delivery."""
     result = []
     now_seconds = now.timestamp() if isinstance(now, datetime) else now
-    cards = [card for card in _cards(current) if isinstance(card, dict)]
+    # The app receives raw status for planning, before its display filter.
+    cards = [card for card in _cards(current) if isinstance(card, dict)
+             and not account_identity(_string(card.get("provider")) or "")]
     if previous is not None:
         previous_cards = {_key(c): c for c in _cards(previous) if isinstance(c, dict)}
         for card in cards:
@@ -74,6 +78,8 @@ def plan(previous: dict | None, current: dict, now: datetime | float, notified: 
                                          all(isinstance(item, dict) for item in items)
                                          for items in credits.values()):
         for provider, items in sorted(credits.items()):
+            if account_identity(provider):
+                continue
             for credit in items:
                 raw = _string(credit.get('expires_at'))
                 expires = _date(raw)

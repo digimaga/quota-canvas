@@ -239,6 +239,7 @@ def _colors_payload(cfg: Config) -> Optional[Dict[str, str]]:
     # "local:<名前>" キーで載せる (既定は BRAND_COLORS["local"] のシアン)。
     colors.update({"local:" + name: entry.color
                    for name, entry in cfg.providers.local.items() if entry.color})
+    colors.update({entry.id: colors[entry.provider] for entry in cfg.providers.accounts.values()})
     return colors
 
 

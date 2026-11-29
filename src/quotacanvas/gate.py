@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
+from .accounts import account_identity
 from .atomic import atomic_write
 from .models import ROUTING_ONLY_WINDOWS
 from .platform_support.paths import data_dir
@@ -252,11 +253,12 @@ def error_providers(status: Optional[dict]) -> Set[str]:
         name = err.get("provider") if isinstance(err, dict) else err
         if not isinstance(name, str):
             continue
-        text = name.strip().lower()
-        for known in KNOWN_PROVIDERS:
-            if text.startswith(known):
-                out.add(known)
-                break
+        # 旧形式の既定 ID は空白と大文字小文字を正規化する。追加 ID は設定どおりの綴り。
+        provider = name.strip()
+        if provider.lower() in KNOWN_PROVIDERS:
+            out.add(provider.lower())
+        elif account_identity(provider):
+            out.add(provider)
     return out
 
 
@@ -679,9 +681,13 @@ def _match_windows(patterns: List[str], windows: List[dict]) -> List[dict]:
         wid = w.get("id")
         if not isinstance(wid, str):
             continue
+        provider = _pattern_provider(wid)
+        extra = provider is not None and account_identity(provider) is not None
         for p in patterns:
             if not isinstance(p, str) or not p:
                 continue
+            if extra and _pattern_provider(p) != provider:
+                continue  # 追加アカウントは provider ID まで明示して照合する
             if p.endswith("*"):
                 if wid.startswith(p[:-1]) and wid not in _NAMED_ONLY_WINDOWS:
                     out.append(w)
@@ -856,7 +862,7 @@ def default_workers(status: Optional[dict]) -> Dict[str, List[str]]:
         if isinstance(p, str) and p and p not in NON_ROUTING_PROVIDERS and p not in present and safe_worker_name(p):
             present.append(p)
     for p in error_providers(status):
-        if p not in NON_ROUTING_PROVIDERS and p not in present:
+        if p in KNOWN_PROVIDERS and p not in present:
             present.append(p)
     ordered = [p for p in KNOWN_PROVIDERS if p in present] \
         + [p for p in present if p not in KNOWN_PROVIDERS]

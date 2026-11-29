@@ -4,6 +4,11 @@ import AppKit
 
 // MARK: - status.json models (docs/app-contract.md)
 
+/// 追加の API キーアカウントは CLI と TURZX 向け。
+private func isExtraAccount(_ provider: String?) -> Bool {
+    provider?.contains("@") == true
+}
+
 struct EngineStatus: Decodable {
     var updatedAtRaw: String?
     var paused: Bool?
@@ -58,6 +63,12 @@ struct EngineStatus: Decodable {
         resetCredits = try? c.decodeIfPresent([String: [ResetCredit]].self, forKey: .resetCredits)
         routing = try? c.decodeIfPresent(StatusRouting.self, forKey: .routing)
         windows = try? c.decodeIfPresent([StatusWindow].self, forKey: .windows)
+        cards?.removeAll { isExtraAccount($0.provider) }
+        errors?.removeAll { isExtraAccount($0.provider) }
+        balances?.removeAll { isExtraAccount($0.provider) }
+        windows?.removeAll { isExtraAccount($0.provider) }
+        colors = colors?.filter { !isExtraAccount($0.key) }
+        resetCredits = resetCredits?.filter { !isExtraAccount($0.key) }
     }
 
     var updatedAt: Date? {
@@ -268,6 +279,10 @@ struct StatusRouting: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         atRaw = try? c.decodeIfPresent(String.self, forKey: .at)
         workers = try? c.decodeIfPresent([RoutingWorkerStatus].self, forKey: .workers)
+        workers?.removeAll { worker in
+            isExtraAccount(worker.provider)
+                || worker.windows?.contains { $0.prefix { $0 != ":" }.contains("@") } == true
+        }
         line = try? c.decodeIfPresent(String.self, forKey: .line)
     }
 
@@ -277,6 +292,7 @@ struct StatusRouting: Decodable {
 /// "routing.workers" の 1 ワーカーぶんの判定。どのキーも型が違えば nil。
 struct RoutingWorkerStatus: Decodable, Identifiable {
     var name: String?
+    var provider: String?
     var verdict: String?      // stop | reserve | go | boost | unknown
     var reason: String?       // exhausted / below_floor / over / tight / on_track / spare /
                               // fresh / burn / disabled / stale / missing / missing_status / error / broken
@@ -287,7 +303,7 @@ struct RoutingWorkerStatus: Decodable, Identifiable {
     var windows: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case name, verdict, reason, remaining, stale, windows
+        case name, provider, verdict, reason, remaining, stale, windows
         case resetsAtRaw = "resets_at"
         case burnUntilRaw = "burn_until"
     }
@@ -295,6 +311,7 @@ struct RoutingWorkerStatus: Decodable, Identifiable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try? c.decodeIfPresent(String.self, forKey: .name)
+        provider = try? c.decodeIfPresent(String.self, forKey: .provider)
         verdict = try? c.decodeIfPresent(String.self, forKey: .verdict)
         reason = try? c.decodeIfPresent(String.self, forKey: .reason)
         remaining = try? c.decodeIfPresent(Double.self, forKey: .remaining)
