@@ -19,14 +19,22 @@
 providers.gemini.token_refresh は過去の設定ファイルとの互換で受け付けるだけ
 (トークンの更新は agy が行う)。"off" への切り替えと終了時 (atexit) には、
 走っている agy を killpg で止め直す (claude / grok / codex と同じ形)。
+
+/usage を走らせる前に `agy --version` で版を確かめ、1.1.11 未満や読めない版なら
+/usage を実行しない (古い版はスラッシュコマンド指定をモデルへのプロンプトに
+変えてしまうことがある)。実行時は一時ディレクトリに失敗する open / xdg-open の
+スタブを置き、PATH の先頭と BROWSER をそこへ向ける (認証切れのときに agy が
+ブラウザを開かないようにする。agy は print 実行でも PATH から起動する)。
 """
 
 from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -37,7 +45,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .. import keychain
 from ..platform_support import process
-from ..platform_support.process import kill_group as _kill_process_group
 from ..i18n import t
 from ..models import ProviderUsage, Window
 from ._base import (
@@ -57,6 +64,15 @@ _KEYCHAIN_PREFIX = "go-keyring-base64:"
 API_USER_AGENT = "antigravity"
 
 USAGE_TIMEOUT = 30.0                 # agy /usage 1 回の上限 (秒)
+VERSION_TIMEOUT = 3.0                # agy --version の上限 (秒)
+PRINT_TIMEOUT = "90s"                # agy 自身に渡す印刷モードの上限
+# /usage を使える最小の版。これより古い版は、スラッシュコマンド指定をモデルへの
+# プロンプトに変えてしまうことがある (版が読めないときも実行しない)。
+MIN_USAGE_VERSION = (1, 1, 11)
+# agy が認証切れのときにブラウザを開かないよう、PATH 先頭に置く失敗スタブ。
+BROWSER_STUBS = ("open", "xdg-open")
+# stdout はこのバイト数までしか読まない (壊れた応答でメモリを食い尽くさない)。
+MAX_OUTPUT = 1024 * 1024
 _PLAN_TTL = 6 * 3600.0               # プラン名のキャッシュを取り直す間隔 (秒)
 
 # 互換: providers.gemini.token_refresh は受け付けるが使わない (トークンの更新は
@@ -151,27 +167,33 @@ def _find_agy(search_path: Optional[str] = None) -> Optional[str]:
                             candidates_first=True, which=shutil.which)
 
 
-# 時間切れで止められなかった agy (次回起動前に止め直す)。fetch は常駐ループから
+# 停止を確認できなかった agy (次回起動前に止め直す)。fetch は常駐ループから
 # 直列に呼ばれるので、同時に起動する agy は 1 つだけ。止められなかった子を
 # 手放さず追跡することで、次の取得で 2 つ目を並走させない。
+# 子は回収せずに持ち続ける (process.stop_group だけが回収する。回収前の pid は
+# 再利用されないので、止め直しの killpg が無関係なプロセスに届かない)。
 _child: Optional[subprocess.Popen] = None
+# 停止を確認できなかったために残したブラウザ遮断スタブ (子を止められたら消す)。
+_kept_stub_dirs: List[str] = []
+
+
+def _release_child() -> None:
+    """停止を確認できた子の追跡と、そのために残したスタブを片付ける。"""
+    global _child
+    _child = None
+    while _kept_stub_dirs:
+        shutil.rmtree(_kept_stub_dirs.pop(), ignore_errors=True)
 
 
 def _stop_previous_child() -> bool:
-    """前回の取得で止められなかった agy がまだ生きていれば、もう一度止める。
+    """前回の取得で止められなかった agy のグループを、もう一度止める。
 
-    終了を確認できたら True。生き残っていれば警告を出して False を返すので、
+    停止を確認できたら True。確認できなければ警告を出して False を返すので、
     呼び出し側は新しい agy を起動しない (並走させない)。
     """
-    global _child
     proc = _child
-    if proc is None:
-        return True
-    if proc.poll() is not None:
-        _child = None
-        return True
-    if _kill_process_group(proc):
-        _child = None
+    if proc is None or process.stop_group(proc):
+        _release_child()
         return True
     log.warning("前回の agy (pid=%s) がまだ終了していない。"
                 "並走させないため今回の取得を見送る", proc.pid)
@@ -179,42 +201,44 @@ def _stop_previous_child() -> bool:
 
 
 def _kill_running_child() -> None:
-    """起動中 (または前回止められなかった) agy がいれば killpg する。
+    """起動中 (または前回止められなかった) agy がいれば、グループごと止める。
 
-    終了を確認できたときだけ _child を手放す。確認できないときは残して、
+    停止を確認できたときだけ _child を手放す。確認できないときは残して、
     atexit の次の呼び出しや、次回取得前の _stop_previous_child で再試行する。
     """
-    global _child
     proc = _child
-    if proc is not None and proc.poll() is None and _kill_process_group(proc):
-        _child = None
+    if proc is not None and process.stop_group(proc):
+        _release_child()
 
 
 atexit.register(_kill_running_child)  # 終了時にもみ消し (実行中の agy を残さない)
 
 
-def _agy_usage(timeout: float = USAGE_TIMEOUT) -> Dict[str, Any]:
-    """`agy -p "/usage" --output-format json` を実行し、command.data を返す。
+class _UnconfirmedStop(CredentialError):
+    """子孫の停止を確認できなかった。
 
-    agy はトークンの更新を自分で行う (ここではリフレッシュしない)。子は独自の
-    プロセスグループ (start_new_session) で起動し、timeout を過ぎたら
-    os.killpg でグループごと SIGKILL してから時間切れのエラーにする (claude.py
-    の CLI 実行と同じ形)。SIGKILL 後も終了を確認できない子は _child に残し、
-    次の取得で起動前に止め直す (止められないあいだは取得を見送る)。
-    stderr にはログが出ることがあるので無視する。
-    agy 無し・status が SUCCESS 以外・形が違う応答は CredentialError
-    (メッセージは秘密を含まない)。
+    読み取り中の例外と重なってもこちらを上げる (元の例外は __cause__ に残る)。
+    _agy_usage は子が _child に残っていればブラウザ遮断スタブを消さずに失敗にする
+    (生きた子孫が本物の open に到達しないため)。呼び出し側の見え方は
+    CredentialError と同じ。
+    """
+
+
+def _run_agy(argv: List[str], env: Dict[str, str],
+             timeout: float) -> bytes:
+    """agy を独自のプロセスグループで起動し、stdout を返す。
+
+    stdout は MAX_OUTPUT バイトまでしか読まない (壊れた応答でメモリを貯めない)。
+    成功・timeout・例外のいずれでも、呼び出し側へ戻る前にプロセスグループごと
+    SIGKILL し、残った子孫が居ないことを確認する (agy が置いていった子が
+    ブラウザ遮断スタブの削除後に `open` を呼べないようにする)。timeout を過ぎたら
+    os.killpg でグループごと SIGKILL してから時間切れのエラーにする。停止を
+    確認できない子は _child に残し、次の取得で起動前に止め直す。
     """
     global _child
-    if not _stop_previous_child():  # 前回の子と並走させない
-        raise CredentialError(t("providers.gemini.agy_timeout"))
-    env = process.limited_env()
-    agy = _find_agy(env["PATH"])
-    if not agy:
-        raise CredentialError(t("providers.gemini.agy_missing"))
     try:
         proc = process.start(subprocess.Popen,
-            [agy, "-p", "/usage", "--output-format", "json"],
+            argv,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=tempfile.gettempdir(),  # agy にカレントディレクトリを触らせない
@@ -223,16 +247,108 @@ def _agy_usage(timeout: float = USAGE_TIMEOUT) -> Dict[str, Any]:
     except OSError:
         raise CredentialError(t("providers.gemini.agy_failed")) from None
     _child = proc
+    stdout, timed_out, overflow = b"", False, False
+    error: Optional[BaseException] = None
+    stopped = False
     try:
-        stdout, _stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if _kill_process_group(proc):
+        stdout, timed_out, overflow = process.read_bounded(
+            proc, timeout=timeout, limit=MAX_OUTPUT)
+    except BaseException as exc:  # noqa: BLE001 - どの失敗でもグループは止める
+        error = exc
+    finally:
+        stream = getattr(proc, "stdout", None)
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()  # fd を残さない (読み終えた or 途中で止めた)
+        stopped = process.stop_group(proc)
+        if stopped:
             _child = None
-        # 終了を確認できない子は _child に残す (次の取得の前に止め直す)
-        raise CredentialError(t("providers.gemini.agy_timeout")) from None
-    _child = None
+    if not stopped and (error is None or isinstance(error, Exception)):
+        # 子孫を止められたか確認できない: 読み取りの例外より停止の結果を優先する
+        # (元の例外は原因に残す)。/usage の結果は成功にせず、追跡は _child に残し、
+        # ブラウザ遮断スタブも消さずに次の取得で止め直す
+        raise _UnconfirmedStop(t("providers.gemini.agy_timeout") if timed_out
+                               else t("providers.gemini.agy_failed")) from error
+    if error is not None:
+        raise error  # 割り込みなどはそのまま (スタブは _agy_usage が _child を見て残す)
+    if timed_out:
+        raise CredentialError(t("providers.gemini.agy_timeout"))
+    if overflow:
+        raise CredentialError(t("providers.gemini.agy_invalid"))
+    return stdout or b""
+
+
+def _parse_version(text: str) -> Optional[Tuple[int, int, int]]:
+    """`agy --version` の出力を (major, minor, patch) にする。
+
+    `1.5.19` のような素の major.minor.patch だけを受け付ける。それ以外
+    (接尾辞つき・複数行・全角数字など) は版が読めないものとして None。
+    数字は ASCII の 0-9 だけに限る (`\\d` は全角 `１` も拾い、int() も通すため)。
+    """
+    version = text.strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        return None
+    major, minor, patch = version.split(".")
+    return int(major), int(minor), int(patch)
+
+
+def _agy_version(agy: str, env: Dict[str, str]) -> Optional[Tuple[int, int, int]]:
+    """agy の版。読めない・時間切れのときは None (/usage は実行しない)。
+
+    版の確認にも /usage と同じ安全策 (timeout + killpg + 並走防止) を使う。
+    """
+    output = _run_agy([agy, "--version"], env, VERSION_TIMEOUT)
+    return _parse_version(output.decode("utf-8", "replace"))
+
+
+def _agy_usage(timeout: float = USAGE_TIMEOUT) -> Dict[str, Any]:
+    """`agy -p "/usage" --output-format json --print-timeout 90s` を実行し、
+    command.data を返す。
+
+    実行前に `agy --version` で版を確かめ、1.1.11 未満・不明なら /usage を
+    実行しない (古い版はスラッシュコマンド指定をモデルへのプロンプトに変えて
+    しまうことがある)。実行時は一時ディレクトリに失敗する open / xdg-open の
+    スタブを置き、PATH の先頭と BROWSER をそこへ向ける (認証切れで agy が
+    ブラウザを開かないようにする)。
+
+    agy はトークンの更新を自分で行う (ここではリフレッシュしない)。子は独自の
+    プロセスグループ (start_new_session) で起動し、timeout を過ぎたら
+    os.killpg でグループごと SIGKILL してから時間切れのエラーにする (claude.py
+    の CLI 実行と同じ形)。stderr にはログが出ることがあるので無視する。
+    agy 無し・版が古い/不明・status が SUCCESS 以外・形が違う応答は
+    CredentialError (メッセージは秘密を含まない)。
+    """
+    if not _stop_previous_child():  # 前回の子と並走させない
+        raise CredentialError(t("providers.gemini.agy_timeout"))
+    env = process.limited_env()
+    agy = _find_agy(env["PATH"])
+    if not agy:
+        raise CredentialError(t("providers.gemini.agy_missing"))
+    version = _agy_version(agy, env)
+    if version is None or version < MIN_USAGE_VERSION:
+        log.info("agy の版が /usage に足りない (version=%r)。/usage は実行しない",
+                 version)
+        raise CredentialError(t("providers.gemini.agy_version_old"))
+    with process.browser_block_dir(BROWSER_STUBS) as stub_dir:
+        child_env = dict(env)
+        child_env["PATH"] = stub_dir + os.pathsep + env.get("PATH", "")
+        child_env["BROWSER"] = os.path.join(stub_dir, "open")
+        try:
+            stdout = _run_agy(
+                [agy, "-p", "/usage", "--output-format", "json",
+                 "--print-timeout", PRINT_TIMEOUT],
+                child_env, timeout)
+        except BaseException:
+            if _child is not None:
+                # 子孫を止められたか確認できない (_child に残っている): スタブを
+                # 消すと本物の open に到達しうるので残し、次の取得の前に止め直す
+                # (止められたら消す)。例外はそのまま上げる (原因の例外も残る)
+                with contextlib.suppress(AttributeError):
+                    stub_dir.preserve = True
+                    _kept_stub_dirs.append(str(stub_dir))
+            raise
     try:
-        data = json.loads((stdout or b"").decode("utf-8", "replace"))
+        data = json.loads(stdout.decode("utf-8", "replace"))
     except ValueError:
         raise CredentialError(t("providers.gemini.agy_invalid")) from None
     if not isinstance(data, dict) or data.get("status") != "SUCCESS":
