@@ -51,6 +51,52 @@ def _grok_cards():
 
 # --------------------------------------------------------------- 解決 / 配置
 
+def _glm_cards():
+    """GLM Coding Plan (5時間 21% / 30日 4% + 30日 Vision 内訳 3%) と
+    MCP 30日 (50%) のカード。
+
+    MCP は Coding Plan 窓の使用内訳ではないが、データ上は 30日 の part_of に
+    してある (窓ピッカー・ルーティング・メイン窓選択に混ざらないように)。
+    """
+    reset = NOW + timedelta(days=2)
+    five = Window("glm", "5h", "5時間", 21.0, NOW + timedelta(hours=3),
+                  timedelta(hours=5))
+    monthly = Window("glm", "30d", "30日", 4.0, reset, timedelta(days=30))
+    vision = Window("glm", "30d_vision", "Vision", 3.0, reset,
+                    timedelta(days=30), part_of="30d")
+    mcp = Window("glm", "mcp_30d", "MCP 30日", 50.0, reset,
+                 timedelta(days=30), part_of="30d")
+    pu = ProviderUsage("glm", "GLM Pro", [five, monthly, vision, mcp], None, NOW)
+    return [(pu, compute_pace(five, [], NOW)),
+            (pu, compute_pace(monthly, [], NOW)),
+            (pu, compute_pace(vision, [], NOW)),
+            (pu, compute_pace(mcp, [], NOW))]
+
+
+def test_mcp_part_is_not_a_parent_bar_segment():
+    """mcp_ 始まりの part_of 窓は親バーの塗り分け区間に入らない (MCP の
+    50% で Coding Plan の使用済み区間を塗り替えない)。本当の内訳 (Vision)
+    の色分けは残り、MCP は大パネルの行としてだけ残る。"""
+    cards = _glm_cards()
+    lookups = _lookups(cards)
+    spec = auto_layout(cards)[0]
+    assert spec.main == "glm:30d"
+    assert "glm:mcp_30d" in spec.subs          # 大パネルの行には残る
+    panel = _resolve_panel(lookups, spec)
+    assert [w.id for w, _c in panel["parts"]] == ["glm:30d_vision"]
+    assert [c for _w, c in panel["parts"]] == _PART_COLORS[:1]
+    assert [p.window.id for _g, _pu, p in panel["subs"]] == \
+        ["glm:5h", "glm:30d_vision", "glm:mcp_30d"]
+
+
+def test_glm_mcp_row_renders_label_and_usage(text_calls):
+    """大パネルに MCP 30日 のラベルと使用率が行として出る。"""
+    render(_glm_cards(), NOW)
+    texts = [text for _d, _xy, text, _f, _a in text_calls]
+    assert "MCP 30日" in texts
+    assert "50%" in texts
+
+
 def test_auto_layout_puts_parts_in_subs():
     """subs 省略の自動配置でも内訳窓がサブに入る。"""
     specs = auto_layout(_grok_cards())

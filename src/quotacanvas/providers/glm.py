@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import keychain
 from ..i18n import t
-from ..models import ProviderUsage, ResetCredit, Window
+from ..models import Balance, ProviderUsage, ResetCredit, Window
 from ._base import (
     USER_AGENT, CredentialError, Detection, Provider,
-    _from_epoch_millis, _short_reason, _window_identity, finite_number, http_get_json,
+    _from_epoch_millis, _short_reason, _window_identity, http_get_json,
 )
 
 GLM_USAGE_URL = "https://api.z.ai/api/monitor/usage/quota/limit"
@@ -64,28 +66,198 @@ def detect() -> Detection:
 
 # --------------------------------------------------------------- parser
 
-_GLM_UNIT_SECONDS = {3: 3600, 1: 86400, 5: 30 * 86400}  # hour / day / month(30d)
+# 応答の unit: 1=日, 3=時間, 5=30日 (この API の従来の対応)。CodexBar の zai.js は
+# 6=週も扱うため、そちらも読む (9 は未知のまま捨てる)。
+_GLM_UNIT_SECONDS = {3: 3600, 1: 86400, 5: 30 * 86400, 6: 7 * 86400}
+# MCP (TIME_LIMIT) の月次マーカー: unit 5 (= 30 日) を number 1 で使う。
+_GLM_MCP_MARKER = (5, 1)
+_GLM_MCP_SECONDS = 30 * 86400
+# Coding Plan の窓になる limit の種類 (zai.js の tokenLimits と同じ)。
+_GLM_PLAN_KINDS = ("TOKENS_LIMIT", "CREDIT_LIMIT")
+
+
+def _glm_number(value: Any) -> Optional[float]:
+    """応答の個数 (usage / remaining / currentValue) を有限の float にする。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _glm_int(value: Any) -> Optional[int]:
+    """応答の整数 (unit / number) を int にする。bool と端数は受けない。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _glm_percentage_field(value: Any) -> Optional[float]:
+    """percentage を float にする。None か読めない値は None (捨てる)。
+
+    数値として読めるのに非有限 (nan / inf / 1e999) のときは、応答が壊れている
+    ので ValueError にして取得全体を失敗させる (このモジュールの従来の扱い)。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            number = float(value)
+        except ValueError:
+            return None      # 数値でない文字列: 不確かなので窓ごと捨てる
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        return None
+    if not math.isfinite(number):
+        raise ValueError("invalid numeric value")
+    return number
+
+
+def _glm_percent(limit: Dict[str, Any]) -> Optional[float]:
+    """limit 1 件の使用率 (0-100)。読めなければ None。
+
+    percentage が使える値ならそれを土台にし、usage > 0 で currentValue / remaining が
+    あるときは個数のほうを優先する (CodexBar の zai.js と同じ)。数から出せない
+    percentage も、値が無い (None) なら個数だけで決める。どちらも無ければ None。
+    不確かな値を 0% と偽らないため、ここで None を返した limit は窓ごと捨てる。
+    """
+    percentage = _glm_percentage_field(limit.get("percentage"))
+    usage = _glm_number(limit.get("usage"))
+    if usage is not None and usage <= 0:
+        usage = None
+    current = _glm_number(limit.get("currentValue"))
+    remaining = _glm_number(limit.get("remaining"))
+    if usage is not None:
+        if remaining is not None:
+            # 使った数 = 上限 - 残り。currentValue があれば「実際に使った数」を優先
+            # (Z.ai の画面の数字と揃う)。
+            used = usage - remaining if current is None else max(usage - remaining, current)
+        elif current is not None:
+            used = current
+        else:
+            used = None
+        if used is not None:
+            return max(0.0, min(100.0, used / usage * 100.0))
+    if percentage is None:
+        return None
+    return max(0.0, min(100.0, percentage))
+
+
+def _glm_window(limit: Dict[str, Any], kind: str) -> Optional[Window]:
+    """TOKENS_LIMIT / CREDIT_LIMIT / TIME_LIMIT の 1 件を Window にする。
+
+    長さが引けない (unit が未知など) か使用率が読めない limit は None。
+    TIME_LIMIT (MCP) は key の接頭辞と label を MCP と分けて、既存の窓と
+    混ざらないようにする。
+    """
+    count = _glm_int(limit.get("number"))
+    if count is None or count <= 0:
+        return None
+    if kind == "TIME_LIMIT" and (limit.get("unit"), count) == _GLM_MCP_MARKER:
+        seconds = _GLM_MCP_SECONDS
+    else:
+        unit_seconds = _GLM_UNIT_SECONDS.get(limit.get("unit"))
+        if unit_seconds is None:
+            return None
+        seconds = unit_seconds * count
+    used = _glm_percent(limit)
+    if used is None:
+        return None
+    key, label, length = _window_identity(seconds)
+    if kind == "TIME_LIMIT":
+        key, label = "mcp_" + key, "MCP " + label
+    return Window(
+        "glm", key, label, used, _from_epoch_millis(limit.get("nextResetTime")), length,
+    )
+
+
+def _glm_windows(data: Dict[str, Any], kinds: Tuple[str, ...]) -> List[Window]:
+    """``kinds`` の limit を窓にする (同じ key は使用率の高いほうを残す)。"""
+    payload = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(payload, dict):
+        return []
+    windows: List[Window] = []
+    for limit in payload.get("limits") or []:
+        if not isinstance(limit, dict) or limit.get("type") not in kinds:
+            continue  # 未知の type は読まない
+        window = _glm_window(limit, limit["type"])
+        if window is None:
+            continue
+        # 同じ長さの窓が複数 (トークン枠とクレジット枠など) 来たら 1 つにまとめる。
+        # 使用率は高いほうを残し、枠を実際より余っているように見せない。
+        same = next((w for w in windows if w.key == window.key), None)
+        if same is None:
+            windows.append(window)
+        elif window.used_percent > same.used_percent:
+            windows[windows.index(same)] = window
+    return windows
 
 
 def parse_glm(data: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[str, List[Window]]:
-    """(name, windows) from the Z.ai monitor usage response."""
-    payload = data.get("data") or {}
-    windows: List[Window] = []
+    """(name, windows) from the Z.ai monitor usage response.
+
+    TOKENS_LIMIT と CREDIT_LIMIT はどちらも Coding Plan の窓として読む
+    (CodexBar の zai.js と同じ)。TIME_LIMIT (MCP) はここでは出さず、
+    ``parse_glm_mcp`` で別に読む (パネルとペースの窓キーを従来どおりに保つ)。
+    使用率を読めない limit は 0% と偽らずに捨てる。
+    """
+    payload = data.get("data") if isinstance(data, dict) else None
+    level = str(payload.get("level") or "").strip().capitalize() \
+        if isinstance(payload, dict) else ""
+    return ("GLM " + level).strip(), _glm_windows(data, _GLM_PLAN_KINDS)
+
+
+def parse_glm_mcp(data: Dict[str, Any]) -> Optional[Window]:
+    """TIME_LIMIT (MCP の時間ベース利用) 1 件を窓にする。無ければ None。
+
+    zai.js と同じく、複数あるときは最後の 1 件を使う。
+    """
+    windows = _glm_windows(data, ("TIME_LIMIT",))
+    return windows[-1] if windows else None
+
+
+def _attach_mcp(windows: List[Window], data: Dict[str, Any]) -> List[Window]:
+    """MCP の窓を、Coding Plan のいちばん長い窓 (メイン窓) の内訳として足す。
+
+    MCP は Coding Plan のトークン枠とは別の上限なので独立した窓にはせず、
+    内訳 (part_of) にする。これで窓ピッカー・ルーティング・履歴・メイン窓の
+    選び方 (いちばん長い窓) は従来どおりで、GLM のカードにだけ MCP の行が
+    増える。Coding Plan の窓が無いときは MCP をそのまま独立した窓にする
+    (内訳にする親が無いため)。
+    """
+    mcp = parse_glm_mcp(data)
+    if mcp is None:
+        return windows
+    if not windows:
+        return [mcp]
+    parent = max(windows, key=lambda w: w.length)
+    return windows + [replace(mcp, part_of=parent.key)]
+
+
+def parse_glm_credit_balance(data: Dict[str, Any]) -> Optional[Balance]:
+    """CREDIT_LIMIT の残りクレジット数を残高 1 行にする。無ければ None。
+
+    usage (上限) と remaining (残り) が読めるときだけ作る。数が読めない
+    limit は 0 と偽らずに出さない (zai.js の points 残数の扱いと同じ)。
+    """
+    payload = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    usage = remaining = None
     for limit in payload.get("limits") or []:
-        if not isinstance(limit, dict) or limit.get("type") != "TOKENS_LIMIT":
-            continue  # TIME_LIMIT (MCP) などは無視
-        used = limit.get("percentage")
-        unit_seconds = _GLM_UNIT_SECONDS.get(limit.get("unit"))
-        number = limit.get("number")
-        if used is None or unit_seconds is None or not number:
+        if not isinstance(limit, dict) or limit.get("type") != "CREDIT_LIMIT":
             continue
-        key, label, length = _window_identity(int(unit_seconds * number))
-        windows.append(Window(
-            "glm", key, label, finite_number(used),
-            _from_epoch_millis(limit.get("nextResetTime")), length,
-        ))
-    level = str(payload.get("level") or "").strip().capitalize()
-    return ("GLM " + level).strip(), windows
+        total = limit.get("usage")
+        left = limit.get("remaining")
+        if _glm_number(total) is None or _glm_number(left) is None:
+            continue
+        usage, remaining = total, left
+    if usage is None or remaining is None:
+        return None
+    # クレジット数は通貨ではない。amount は残りの数そのもの (0 にはしない)、
+    # 表示は text で「残り / 上限」にする。
+    return Balance("CREDITS", float(remaining), t("providers.balance"),
+                   text="%.0f / %.0f" % (remaining, usage))
 
 
 # -------------------------------------------------------- reset credits
@@ -165,9 +337,19 @@ def fetch(now: datetime) -> ProviderUsage:
     key = read_glm_api_key()
     data = http_get_json(GLM_USAGE_URL, _headers(key))
     name, windows = parse_glm(data, now)
-    usage = ProviderUsage("glm", name, windows, None, now)
+    windows = _attach_mcp(windows, data)
+    balance = parse_glm_credit_balance(data)
+    usage = ProviderUsage("glm", name, windows, None, now,
+                          balances=[balance] if balance is not None else [])
     # リセット権は付随情報。失敗しても利用量には影響しない (内部で警告だけ)。
     usage.reset_credits = fetch_reset_credits(now, key)
+    if not usage.windows and not usage.balances and not usage.reset_credits:
+        # 窓も残高もリセット権も読めない 200 応答だけを取得失敗にする。
+        # CREDIT_LIMIT で残高だけ読める (window は unit 未知などで作れない)
+        # 応答や、Reset Card だけ読める応答は成功として残す (codex /
+        # openrouter と同じ扱い)。呼び出し側が前回の正常値を空で上書き
+        # しないよう、何も無いときだけ error にする。
+        usage.error = t("providers.gemini.no_quota")
     return usage
 
 

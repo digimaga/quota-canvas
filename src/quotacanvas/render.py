@@ -1055,6 +1055,10 @@ def _resolve_parts(g, main_win, sub_ids=None):
     """メイン窓の内訳: 同じサービスの usable 窓のうち part_of がメイン窓の
     key に等しいものを並び順どおりに集め、固定パレットの色を割り当てる。
     (Claude の weekly_fable のように part_of が None の窓は対象外。)
+
+    ``mcp_`` で始まる窓 (GLM の MCP 時間枠) は part_of を持っていても親バーの
+    色分け区間には使わない。MCP は Coding Plan 窓の使用内訳ではないため、親の
+    使用済み区間を MCP 色で塗り替えない。行情報としては sub に残る。
     sub_ids が渡されたとき (config の layout で subs が明示) は、その中に
     入る内訳だけに絞る。None / 空なら全内訳 (自動配置と同じ)。"""
     restrict = set(sub_ids) if sub_ids else None
@@ -1062,6 +1066,7 @@ def _resolve_parts(g, main_win, sub_ids=None):
     for _pu, p in g["usable"]:
         w = p.window
         if w.id != main_win.id and w.part_of == main_win.key \
+                and not w.key.startswith("mcp_") \
                 and (restrict is None or w.id in restrict):
             parts.append((w, _PART_COLORS[len(parts) % len(_PART_COLORS)]))
     return parts
