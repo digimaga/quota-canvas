@@ -68,6 +68,8 @@ too_large = "本文が大きすぎます (上限 1MB)"
 [keychain]
 timeout = "security コマンドがタイムアウトしました"
 cannot_run = "security コマンドを実行できません"
+disabled = "キーチェーンへのアクセスは停止中です（QUOTA_CANVAS_DISABLE_KEYCHAIN）"
+paused = "キーチェーンへのアクセスを一時停止しています（直前の失敗のため。しばらくしてから再試行します）"
 read_failed = "キーチェーンから読めませんでした (security rc={rc})"
 bad_value = "保存する値が不正です (空・前後の空白・改行は使えません。使えるのは半角の英数字と記号だけで、\" と \\ は使えません)"
 write_failed = "キーチェーンに保存できませんでした (security rc={rc})"

@@ -68,6 +68,8 @@ too_large = "Body exceeds the 1MB limit"
 [keychain]
 timeout = "security command timed out"
 cannot_run = "cannot run the security command"
+disabled = "Keychain access is disabled (QUOTA_CANVAS_DISABLE_KEYCHAIN)"
+paused = "Keychain access is paused after a failure (retrying later)"
 read_failed = "Could not read from the Keychain (security rc={rc})"
 bad_value = "Invalid value (must be non-empty, no surrounding whitespace, no newlines; printable ASCII only, without \" or \\)"
 write_failed = "Could not save to the Keychain (security rc={rc})"

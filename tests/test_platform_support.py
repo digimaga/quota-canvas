@@ -416,6 +416,10 @@ def test_security_unavailable_and_timeout_remain_distinct(monkeypatch):
     def timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired("security", 1)
     monkeypatch.setattr(security.subprocess, "run", timeout)
+    # 直前の OSError で失敗の冷却に入っているので、timeout を試す前に解除する
+    # (このテストは 2 種類の文言を比べるため。冷却自体は
+    #  test_claude_keychain_guard.py で確かめる。conftest がテスト後に戻す)
+    security.note_success()
     with pytest.raises(claude.CredentialError, match="timeout"):
         claude.read_claude_credentials()
 

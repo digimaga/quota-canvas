@@ -41,6 +41,11 @@ from shutil import rmtree
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..platform_support import process, security
+from ..platform_support.security import (
+    SecurityBlocked, SecurityDisabled,
+    blocked_kind as _keychain_failure_kind,
+    disabled as _keychain_disabled,
+)
 from ..i18n import t
 from ..models import Balance, ProviderUsage, ResetCredit, Window
 from ._base import (
@@ -58,6 +63,14 @@ CLI_REFRESH_COOLDOWN = 30 * 60.0   # claude -p を起動してよい最小間隔
 CLI_RETRY_SOON = 5 * 60.0          # exit 0 でも expiresAt が進まなかったときの再試行間隔
 CLI_RETRY_SOON_MAX = 3             # 5 分での再試行が続いてよい回数。超えたら 30 分あける
 EXPIRY_MARGIN = timedelta(minutes=5)  # これより先に切れるなら先回りで更新する
+
+# キーチェーン読み出しの停止スイッチと失敗の冷却は platform_support.security が
+# 1 か所で面倒を見る (読み出し・書き込み・削除のすべてが対象。keychain.py 経由の
+# gemini / local も同じ)。冷却は項目ごとなので、ここでは Claude のログイン項目
+# だけの状態を CredentialError に読み替える (別 provider の失敗では止まらない)。
+KEYCHAIN_DISABLE_ENV = security.DISABLE_ENV  # "1" などで security を起動しない
+# Claude Code のログイン項目: service だけで、account は無い。
+KEYCHAIN_ITEM = ("Claude Code-credentials", None)
 
 TOKEN_REFRESH_MODES = ("cli", "off", "exec")  # providers.claude.token_refresh の値
 _REFRESH_ENABLED = ("cli", "exec")             # CLI を起動してよいモード
@@ -135,6 +148,26 @@ def _plan_label(subscription: Optional[str], tier: Optional[str]) -> Optional[st
     return subscription
 
 
+def _keychain_error(kind: Optional[str]) -> CredentialError:
+    """冷却の原因に対応する、秘密を含まないエラー。"""
+    if kind == "timeout":
+        return CredentialError("timeout")
+    if kind == "unavailable":
+        return CredentialError(t("providers.security_unavailable"))
+    return CredentialError(t("providers.no_credentials"))
+
+
+def _keychain_off_limits() -> bool:
+    """Keychain を読んではいけない状態か (停止スイッチ中・Claude 項目の冷却中)。
+
+    冷却は項目ごとなので、別 provider の項目の失敗では止まらない。このあいだは
+    claude CLI も起動しない (CLI 自身がキーチェーンを読みにいくと、同じプロンプト
+    や拒否を繰り返すことになるため)。
+    """
+    return (_keychain_disabled()
+            or _keychain_failure_kind(KEYCHAIN_ITEM) is not None)
+
+
 def _read_keychain_payload() -> Tuple[str, Optional[str], Optional[datetime]]:
     """(access_token, subscription_type, expires_at) from the login keychain item.
 
@@ -142,18 +175,36 @@ def _read_keychain_payload() -> Tuple[str, Optional[str], Optional[datetime]]:
     読めた値は _last_expiry にも記録する (fetch の期限前更新で使う)。前回見た
     値より新しければ、CLI の外で再ログインされたとみなして 5 分再試行の回数を
     数え直す (ログインし直したのに 30 分待たされるのを防ぐ)。
+
+    QUOTA_CANVAS_DISABLE_KEYCHAIN が立っているときは security を起動せずに
+    「認証情報なし」で失敗する。timeout・アクセス拒否・security の失敗のあとは
+    この項目 (Claude Code-credentials) だけ security.FAILURE_COOLDOWN (6 時間。
+    壁時計) は再試行しない。項目が無いだけ (rc 44) は冷却しない (ログインし直せば
+    すぐ読めるようにする)。判定と冷却は platform_support.security が項目ごとに
+    行い、成功したときの解除もそちらが持つ。
     """
     global _last_expiry, _soon_retries
+    if _keychain_disabled():
+        raise CredentialError(t("providers.no_credentials"))
+    blocked = _keychain_failure_kind(KEYCHAIN_ITEM)
+    if blocked is not None:
+        raise _keychain_error(blocked)
     try:
         proc = security.run(
-            ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
-            timeout=TIMEOUT,
+            ["find-generic-password", "-s", KEYCHAIN_ITEM[0], "-w"],
+            timeout=TIMEOUT, item=KEYCHAIN_ITEM,
         )
+    except SecurityDisabled:  # 判定のあとにスイッチが入った
+        raise CredentialError(t("providers.no_credentials")) from None
+    except SecurityBlocked as exc:  # 別スレッドの失敗で冷却に入った
+        raise _keychain_error(exc.kind) from None
     except subprocess.TimeoutExpired:
-        raise CredentialError("timeout") from None
+        raise _keychain_error("timeout") from None
     except OSError:
-        raise CredentialError(t("providers.security_unavailable")) from None
+        raise _keychain_error("unavailable") from None
     if proc.returncode != 0:
+        # 項目が無い (44) と、拒否・権限エラーなど。どちらも認証情報なしとして扱う
+        # (44 以外は security 側が冷却に入れている)
         raise CredentialError(t("providers.no_credentials"))
     try:
         data = json.loads(proc.stdout)
@@ -587,6 +638,9 @@ def _touch_via_status(claude_cli: str, env: Dict[str, str], refresh_dir: str,
     (止まったと確かめられなければ子をゾンビのまま追跡し続ける)。
     """
     global _cooldown_until
+    if _keychain_off_limits():  # CLI 自身にキーチェーンを読ませない (起動前の最終確認)
+        log.info("キーチェーンを読めないため claude CLI は起動しない")
+        return _TOUCH_FAILED
     try:
         cwd = _prepare_status_dir(refresh_dir)
     except OSError:
@@ -636,6 +690,9 @@ def _run_exec(claude_cli: str, env: Dict[str, str], project_dir: str, now: float
     待たずにすぐ止める。
     """
     global _cooldown_until
+    if _keychain_off_limits():  # CLI 自身にキーチェーンを読ませない (起動前の最終確認)
+        log.info("キーチェーンを読めないため claude CLI は起動しない")
+        return False
     try:
         proc = process.start(subprocess.Popen,
             [claude_cli, "-p", "ok", "--model", "haiku", "--max-turns", "1",
@@ -711,6 +768,10 @@ def _refresh_via_cli() -> bool:
     now = time.monotonic()
     if not _stop_previous_child():  # 前回止められなかった子と並走させない
         return False
+    if _keychain_off_limits():
+        # 停止スイッチ中・失敗の冷却中は、CLI 自身にキーチェーンを読ませない
+        log.info("キーチェーンの読み出しを止めているため claude CLI は起動しない")
+        return False
     if _cooldown_until is not None and now < _cooldown_until:
         log.debug("claude CLI でのトークン更新はクールダウン中")
         return False
@@ -727,6 +788,12 @@ def _refresh_via_cli() -> bool:
     if bindir and bindir not in env["PATH"].split(os.pathsep):
         env["PATH"] = env["PATH"] + os.pathsep + bindir  # 見つけたバイナリの仲間も使えるように
     before = _current_expiry()
+    # 上の読み出し (_current_expiry) 自体が失敗して冷却に入ることがある。また待って
+    # いるあいだに停止スイッチが入ることもある。CLI は自分でキーチェーンを読むので、
+    # 起動の直前にもう一度確かめる。
+    if _keychain_off_limits():
+        log.info("キーチェーンを読めないため claude CLI は起動しない")
+        return False
     try:
         project_dir = process.claude_refresh_dir()
     except OSError:
@@ -782,6 +849,8 @@ def _spawn_refresh_thread() -> bool:
     global _refresh_thread, _refresh_started_at
     if _refresh_mode not in _REFRESH_ENABLED:
         return False
+    if _keychain_off_limits():
+        return False  # キーチェーンを読めないあいだは CLI を起動しない
     with _refresh_lock:
         thread = _refresh_thread
         if thread is not None and thread.is_alive():

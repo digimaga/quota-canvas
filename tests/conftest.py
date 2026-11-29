@@ -2,6 +2,24 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _reset_security_keychain_state(monkeypatch):
+    """キーチェーン (security) の失敗の冷却 (モジュール状態) と停止スイッチを
+    テストごとに戻す。
+
+    失敗を試すテストが冷却を残したまま次のテストへ進むと、無関係なテストが
+    security を起動せずに失敗してしまう。外部環境の QUOTA_CANVAS_DISABLE_KEYCHAIN
+    も消しておく (立ったままだと keychain.read が値を返さず、テストが環境に
+    左右されるため)。
+    """
+    from quotacanvas.platform_support import security
+
+    monkeypatch.delenv(security.DISABLE_ENV, raising=False)
+    security.note_success()
+    yield
+    security.note_success()
+
+
+@pytest.fixture(autouse=True)
 def _no_real_grok_login(tmp_path, monkeypatch):
     """Point the Grok provider at an empty home so tests never use the real login."""
     monkeypatch.setenv("GROK_HOME", str(tmp_path / "grok-home"))
