@@ -149,7 +149,9 @@ def run_cli_mode(_reset_state):
     """ほとんどのテストは run ループ相当 ("cli" モード) で行う。
     未設定 (None) の挙動は、テスト側で明示的に None に戻して確かめる。"""
     for mod in MODULES:
-        mod.set_token_refresh("cli")
+        # Codex の "cli" は app-server 経路になった。ここでは従来の exec 更新を
+        # 確かめるため、明示モードにする (Grok の cli は従来どおり)。
+        mod.set_token_refresh("exec" if mod is codex else "cli")
 
 
 @pytest.fixture(autouse=True)

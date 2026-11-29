@@ -109,7 +109,8 @@ CREDITS_PAYLOAD = {
 
 
 @pytest.fixture()
-def fresh_cache(monkeypatch):
+def fresh_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.setattr(codex, "_RESET_CACHE",
                         {"at": None, "credits": None, "account_id": None})
 
