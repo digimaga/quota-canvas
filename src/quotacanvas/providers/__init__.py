@@ -10,6 +10,7 @@ reported as ProviderUsage.error and never leak exceptions (or secrets) outward.
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
 import urllib.error
 from datetime import datetime, timezone
@@ -74,33 +75,68 @@ def _retry_after_seconds(exc: urllib.error.HTTPError, now: datetime) -> Optional
     return max(0.0, (when - now).total_seconds())
 
 
+# 同時に取得する provider の数。1 件の取得はほとんどが HTTP 待ち (最大 TIMEOUT
+# 秒) なので、控えめに 3 件まで並べると 13 サービスでも待ち時間が縮む。各
+# サービスへは 1 接続のままなので、429 を誘うほど同時接続は増えない。
+MAX_FETCH_WORKERS = 3
+
+
+def _fetch_usage(pid: str, provider: Provider, moment: datetime) -> ProviderUsage:
+    """provider.fetch() を 1 回だけ呼び、失敗も ProviderUsage に変換する。
+
+    並列取得のワーカースレッドで動く。触るのは provider 自身の状態だけで、
+    fetch_all 側の結果リストなどは共有しない (結果の並べ替えは呼び出し元の
+    スレッドで行う)。例外をここで握るので、1 件の失敗が他の取得を止めない。
+    """
+    try:
+        return provider.fetch(moment)
+    except urllib.error.HTTPError as exc:
+        usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
+                              error_kind=_classify(exc).value)
+        if exc.code == 429:
+            usage.retry_after = _retry_after_seconds(exc, moment)
+        return usage
+    except Exception as exc:  # noqa: BLE001 - 常に usage に変換する
+        return ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
+                             error_kind=_classify(exc).value)
+
+
 def fetch_all(now: Optional[datetime] = None,
               enabled: Optional[Set[str]] = None) -> List[ProviderUsage]:
     """Fetch every provider; each failure becomes ProviderUsage.error.
 
     `enabled` が集合なら、その中に含まれる provider だけを取得する。
+    provider は最大 MAX_FETCH_WORKERS 件まで並列に取得し、戻り値は
+    REGISTRY の順 (従来と同じ) に並べる。完了順には依存しない。
     HTTP 429 のときは error "HTTP 429" に加えて Retry-After (秒) を
     ProviderUsage.retry_after に入れる (ヘッダが無ければ None)。
     失敗の種類は error_kind に入れる (error の文字列は従来の短い理由のまま)。
     """
     moment = now if now is not None else _utc_now()
-    results: List[ProviderUsage] = []
-    for pid, provider in REGISTRY.items():
-        if enabled is not None and pid not in enabled:
-            continue
-        try:
-            usage = provider.fetch(moment)
-        except urllib.error.HTTPError as exc:
-            usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
-                                  error_kind=_classify(exc).value)
-            if exc.code == 429:
-                usage.retry_after = _retry_after_seconds(exc, moment)
-        except Exception as exc:  # noqa: BLE001 - 常に usage に変換する
-            usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
-                                  error_kind=_classify(exc).value)
+    targets = [(pid, provider) for pid, provider in REGISTRY.items()
+               if enabled is None or pid in enabled]
+    if not targets:
+        return []
+    # provider ごとに 1 回だけ submit する。future.result() は REGISTRY 順に
+    # 取り出すので、速く終わった provider が先頭に来ることはない。
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(MAX_FETCH_WORKERS, len(targets)),
+        thread_name_prefix="quota-fetch")
+    futures = []
+    try:
+        futures = [pool.submit(_fetch_usage, pid, provider, moment)
+                   for pid, provider in targets]
+        results = [future.result() for future in futures]
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    for usage in results:
         if usage.fetched_at is None:
             usage.fetched_at = moment
-        results.append(usage)
     return results
 
 
