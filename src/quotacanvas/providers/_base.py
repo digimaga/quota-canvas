@@ -256,20 +256,20 @@ def _sleep(seconds: float) -> None:
 def _is_connection_reason(exc: BaseException) -> bool:
     """URLError.reason など、包まれた接続系の失敗がやり直す価値があるか。
 
-    接続のタイムアウト・一時的な接続断 (ConnectionError 系)・一時的な DNS の
+    接続のタイムアウト・接続拒否を含む接続断 (ConnectionError 系)・DNS の
     失敗はやり直す。応答本文の読み取り打ち切り (_ReadTimeout)・証明書の
     検証失敗・その他の OSError (設定違い) は、やり直しても直らないので対象外。"""
     if isinstance(exc, (_ReadTimeout, ssl.SSLError)):
         return False  # 読み取り打ち切り・証明書の失敗はやり直しても直らない
     if isinstance(exc, (socket.timeout, TimeoutError, ConnectionError)):
         return True
-    if isinstance(exc, socket.gaierror):  # DNS の一時的な失敗
+    if isinstance(exc, socket.gaierror):  # DNS の失敗 (恒久・一時を区別できない)
         return True
     return False
 
 
 def _is_retryable(exc: BaseException) -> bool:
-    """一時的な失敗 (HTTP 502/503/504、接続のタイムアウト・一時的な接続断) か。"""
+    """やり直す価値がある失敗 (HTTP 502/503/504、接続のタイムアウト・接続断) か。"""
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in _RETRY_CODES
     if isinstance(exc, urllib.error.URLError):

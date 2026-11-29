@@ -1202,8 +1202,7 @@ def format_toml(cfg: Config) -> str:
         if name == "claude":
             lines += [
                 "# OAuth トークンが期限切れのときの更新方法:",
-                '#   "cli" = Claude Code CLI の /status を開いて更新させる（モデルは呼ばない。'
-                "使えない環境だけ従来方式に切替）",
+                '#   "cli" = Claude Code CLI の /status を開いて更新させる（モデルは呼ばない）',
                 '#   "exec" = `claude -p` を軽く 1 回実行する（利用枠をわずかに使う）',
                 '#   "off" = 自動更新しない（401/403 は「claude を一度起動してください」のエラーに）',
                 'token_refresh = "%s"' % cfg.providers.claude_token_refresh,

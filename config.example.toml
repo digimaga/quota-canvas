@@ -153,8 +153,10 @@ end_tolerance = 2
 [providers.claude]
 enabled = true
 # OAuth トークンが期限切れのときの更新方法。
-#   "cli" = `claude -p` を軽く 1 回実行して Claude Code CLI 自身に更新させる
-#           （バックグラウンドで実行。30 分に 1 回まで。既定）
+#   "cli" = Claude Code CLI の /status を PTY で開いて更新させる
+#           （モデルは呼ばない。既定）
+#   "exec" = `claude -p` を軽く 1 回実行して Claude Code CLI 自身に更新させる
+#            （利用枠をわずかに使う）
 #   "off" = 自動更新しない。401/403 は「claude を一度起動してください」のエラーになる
 # token_refresh = "cli"
 # color = "#D97757"
@@ -162,8 +164,10 @@ enabled = true
 [providers.codex]
 enabled = true
 # OAuth トークンが期限切れのときの更新方法。
-#   "cli" = `codex exec` を最小のプロンプトで 1 回実行して Codex CLI 自身に更新させる
-#           （バックグラウンドで実行。30 分に 1 回まで。既定）
+#   "cli" = 認証情報が無いときや 401/403 のとき Codex app-server で更新させる
+#           （モデルは呼ばない。既定）
+#   "exec" = `codex exec` を最小のプロンプトで 1 回実行して Codex CLI 自身に更新させる
+#            （利用枠をわずかに使う）
 #   "off" = 自動更新しない。401/403 は従来どおり HTTP エラーのまま
 # token_refresh = "cli"
 # color = "#10A37F"

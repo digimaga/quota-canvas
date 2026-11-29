@@ -101,6 +101,15 @@ The app finds the CLI at the path stored in its settings (default
   …) — regardless of age. The value is the current failure reason; it disappears on the
   next successful fetch.
 
+- HTTP failures — the shared request helper retries once briefly only for HTTP 502/503/504
+  and connection setup failures (connect timeout, refused or dropped connection,
+  DNS failure). It does not retry 429 (the provider backoff owns that) or a body read that was
+  cut off mid-way. The engine classifies each failure internally (relogin / transient /
+  parse / permanent) to decide how to treat it, but the error string and the shape of
+  `status.json` do not change: `error` / `stale_error` stay the same short reason
+  (`HTTP 429`, `network error`, …). The kind is never written to `status.json` or
+  `last-good.json`.
+
 - `fetched_at` on a card — optional; when the card's data was actually fetched from the
   service. Unlike the top-level `updated_at` (bumped on every redraw), it does not move
   while the engine redraws without fetching: while the Mac sleeps (`sleep_with_mac`),
@@ -155,7 +164,10 @@ The app finds the CLI at the path stored in its settings (default
 - `windows` — every window of every fetched provider, BEFORE the display filter
   (`display.windows` / `providers.<p>.windows` do not affect it; breakdown windows have a
   non-null `part_of`, the parent window's `key`, not its `id`). Written on every redraw so the
-  routing CLI can judge all windows. Fields mirror the cards (`id`, `provider`, `key`,
+  routing CLI can judge all windows. GLM's MCP window (`mcp_*`) is written with `part_of`
+  set to the longest Coding Plan window only so it can be shown as an information line; it
+  is not a breakdown of that window's usage, so readers must not paint it as a segment of
+  the parent bar. Fields mirror the cards (`id`, `provider`, `key`,
   `part_of`, `used`, `remaining`, `status`, `resets_at`, `length` in seconds, plus the optional `projected_leftover`, `leftover_tolerance` (absent for fresh/unknown), `exhausts_at`,
   `fetched_at`, `stale_error`). Written always, also while `routing.enabled = false` and
   while paused. Routing-only windows (`devin:free` / `opencode:free`) are included while
@@ -275,9 +287,17 @@ The app finds the CLI at the path stored in its settings (default
   refresh request the engine fetches usage again — unless the last fetch was less than
   30 seconds ago (HTTP 429 protection), in which case it only redraws; a fetch moves the
   next periodic fetch to `poll.interval` after it. A config change alone never refetches.
+  Independently of `refresh-request`, `run` schedules one extra fetch 30 seconds after the
+  earliest `resets_at` of the fetched windows it has not tried yet, instead of waiting for
+  the regular poll (`RESET_FETCH_DELAY`). Each (provider, reset time) is remembered, so the
+  same reset is not fetched again. A provider that failed (429 backoff, skipped, or last
+  good data with `stale_error`) stays "tried but incomplete" and is completed by its next
+  successful fetch; providers that succeeded are not artificially delayed by another
+  provider's failure. Backoff and sleeping still apply: a backoff provider is skipped by
+  the poller and nothing is fetched while the Mac sleeps with `sleep_with_mac` on.
   While the Mac (system or display) is asleep and `display.sleep_with_mac` is on, the
-  engine never fetches usage, neither periodically nor on a refresh request; an overdue
-  fetch happens right after wake.
+  engine never fetches usage, neither periodically nor on a refresh request nor on the
+  reset schedule; an overdue fetch happens right after wake.
   While paused the engine still consumes the request and rewrites `status.json`, but sends
   nothing to the screen.
 
@@ -481,6 +501,40 @@ is invalid (check that the key belongs to a Devin account). The routing-only win
 `QUOTA_CANVAS_DEVIN_FREE_LIMIT_FILE`): 100% with that reset time while the epoch is in
 the future (stop), otherwise 0% with no reset (normal judgment).
 
+Claude (`claude`) reads the OAuth usage response's normal `5h` and `weekly` windows. When the `seven_day` key itself is absent, `seven_day_oauth_apps` is used only as the fallback value for the same `weekly` window; it is not exposed as a separate OAuth Apps window. Model-specific weekly windows (`weekly_opus`, `weekly_sonnet`, and scoped `weekly_<model>` entries) are independent windows and remain routing/recommendation inputs because exhausting them can stop Claude use. `weekly_routines` is still shown on the card and in status/history, but it is display-only for automatic decisions: default workers, wildcard worker patterns, and `recommend` ignore it because Routines quota is not Claude Code coding quota; an exact `claude:weekly_routines` entry in `[routing.workers]` still uses it. `extra_usage` is shown as the monthly extra-use balance and usable Cloud credits as a USD balance when present; reset credits come from unexpired, unpaused grants.
+
+Codex (`codex`) reads `auth.json` in `$CODEX_HOME` (default `~/.codex`) via the
+same OAuth API as before. While the engine runs with `token_refresh = "cli"`, a
+missing credential still counts as detected when the `codex` CLI is found,
+because the usage can come from `codex app-server` instead (see the config
+table).
+
+GLM (`glm`) reads the `TOKENS_LIMIT` and `CREDIT_LIMIT` entries of the Z.ai
+monitor response as Coding Plan windows, and the `TIME_LIMIT` entry as the MCP
+time limit. MCP is a separate limit, not a breakdown of the Coding Plan usage,
+so its window (`mcp_*`) is attached as a sub-window of the longest Coding Plan
+window (`part_of`) for the information line only: it is never used to paint a
+segment of the parent bar, and the window picker, routing, history and main-window
+choice stay as before. When no Coding Plan window exists, the MCP window stands
+alone. The remaining `CREDIT_LIMIT` count is shown as a balance
+(`currency: "CREDITS"`, `text` like `120 / 500`), not as a window or money. A 200
+response with no readable window, balance or reset credit counts as a failed
+fetch, while a response with only a balance or only reset credits is a success.
+
+Grok (`grok`) treats a missing `creditUsagePercent` as 0% only when the product
+breakdown reports no usage (a reset just happened). If the breakdown already
+reports usage while the overall percentage is missing, the main window is
+unreadable: no 0% window is invented and the fetch counts as failed (last good
+data is kept).
+
+Gemini (`gemini`) runs `agy --version` before `/usage` and skips the usage
+request when the version is below 1.1.11 or cannot be parsed (older versions may
+turn the slash-command argument into a model prompt). It runs `agy -p "/usage"
+--output-format json --print-timeout 90s` with a temporary directory holding
+failing `open` / `xdg-open` stubs first on `PATH` (and as `BROWSER`), so a
+logged-out CLI cannot open a browser; the child process group is stopped before
+the stubs are removed.
+
 Muse (`muse`, Meta's chatbot at https://muse.ai) needs the menu bar app: the
 engine's urllib POST to the `fetchSubscriptionAction` Next.js Server Action is
 blocked (HTTP 403 bot protection), so the app runs the same `fetch` inside its
@@ -491,7 +545,11 @@ logs in via Settings → サービス →「muse.ai にログイン」) every 5 
 `logged_out` asks to log in again, and data older than 20 minutes counts as a
 failed fetch (last-good/stale display). The Action ID for the POST comes from
 `muse-action-id` (cached in `muse-action.json` with `verified`/`resolved_at`;
-`--refresh` re-resolves once when the POST returns
+it collects the chunks the page loads first (link `rel=preload` /
+`modulepreload`, `script src`) ahead of the other references and fetches them
+8 at a time, stopping as soon as the ID is found; a 429 still fails the
+resolution as before, but IDs already fetched in the same batch are not
+discarded. `--refresh` re-resolves once when the POST returns
 a 4xx other than 401/403/429, e.g. 404 or 409, since a stale ID after a muse.ai
 deploy is not always 404; after a refresh that did not help, the app waits an
 hour before refreshing again and stores the last reply it got). Its window
@@ -529,7 +587,13 @@ is `active` and its `planId` is known: `used = (pool - remaining) / pool` with
 the reset at `currentPeriodEnd`. Purchased + free credits show as a USD
 balance; `planId` names the plan (e.g. "Command Code GOAT"). whoami and
 subscriptions are optional (their failure drops only the org id / the monthly
-window); a 401/403 means the login expired (`cmd login` again).
+window). When `subscriptions` fails temporarily (no response, malformed, or
+`success: false`), the engine reuses the last subscription it read in this
+process only for the same API key and org, and only while that billing period
+has already started and has not ended, so the monthly window survives; it does
+not reuse it for an empty answer (a cancelled plan) or after a 401/403 (the
+cached subscription is cleared and the login error is reported). A 401/403 means
+the login expired (`cmd login` again).
 
 ## Config keys the app edits
 
@@ -546,7 +610,10 @@ window); a 401/403 means the login expired (`cmd login` again).
 | `display.sleep_with_mac` | bool, default `true` | — (engine only; UI なし). Mac がスリープしたら黒 1 枚 + 明るさ 0 で画面を消灯し、復帰したら明るさと表示を戻す |
 | `layout.panels` | array of `{main, subs, size}`, `[]` = auto placement | 表示: 配置エディタ (placement). `main` = window id (`"claude:weekly"`) or provider id (`"gemini"`, engine picks the service's best window / shows a balance-only or error slot) or `"calendar"`（今日の属する月のカレンダーパネル。small/large とも可・サブなし（`subs` は無視）、印は ≥ 1 日の窓のリセット日、週の始まりは `display.week_start`）or `"local:<name>"`（ローカル LLM サーバー 1 枚、small/large とも可・サブなし）or `""` (small のみ可: その段は空き枠になり位置を保つ); `subs` = sub window ids (large panels only, ≤ 3). キー省略または `null` = 自動（主枠と同じサービスの残りの窓、最大 3、ほかのパネルで使った窓は除く。small パネルとローカル・カレンダーはサブなし）、`[]` = 明示的にサブなし。status.json の `layout[].subs` は解決後の配列; `size` = `"large"` \| `"small"`; optional `second_bar` (bool, small only; key absent or `null` = auto: shown for OpenCode Go / OpenDesign Go / Gemini / Devin, `true` = show, `false` = hide) draws a second thin bar for the service's shorter window (5h / daily) under the small panel. status.json `layout[]` carries `second_bar` only when it is set explicitly. Columns are assembled in panel order — 1 `large` or 2 consecutive `small`s per column, at most 5 columns (all-small = up to 10 panels); the engine rejects more with `config --set-json`. status.json の `layout[]` は同じ順序なので、同じ規則 (`render.group_columns`) で列構成を復元できる |
 | `providers.<p>.enabled` | bool | サービス: toggle per detected service |
-| `providers.claude.token_refresh` | `"cli"` \| `"off"`, default `"cli"` | Claude の OAuth トークンの自動更新。`"cli"` = 期限切れ間近 / HTTP 401/403 で `claude -p` を軽く 1 回バックグラウンド実行し、Claude Code CLI 自身にキーチェーンへ書き戻させる（30 分に 1 回まで。成功したら反映要求を出して 1 秒以内に取り直す）。`"off"` = 自動更新しない（401/403 は「トークン期限切れ（claude を一度起動してください）」のエラー表示） |
+| `providers.claude.token_refresh` | `"cli"` \| `"exec"` \| `"off"`, default `"cli"` | Claude の OAuth トークンの自動更新（`run` のあいだだけ動作し、通常は 30 分に 1 回まで。更新されずに終わったときだけ短い再試行をし、成功したら反映要求を出して 1 秒以内に取り直す）。`"cli"` = 期限切れ間近 / HTTP 401/403 で `claude` の対話画面を PTY で短く開き `/status` を送る（終了時には Escape と `/exit` も送る）。モデルへは質問せず利用枠を使わない。PTY を使えない・画面が信頼などの確認を求める・入力欄を確認できないときは、Enter で許可せず閉じて更新失敗にする（`claude -p` には切り替えない。ただし `/status` 送信後に `expiresAt` が進んでいれば成功）。`"exec"` = 明示したときだけ従来の `claude -p` を軽く 1 回実行し、利用枠をわずかに使う。`"off"` = 自動更新しない（401/403 は「トークン期限切れ（claude を一度起動してください）」のエラー表示） |
+| `providers.codex.token_refresh` | `"cli"` \| `"exec"` \| `"off"`, default `"cli"` | — (engine only; UI なし。`config.toml` に直接書く)。Codex の認証更新（`run` のあいだだけ動作）。`"cli"` = 認証情報が無いとき / HTTP 401/403 で `codex app-server` を起動し、`account/read`（必要ならトークン更新を要求。要求は 30 分に 1 回まで）と `account/rateLimits/read` だけを使う。モデルを呼ばず、その応答から利用枠も組み立てる。`"exec"` = 明示したときだけ従来の `codex exec … ok`（利用枠をわずかに使い、30 分に 1 回まで）。`"off"` = 起動しない（401/403 は HTTP エラーのまま。キー省略時は既定の `"cli"`） |
+| `providers.grok.token_refresh` | `"cli"` \| `"off"`, default `"cli"` | — (engine only; UI なし)。Grok のログイン更新。`"cli"` = 期限切れ / HTTP 401/403 で `grok models`（モデルを呼ばない）を 1 回実行する。`"off"` = 起動しない |
+| `providers.gemini.token_refresh` | 受け付けるが使わない | — (engine only; UI なし)。旧設定との互換用。トークンは `agy` 自身が更新する |
 | `providers.<p>.windows` | list of window keys, `[]` = all | サービス: checkbox per window the service reports. A service with 2+ windows keeps its last checked window (unchecking it would save `[]` = all); the UI tells the user to turn the service off to hide every window |
 | `providers.<p>.color` | `"#RRGGBB"` or absent | サービス: theme color picker (bar fill + name dot). Absent = engine default brand color |
 | `routing.enabled` | bool（既定 `false`） | 振り分け: 「AI ワーカーの振り分け判定を使う」トグル。true で `routing line|check|hook` が判定を出し、status.json に `"routing"` が現れる |
