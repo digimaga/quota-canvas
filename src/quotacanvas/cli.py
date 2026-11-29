@@ -7,6 +7,8 @@ import json
 import logging
 import math
 import os
+import signal
+import stat
 import sys
 import threading
 import time
@@ -27,6 +29,7 @@ from .config import (
 )
 from .atomic import atomic_write
 from .history import History, _parse_iso
+from .hooks import HookRunner
 from .lastgood import LastGood
 from .models import ROUTING_ONLY_WINDOWS, Pace, ProviderUsage
 from . import refresh as refresh_mod
@@ -519,10 +522,53 @@ def _output(img, screen, out: Optional[Path]) -> object:
     return screen if _send(img, screen) else None
 
 
+def _read_status_json(path: Path) -> Optional[dict]:
+    """前回の status.json を通常ファイルのときだけ読む。
+
+    FIFO・ソケット・シンボリックリンクは開かない。open を O_NONBLOCK /
+    O_NOFOLLOW 付きで行い、lstat と fstat の両方で通常ファイルを確かめるので、
+    status.json のパスが通常ファイルでなくても run ループは blocking open で
+    止まらない。
+    """
+    try:
+        before = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(before.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) \
+                or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            return None
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                fd = -1
+                data = json.load(handle)
+        except (OSError, ValueError, RecursionError):
+            return None
+        return data if isinstance(data, dict) else None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage],
                      now: datetime, img, layout=None, recommendation=None,
                      all_windows: Optional[List[Card]] = None, offset=(0, 0),
-                     service_status: Optional[List[Dict[str, Any]]] = None) -> None:
+                     service_status: Optional[List[Dict[str, Any]]] = None,
+                     hook_runner: Optional[HookRunner] = None) -> None:
     """status.json と frame.png を書く (app 連携用、docs/app-contract.md)。
     書けなくても run は止めない。layout は render に渡した配置 (None = 自動配置)、
     recommendation は recommend.recommend の返り値 (None = 推奨なし)、
@@ -531,6 +577,7 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
     burn = None
     off = None
     previous = None
+    old_status = None
     if cfg.routing.enabled:
         try:
             burn = gate.load_burn(gate.BURN_PATH, now)
@@ -542,20 +589,27 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
         except Exception as exc:
             log.warning("routing off: %s", exc)
             off = None
-        try:
-            with STATUS_PATH.open(encoding="utf-8") as handle:
-                old_status = json.load(handle)
-            if isinstance(old_status, dict):
-                previous = old_status.get("routing")
-        except (OSError, ValueError):
-            pass  # 初回・読めない既存ファイルは前回状態なし
+    if cfg.routing.enabled or (hook_runner is not None and cfg.hooks.enabled):
+        loaded_status = _read_status_json(STATUS_PATH)
+        if loaded_status is not None:
+            old_status = loaded_status
+            if cfg.routing.enabled:
+                previous = loaded_status.get("routing")
+        # 初回・読めない既存ファイル・通常ファイルでないパスは前回状態なし
     try:
-        write_status(build_status(cfg, cards, usages, now, layout=layout,
-                                  recommendation=recommendation, all_windows=all_windows,
-                                  burn=burn, previous=previous, off=off,
-                                  service_status=service_status))
+        payload = build_status(cfg, cards, usages, now, layout=layout,
+                               recommendation=recommendation, all_windows=all_windows,
+                               burn=burn, previous=previous, off=off,
+                               service_status=service_status)
+        write_status(payload)
     except Exception as exc:  # noqa: BLE001 - 値の異常 (NaN 等) でも常駐は止めない
         log.warning("status.json を書けません: %s", exc)
+    else:
+        if hook_runner is not None:
+            try:
+                hook_runner.handle_status(cfg, old_status, payload, now)
+            except Exception as exc:  # noqa: BLE001 - hook の失敗で常駐は止めない
+                log.warning("外部フックを評価できません: %s", exc)
     if img is not None:
         try:
             write_frame(img)
@@ -1788,6 +1842,10 @@ def _early_language(argv) -> str:
     return lang if lang in LANGUAGE_CHOICES else "auto"
 
 
+def _sigterm_system_exit(signum, frame) -> None:
+    raise SystemExit(128 + signum)
+
+
 def main(argv=None) -> int:
     set_language(_early_language(argv))  # 本読みの前に argv の --config だけ拾う
     parser = argparse.ArgumentParser(prog="quota-canvas", description="AI quota pacing on the TURZX screen")
@@ -1993,6 +2051,8 @@ def main(argv=None) -> int:
     # 取得も表示もしない。
     status_monitor: Optional[service_status.ServiceStatusMonitor] = \
         service_status.ServiceStatusMonitor() if cfg.service_status.enabled else None
+    hook_runner = HookRunner()  # 実行は status.json 保存成功後だけ。hook 自体はバックグラウンド
+
     wake = ""  # 前回の待ちを打ち切った理由 ("refresh" / "config" / "display" / "" = 満了)
     started = time.monotonic()
 
@@ -2052,191 +2112,204 @@ def main(argv=None) -> int:
     providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
     providers.grok.set_token_refresh(cfg.providers.grok_token_refresh)
     providers.gemini.set_token_refresh(cfg.providers.gemini_token_refresh)
-    while True:
-        cfg, reloaded, now_lang = _refresh_config(cfg)
-        if reloaded:
-            poller.enabled = cfg.providers.enabled()
-            poller.local = cfg.providers.local
-            # 保持期間を変えたときは、次の整理から新しい日数を使う
-            # (値が変わったら解析キャッシュと整理のスロットルも捨てる)
-            _apply_history_settings(poller.history, cfg)
-            providers.claude.set_token_refresh(cfg.providers.claude_token_refresh)
-            providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
-            providers.grok.set_token_refresh(cfg.providers.grok_token_refresh)
-            providers.gemini.set_token_refresh(cfg.providers.gemini_token_refresh)
-        current["cfg"] = cfg
-        app_watchdog.check()  # 予期せず終了したメニューバーアプリの起動し直し (macOS のみ、失敗しても止まらない)
-        now = datetime.now(timezone.utc)
-        interval, redraw = _effective_poll(args, cfg)
-        mono = time.monotonic()
-        due = mono >= next_fetch
-        # リセット境界の追加取得: 取得済みの窓の最も早い resets_at の
-        # RESET_FETCH_DELAY 秒後は、通常の poll.interval を待たずに取り直す。
-        # 同じ境界では 1 回だけ (ResetFetches が記録する)。生の usages を使う
-        # (rolled_over をかけた表示用の値だと、境界を過ぎた瞬間に次の期間へ
-        # 繰り越されてしまい、境界を検出できないため)。
-        if reset_fetches.due(_boundary_usages(cfg, usages), now):
-            due = True
-        if now_lang != lang:
-            # 表示言語が変わった周回: 取得済みの窓ラベルやエラー文が古い言語
-            # のままなので、描き直しだけでなく取得間隔を待たずに取り直す
-            # (429 のバックオフ中のサービスは poller が従来どおり延期する)。
-            due = True
-        lang = now_lang
-        # 反映要求: 前回の取得から 30 秒以上あいていれば取り直す (HTTP 429 対策)。
-        # 30 秒未満なら捨てずに、前回の取得の 30 秒後まで延期する (トークン更新の
-        # 直後の要求が、後ろのサービスの取得時間ぶん早く届いても取りこぼさない)。
-        # 設定変更だけのときは取り直さず、手元の利用量で描き直す。
-        requested = wake == "refresh" and (last_fetch is None or mono - last_fetch >= REFRESH_MIN_GAP)
-        if wake == "refresh" and not requested:
-            deferred_fetch = last_fetch + REFRESH_MIN_GAP
-            log.info("前回の取得から 30 秒未満のため、取り直しを 30 秒後まで延期します")
-        if deferred_fetch is not None and mono >= deferred_fetch:
-            requested = True
-        # Mac が眠っている間 (sleep_with_mac のとき) は利用量を取りに行かない (各社 API
-        # への無駄な問い合わせを避ける)。next_fetch はそのまま残すので、起きた直後の
-        # ループで期限切れなら取り直す。
-        with guard.lock:
-            system_asleep = guard.system_asleep
-        sleeping = cfg.display.sleep_with_mac and (
-            system_asleep or macpower.display_asleep())
-        if requested and sleeping and deferred_fetch is None:
-            deferred_fetch = mono  # 眠っていて取れなかった要求は、起きた周回で取り直す
-        # [service_status] を無効にした設定に切り替わったら取得も止める。
-        if not cfg.service_status.enabled:
-            status_monitor = None
-        elif status_monitor is None:
-            status_monitor = service_status.ServiceStatusMonitor()
-        if not sleeping and status_monitor is not None:
-            # 公式 status 源は利用量とは別の間隔でバックグラウンド取得する
-            # (HTTP 待ちで描画を止めない。眠っている間は取りに行かない)。
-            status_monitor.poll(now)
-        service_entries = status_monitor.entries() \
-            if status_monitor is not None else None
-        fetched = False
-        if (due or requested) and not sleeping:
-            # 取得前の usages (この取得で確かめたはずの境界) を控えておき、
-            # 取得の結果を見てから provider ごとに完了にする。失敗 (429・
-            # stale_error 付きの last-good) やバックオフ中のスキップは完了に
-            # しないので、その provider は次の成功まで境界を残す。
-            reset_before = _boundary_usages(cfg, usages)
-            usages = poller.fetch(now)
-            reset_fetches.mark_result(reset_before, usages, now)
-            last_fetch = time.monotonic()
-            last_local_fetch = last_fetch  # 全体取得にはローカル枠も含まれる
-            next_fetch = last_fetch + interval  # 取り直したら定期取得もそこから interval 後へ
-            deferred_fetch = None
-            fetched = True
-            _update_detect_cache(usages, now)  # この周回の usages だけで更新 (追加取得なし)
-        # ローカル LLM サーバーの並列枠だけは LOCAL_REFRESH 秒ごとに取り直す。
-        # 他のサービスは poll.interval のまま。眠っている間は取りに行かない。
-        local_changed = False
-        if not poller.local:
-            # [providers.local] を全部外したら、残っている古いローカル枠も消す
-            usages = [u for u in usages if not u.provider.startswith("local:")]
-        elif not sleeping and (
-                last_local_fetch is None or mono - last_local_fetch >= LOCAL_REFRESH):
-            before = _local_state(usages)
-            fresh = poller.fetch_local(now)
-            last_local_fetch = time.monotonic()
-            # provider が "local:" で始まるものだけを新しい結果に置き換える
-            # (全体取得と同じく末尾に並べる)。
-            usages = [u for u in usages if not u.provider.startswith("local:")] + fresh
-            local_changed = before != _local_state(usages)
-        # local:<名前> は providers.<名前> の有効判定とは別 ([providers.local]
-        # 側の enabled で fetch_all が既に絞っている) のでそのまま通す。
-        # 取得の合間にリセット時刻をまたいでも、この周回の now でリセット済みにする
-        visible_usages = [_rolled_usage(u, now) for u in usages
-                          if u.provider in cfg.providers.enabled()
-                          or u.provider.startswith("local:")]
-        cards = build_cards(visible_usages, history, now, order=_window_order(args, cfg),
-                            early_tolerance=cfg.pacing.early_tolerance, end_tolerance=cfg.pacing.end_tolerance,
-                            provider_windows={name: cfg.providers.windows_for(name)
-                                              for name in PROVIDERS},
-                            sleep=cfg.pacing.sleep)
-        # status.json の "windows" (表示フィルタ前の全窓) 用。判定材料なので
-        # [routing].enabled に関係なく毎周回作る (compute_pace は純粋計算だけ)。
-        windows_all = all_window_paces(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
-                                       end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep)
-        rec = recommend(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
-                        end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                        exclude=_monitor_providers(cfg))
-        layout = _render_layout(cfg, cards)
-        # 描画・送画・status.json は redraw 秒ごと。ただしローカル枠が変わった
-        # 周回は redraw を待たずに描き直す。wake で起きた周回 (設定変更・反映
-        # 要求・スリープ状態の変化) は従来どおり即描画する。
-        draw = (sleeping or fetched or local_changed or wake != ""
-                or mono >= next_draw)
-        if draw:
-            if cfg.display.paused:
-                # 一時停止中: 画面には何も送らず status.json だけ更新する (frame.png はそのまま)
-                _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
-                                 recommendation=rec, all_windows=windows_all,
-                                 service_status=service_entries)
-            elif sleeping:
-                # Mac が眠っている: 黒 1 枚と明るさ 0 を送ってからは黙る
-                # (frame.png はそのまま、status.json は更新し続ける)
-                with guard.lock:
-                    if not guard.dimmed:
-                        guard.dimmed = _sleep_screen(screen)
-                _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
-                                 recommendation=rec, all_windows=windows_all,
-                                 service_status=service_entries)
-            else:
-                # ロックは USB 操作 (_open_screen / 明るさ / 送画) の短い区間だけで
-                # 使う。render と status.json への書き込みはロックの外で行う。
-                shift = SHIFTS[int((time.monotonic() - started) // SHIFT_EVERY.total_seconds()) % len(SHIFTS)]
-                img = _render_frame(cards, now, cfg, layout,
-                                    recommendation=rec.text if rec else None,
-                                    offset=shift, service_status=service_entries)
-                sent = img
-                with guard.lock:
-                    # ロックを取る直前に眠り始めたかもしれない: もう一度取り直して
-                    # から送る。まだ眠っているなら dimmed を戻さず、通常フレームも
-                    # 送らない (黒で消したままにする)。
-                    if cfg.display.sleep_with_mac and (
-                            guard.system_asleep or macpower.display_asleep()):
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _sigterm_system_exit)
+    try:
+        while True:
+            cfg, reloaded, now_lang = _refresh_config(cfg)
+            if reloaded:
+                hook_runner.invalidate()
+                poller.enabled = cfg.providers.enabled()
+                poller.local = cfg.providers.local
+                # 保持期間を変えたときは、次の整理から新しい日数を使う
+                # (値が変わったら解析キャッシュと整理のスロットルも捨てる)
+                _apply_history_settings(poller.history, cfg)
+                providers.claude.set_token_refresh(cfg.providers.claude_token_refresh)
+                providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
+                providers.grok.set_token_refresh(cfg.providers.grok_token_refresh)
+                providers.gemini.set_token_refresh(cfg.providers.gemini_token_refresh)
+            current["cfg"] = cfg
+            app_watchdog.check()  # 予期せず終了したメニューバーアプリの起動し直し (macOS のみ、失敗しても止まらない)
+            now = datetime.now(timezone.utc)
+            interval, redraw = _effective_poll(args, cfg)
+            mono = time.monotonic()
+            due = mono >= next_fetch
+            # リセット境界の追加取得: 取得済みの窓の最も早い resets_at の
+            # RESET_FETCH_DELAY 秒後は、通常の poll.interval を待たずに取り直す。
+            # 同じ境界では 1 回だけ (ResetFetches が記録する)。生の usages を使う
+            # (rolled_over をかけた表示用の値だと、境界を過ぎた瞬間に次の期間へ
+            # 繰り越されてしまい、境界を検出できないため)。
+            if reset_fetches.due(_boundary_usages(cfg, usages), now):
+                due = True
+            if now_lang != lang:
+                # 表示言語が変わった周回: 取得済みの窓ラベルやエラー文が古い言語
+                # のままなので、描き直しだけでなく取得間隔を待たずに取り直す
+                # (429 のバックオフ中のサービスは poller が従来どおり延期する)。
+                due = True
+            lang = now_lang
+            # 反映要求: 前回の取得から 30 秒以上あいていれば取り直す (HTTP 429 対策)。
+            # 30 秒未満なら捨てずに、前回の取得の 30 秒後まで延期する (トークン更新の
+            # 直後の要求が、後ろのサービスの取得時間ぶん早く届いても取りこぼさない)。
+            # 設定変更だけのときは取り直さず、手元の利用量で描き直す。
+            requested = wake == "refresh" and (last_fetch is None or mono - last_fetch >= REFRESH_MIN_GAP)
+            if wake == "refresh" and not requested:
+                deferred_fetch = last_fetch + REFRESH_MIN_GAP
+                log.info("前回の取得から 30 秒未満のため、取り直しを 30 秒後まで延期します")
+            if deferred_fetch is not None and mono >= deferred_fetch:
+                requested = True
+            # Mac が眠っている間 (sleep_with_mac のとき) は利用量を取りに行かない (各社 API
+            # への無駄な問い合わせを避ける)。next_fetch はそのまま残すので、起きた直後の
+            # ループで期限切れなら取り直す。
+            with guard.lock:
+                system_asleep = guard.system_asleep
+            sleeping = cfg.display.sleep_with_mac and (
+                system_asleep or macpower.display_asleep())
+            if requested and sleeping and deferred_fetch is None:
+                deferred_fetch = mono  # 眠っていて取れなかった要求は、起きた周回で取り直す
+            # [service_status] を無効にした設定に切り替わったら取得も止める。
+            if not cfg.service_status.enabled:
+                status_monitor = None
+            elif status_monitor is None:
+                status_monitor = service_status.ServiceStatusMonitor()
+            if not sleeping and status_monitor is not None:
+                # 公式 status 源は利用量とは別の間隔でバックグラウンド取得する
+                # (HTTP 待ちで描画を止めない。眠っている間は取りに行かない)。
+                status_monitor.poll(now)
+            service_entries = status_monitor.entries() \
+                if status_monitor is not None else None
+            fetched = False
+            if (due or requested) and not sleeping:
+                # 取得前の usages (この取得で確かめたはずの境界) を控えておき、
+                # 取得の結果を見てから provider ごとに完了にする。失敗 (429・
+                # stale_error 付きの last-good) やバックオフ中のスキップは完了に
+                # しないので、その provider は次の成功まで境界を残す。
+                reset_before = _boundary_usages(cfg, usages)
+                usages = poller.fetch(now)
+                reset_fetches.mark_result(reset_before, usages, now)
+                last_fetch = time.monotonic()
+                last_local_fetch = last_fetch  # 全体取得にはローカル枠も含まれる
+                next_fetch = last_fetch + interval  # 取り直したら定期取得もそこから interval 後へ
+                deferred_fetch = None
+                fetched = True
+                _update_detect_cache(usages, now)  # この周回の usages だけで更新 (追加取得なし)
+            # ローカル LLM サーバーの並列枠だけは LOCAL_REFRESH 秒ごとに取り直す。
+            # 他のサービスは poll.interval のまま。眠っている間は取りに行かない。
+            local_changed = False
+            if not poller.local:
+                # [providers.local] を全部外したら、残っている古いローカル枠も消す
+                usages = [u for u in usages if not u.provider.startswith("local:")]
+            elif not sleeping and (
+                    last_local_fetch is None or mono - last_local_fetch >= LOCAL_REFRESH):
+                before = _local_state(usages)
+                fresh = poller.fetch_local(now)
+                last_local_fetch = time.monotonic()
+                # provider が "local:" で始まるものだけを新しい結果に置き換える
+                # (全体取得と同じく末尾に並べる)。
+                usages = [u for u in usages if not u.provider.startswith("local:")] + fresh
+                local_changed = before != _local_state(usages)
+            # local:<名前> は providers.<名前> の有効判定とは別 ([providers.local]
+            # 側の enabled で fetch_all が既に絞っている) のでそのまま通す。
+            # 取得の合間にリセット時刻をまたいでも、この周回の now でリセット済みにする
+            visible_usages = [_rolled_usage(u, now) for u in usages
+                              if u.provider in cfg.providers.enabled()
+                              or u.provider.startswith("local:")]
+            cards = build_cards(visible_usages, history, now, order=_window_order(args, cfg),
+                                early_tolerance=cfg.pacing.early_tolerance, end_tolerance=cfg.pacing.end_tolerance,
+                                provider_windows={name: cfg.providers.windows_for(name)
+                                                  for name in PROVIDERS},
+                                sleep=cfg.pacing.sleep)
+            # status.json の "windows" (表示フィルタ前の全窓) 用。判定材料なので
+            # [routing].enabled に関係なく毎周回作る (compute_pace は純粋計算だけ)。
+            windows_all = all_window_paces(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
+                                           end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep)
+            rec = recommend(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
+                            end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
+                            exclude=_monitor_providers(cfg))
+            layout = _render_layout(cfg, cards)
+            # 描画・送画・status.json は redraw 秒ごと。ただしローカル枠が変わった
+            # 周回は redraw を待たずに描き直す。wake で起きた周回 (設定変更・反映
+            # 要求・スリープ状態の変化) は従来どおり即描画する。
+            draw = (sleeping or fetched or local_changed or wake != ""
+                    or mono >= next_draw)
+            if draw:
+                if cfg.display.paused:
+                    # 一時停止中: 画面には何も送らず status.json だけ更新する (frame.png はそのまま)
+                    _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
+                                     recommendation=rec, all_windows=windows_all,
+                                     service_status=service_entries, hook_runner=hook_runner)
+                elif sleeping:
+                    # Mac が眠っている: 黒 1 枚と明るさ 0 を送ってからは黙る
+                    # (frame.png はそのまま、status.json は更新し続ける)
+                    with guard.lock:
                         if not guard.dimmed:
                             guard.dimmed = _sleep_screen(screen)
-                        sent = None
-                    else:
-                        if guard.dimmed:
-                            # スリープから復帰: 明るさを設定し直してすぐ描き直す
-                            guard.dimmed = False
-                            applied_brightness = None
-                        if screen is None and not args.no_screen:
-                            screen = _open_screen()
-                            if screen is not None:
-                                applied_brightness = None  # 新しく開いた画面には明るさを設定し直す
-                        applied_brightness = _apply_brightness(screen, cfg, applied_brightness)
-                        sent_to = _output(img, screen, args.out)
-                        if sent_to is not screen:
-                            # 開き直した (または失った) 画面には明るさを設定し直す
-                            applied_brightness = _apply_brightness(sent_to, cfg, None)
-                        screen = sent_to
-                # 送ったフレームだけ frame.png に書く (黒で消したときはそのまま)
-                _write_app_files(cfg, cards, visible_usages, now, sent, layout=layout,
-                                 recommendation=rec, all_windows=windows_all, offset=shift,
-                                 service_status=service_entries)
-            next_draw = time.monotonic() + redraw
-        # 待ち時間を 1 秒刻みに分け、設定変更・反映要求・スリープ状態の変化を監視する。
-        # 次の描画期限・次のローカル取得時刻・延期した取り直しの最も早いものまで待つ
-        # (眠っている間はローカル取得も延期分も縮めない = 従来どおり redraw のまま)。
-        wait = redraw
-        if not sleeping:
-            now_mono = time.monotonic()
-            wait = min(wait, max(0.0, next_draw - now_mono))
-            if deferred_fetch is not None:
-                wait = min(wait, max(0.0, deferred_fetch - now_mono))
-            if poller.local and last_local_fetch is not None:
-                wait = min(wait, max(0.0, last_local_fetch + LOCAL_REFRESH - now_mono))
-            # 次のリセット境界の追加取得 (境界 + RESET_FETCH_DELAY) まで待つ。
-            # 境界は datetime なので、待ちはこの周回の経過時間 (now_mono - mono) を
-            # 引いて monotonic に直す (過去の境界なら 0 になり、次の周回で取得する)。
-            at = reset_fetches.next_at(_boundary_usages(cfg, usages))
-            if at is not None:
-                wait = min(wait, max(0.0, (at - now).total_seconds() - (now_mono - mono)))
-        wake = wait_for_wakeup(cfg, wait, _sleep_mismatch)
+                    _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
+                                     recommendation=rec, all_windows=windows_all,
+                                     service_status=service_entries, hook_runner=hook_runner)
+                else:
+                    # ロックは USB 操作 (_open_screen / 明るさ / 送画) の短い区間だけで
+                    # 使う。render と status.json への書き込みはロックの外で行う。
+                    shift = SHIFTS[int((time.monotonic() - started) // SHIFT_EVERY.total_seconds()) % len(SHIFTS)]
+                    img = _render_frame(cards, now, cfg, layout,
+                                        recommendation=rec.text if rec else None,
+                                        offset=shift, service_status=service_entries)
+                    sent = img
+                    with guard.lock:
+                        # ロックを取る直前に眠り始めたかもしれない: もう一度取り直して
+                        # から送る。まだ眠っているなら dimmed を戻さず、通常フレームも
+                        # 送らない (黒で消したままにする)。
+                        if cfg.display.sleep_with_mac and (
+                                guard.system_asleep or macpower.display_asleep()):
+                            if not guard.dimmed:
+                                guard.dimmed = _sleep_screen(screen)
+                            sent = None
+                        else:
+                            if guard.dimmed:
+                                # スリープから復帰: 明るさを設定し直してすぐ描き直す
+                                guard.dimmed = False
+                                applied_brightness = None
+                            if screen is None and not args.no_screen:
+                                screen = _open_screen()
+                                if screen is not None:
+                                    applied_brightness = None  # 新しく開いた画面には明るさを設定し直す
+                            applied_brightness = _apply_brightness(screen, cfg, applied_brightness)
+                            sent_to = _output(img, screen, args.out)
+                            if sent_to is not screen:
+                                # 開き直した (または失った) 画面には明るさを設定し直す
+                                applied_brightness = _apply_brightness(sent_to, cfg, None)
+                            screen = sent_to
+                    # 送ったフレームだけ frame.png に書く (黒で消したときはそのまま)
+                    _write_app_files(cfg, cards, visible_usages, now, sent, layout=layout,
+                                     recommendation=rec, all_windows=windows_all, offset=shift,
+                                     service_status=service_entries, hook_runner=hook_runner)
+                next_draw = time.monotonic() + redraw
+            # 待ち時間を 1 秒刻みに分け、設定変更・反映要求・スリープ状態の変化を監視する。
+            # 次の描画期限・次のローカル取得時刻・延期した取り直しの最も早いものまで待つ
+            # (眠っている間はローカル取得も延期分も縮めない = 従来どおり redraw のまま)。
+            wait = redraw
+            if not sleeping:
+                now_mono = time.monotonic()
+                wait = min(wait, max(0.0, next_draw - now_mono))
+                if deferred_fetch is not None:
+                    wait = min(wait, max(0.0, deferred_fetch - now_mono))
+                if poller.local and last_local_fetch is not None:
+                    wait = min(wait, max(0.0, last_local_fetch + LOCAL_REFRESH - now_mono))
+                # 次のリセット境界の追加取得 (境界 + RESET_FETCH_DELAY) まで待つ。
+                # 境界は datetime なので、待ちはこの周回の経過時間 (now_mono - mono) を
+                # 引いて monotonic に直す (過去の境界なら 0 になり、次の周回で取得する)。
+                at = reset_fetches.next_at(_boundary_usages(cfg, usages))
+                if at is not None:
+                    wait = min(wait, max(0.0, (at - now).total_seconds() - (now_mono - mono)))
+            wake = wait_for_wakeup(cfg, wait, _sleep_mismatch)
+    finally:
+        try:
+            hook_runner.close()
+        finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+
 
 
 if __name__ == "__main__":

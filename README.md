@@ -180,6 +180,54 @@ The Routing settings tab enables routing, sets the remaining quota floor and dat
 - Once a window's reset time has passed, it is treated as reset — 0% used, with the next reset estimated from the window length — for both display and routing verdicts, even while the service API still returns pre-reset values.
 - The header and `pick` recommend a service to use now. The score is the amount projected to expire unused × window length ÷ time until reset. Services that are over pace, below 5% remaining, failing to fetch, or waiting for reset are excluded, and Muse (a chat service, not for coding) is never recommended; the score is halved when a window shorter than a day has less than 20% remaining and multiplied by 1.5 for a Codex reset credit expiring within 24 hours. If `status.json` is absent or more than 20 minutes old, `pick` fetches usage once without sending anything to the screen.
 
+### External event hooks (advanced)
+
+`run` can start one user-configured command when selected changes appear in
+`status.json`. Hooks are OFF by default. Configure them with an absolute executable
+path and fixed arguments only; no shell is used:
+
+```toml
+[hooks]
+enabled = true
+events = ["status", "reset", "burst", "credit"]
+argv = ["/absolute/path/to/hook", "--fixed-argument"]
+```
+
+Hooks are evaluated only by `run` after a successful `status.json` write. `once`,
+`routing`, and notification planning never run them. The command is executed directly
+with only a fixed minimal `PATH` in its environment; the rest of the parent
+environment is not inherited. Standard output and error are discarded, and the
+command is stopped after 5 seconds.
+
+Standard input is one JSON line, checked to fit in 4 KiB before the process starts.
+It contains only small event fields, for example:
+
+```json
+{"version":1,"kind":"status","key":"<sha256-digest>","provider":"codex","window":"codex:weekly","status":"over"}
+```
+
+Depending on the event kind it may also contain `resets_at`, `burst_exhausts_at`, or
+`expires_at`. `key` is always a SHA-256 digest. The full card object, display name,
+error text, and reset-credit title are not sent.
+
+Delivery is best-effort, and hook commands must be idempotent. The first snapshot
+after engine start, re-enabling hooks, or any configuration reload is recorded as a
+baseline and is not sent. A configuration reload immediately invalidates commands
+from the old configuration generation that have not started yet. In one normally
+running engine, hook commands run one at a time. However, events can be dropped when
+the bounded queue is full, the best-effort inter-process execution lock is already
+held, the ledger cannot be used, or the engine is closing; a dropped key is not
+re-evaluated later in the same run. After a restart, the current state becomes the
+new baseline, so missed events are not backfilled. There is no strict guarantee against overlapping execution after a crashed
+engine, with overlapping `run` processes, with processes using different data
+directories, or when another program ignores the lock.
+
+`hooks-ledger.json` (owner-only `0600`) stores digest keys and expiry times for
+deduplication. `.hooks-ledger.json.lock` serializes ledger updates, and
+`hooks-execution.lock` (also owner-only) is the non-blocking best-effort execution
+lock. An unreadable, malformed, or unknown-version ledger is left untouched and
+hook execution is skipped until the file is fixed or removed.
+
 ### AI worker routing
 
 To make better use of multiple AI subscriptions, routing gives coding agents quota and pace information for choosing which worker or model to use. The verdict is informational: the engine does not start or stop workers itself. Routing is OFF by default.

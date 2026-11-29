@@ -252,6 +252,23 @@ class Routing:
     long_over_margin_minutes: float = 120.0
 
 
+HOOK_EVENTS = ("status", "reset", "burst", "credit")  # 外部フックに出せるイベント種別
+
+
+@dataclass
+class Hooks:
+    """[hooks]: status.json のイベントを外部コマンドへ渡す仕組み (既定オフ)。
+
+    argv[0] は絶対パスの実行ファイル。shell は挟まず、引数は固定文字列だけ。
+    enabled = true のとき argv は必須。events は通知 planner が出す 4 種類
+    (status / reset / burst / credit) だけに限定する。
+    """
+
+    enabled: bool = False
+    events: List[str] = field(default_factory=lambda: list(HOOK_EVENTS))
+    argv: List[str] = field(default_factory=list)
+
+
 @dataclass
 class Providers:
     claude: bool = True
@@ -305,6 +322,7 @@ class Config:
     providers: Providers = field(default_factory=Providers)
     routing: Routing = field(default_factory=Routing)
     service_status: ServiceStatus = field(default_factory=ServiceStatus)
+    hooks: Hooks = field(default_factory=Hooks)
     path: Optional[Path] = None  # 読み込んだ（読もうとした）設定ファイル
     _state: Optional[Tuple[int, int]] = field(default=None, repr=False, compare=False)
 
@@ -427,7 +445,7 @@ def _build(data: Dict[str, Any], path: Path,
     cfg = Config(path=path, _state=state)
     for key in data:
         if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing",
-                       "service_status"):
+                       "service_status", "hooks"):
             _unknown(path, key)
 
     display = data.get("display")
@@ -599,7 +617,35 @@ def _build(data: Dict[str, Any], path: Path,
                                               order=_worker_order_list(order_value, path))
         if "models" in routing:
             cfg.routing.models = _model_map(models_value, path, model_order_value)
+
+    hooks = data.get("hooks")
+    if hooks is not None:
+        _need_table(hooks, "hooks", path)
+        for key, value in hooks.items():
+            if key == "enabled":
+                cfg.hooks.enabled = _bool(value, "hooks.enabled", path)
+            elif key == "events":
+                items = _windows_list(value, "hooks.events", path,
+                                      example='events = ["status", "reset", "burst", "credit"]')
+                cfg.hooks.events = [_choice(item, "hooks.events", path, HOOK_EVENTS)
+                                    for item in items]
+            elif key == "argv":
+                cfg.hooks.argv = _string_array(value, "hooks.argv", path,
+                                               example='argv = ["/absolute/path", "--fixed-arg"]')
+            else:
+                _unknown(path, "hooks." + key)
+        if cfg.hooks.enabled and not cfg.hooks.argv:
+            raise ConfigError(t("config.hooks_argv_required", path=path))
+        if cfg.hooks.argv and not os.path.isabs(cfg.hooks.argv[0]):
+            raise ConfigError(t("config.hooks_absolute", path=path, value=cfg.hooks.argv[0]))
     return cfg
+
+
+def _string_array(value: Any, key: str, path: Path, example: str) -> List[str]:
+    """文字列の配列。引数は意味のある空白もあるので strip しない。"""
+    if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+        raise ConfigError(t("config.list_required", path=path, name=key, example=example))
+    return list(value)
 
 
 def _worker_order_list(order: Any, path: Path) -> Optional[List[str]]:
@@ -1210,6 +1256,15 @@ def format_toml(cfg: Config) -> str:
         ]
     lines += [
         "",
+        "[hooks]",
+        "# status.json の変化を外部コマンドへ渡すフック (既定オフ)。",
+        "# argv[0] は絶対パス。shell は挟まず、引数は固定文字列だけ。enabled = true なら argv は必須。",
+        "# stdin は最小限の 1 行 JSON。配送は best-effort なので冪等なコマンドにしてください。",
+        "enabled = %s" % ("true" if cfg.hooks.enabled else "false"),
+        "# 出すイベント: status / reset / burst / credit",
+        "events = %s" % json.dumps(cfg.hooks.events, ensure_ascii=False),
+        "argv = %s" % json.dumps(cfg.hooks.argv, ensure_ascii=False),
+        "",
         "[routing]",
         "# 残量に応じた AI ワーカー振り分け判定 (`quota-canvas routing line|check`)。",
         "# true にしない限り何も出しません (既定オフ)。status.json への全窓 (windows) の",
@@ -1400,6 +1455,11 @@ def config_to_dict(cfg: Config) -> Dict[str, Any]:
 
         "service_status": {"enabled": cfg.service_status.enabled},
         "pacing": pacing,
+        "hooks": {
+            "enabled": cfg.hooks.enabled,
+            "events": list(cfg.hooks.events),
+            "argv": list(cfg.hooks.argv),
+        },
         "providers": {
             name: _provider_entry(cfg, name) for name in PROVIDERS
         } | ({"local": _local_entries(cfg)} if cfg.providers.local else {}),

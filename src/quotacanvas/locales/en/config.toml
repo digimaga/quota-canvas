@@ -46,4 +46,7 @@ local_env_name = "{path}: 'providers.local.{name}.api_key_env' must be an enviro
 local_timeout = "{path}: 'providers.local.{name}.timeout' must be a positive number of seconds (current: {value!r})"
 local_custom_metrics = "{path}: 'providers.local.{name}' requires both running_metric and waiting_metric when engine = \"custom\""
 
+hooks_argv_required = "{path}: when hooks.enabled = true, hooks.argv must contain the absolute path of the executable"
+hooks_absolute = "{path}: the first element of 'hooks.argv' must be the absolute path of the executable (current: {value!r})"
+
 tolerance_order = "{path}: pacing.end_tolerance must not exceed pacing.early_tolerance"

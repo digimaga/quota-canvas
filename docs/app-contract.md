@@ -340,6 +340,79 @@ The app finds the CLI at the path stored in its settings (default
   While paused the engine still consumes the request and rewrites `status.json`, but sends
   nothing to the screen.
 
+- `hooks-ledger.json` — optional engine-internal external-hook deduplication ledger
+  (owner-only `0600`). JSON object `{"version": 1, "primed": "<digest>",
+  "entries": {"<sha256-event-key>": <expiry-epoch-seconds>}}`. Event keys and the
+  primed fingerprint are digests; raw window IDs and credit titles must not be stored.
+  Entries expire after 45 days. If the file is missing it is created on the first
+  baseline. If it is unreadable, malformed, not a regular file, or has an unknown
+  version/format, the engine leaves it untouched and skips hook execution until it is
+  fixed or removed.
+
+- `.hooks-ledger.json.lock` — sibling flock used only while reading/updating the hook
+  ledger. `hooks-execution.lock` — owner-only non-blocking best-effort execution lock;
+  a cooperating engine that cannot take it drops that hook event instead of waiting.
+  These lock files are internal, not a stable machine-readable API.
+
+## External event hooks (optional)
+
+`[hooks]` is an engine-only feature, OFF by default. When enabled, `quota-canvas run`
+evaluates selected status transitions after each successful `status.json` write and
+may start the configured command. `once`, `routing`, `notifications-plan`, and the
+menu-bar app never start these hooks.
+
+Configuration:
+
+```toml
+[hooks]
+enabled = true
+events = ["status", "reset", "burst", "credit"]  # subset of these four
+argv = ["/absolute/path/to/hook", "--fixed-argument"]
+```
+
+`argv` is required when `enabled = true`; `argv[0]` must be an absolute executable
+path. The command is started directly with no shell and with fixed arguments only.
+Its environment is the fixed minimal `PATH` used by the engine, not the parent
+environment. stdout and stderr are discarded. The normal per-process timeout is 5
+seconds; shutdown also tries to stop an already-started process within a small bounded
+wait, but failure to stop it is only logged.
+
+The process receives one UTF-8 JSON line on stdin. The payload is encoded and checked
+to be at most 4096 bytes before the process is started. Keys are limited to:
+
+- `version` — currently `1`
+- `kind` — `status`, `reset`, `burst`, or `credit`
+- `key` — SHA-256 digest of the internal event key (never the raw key)
+- optional `provider`, `window`, `status`, `resets_at`, `burst_exhausts_at`,
+  `expires_at`
+
+No whole card object, display name, error text, or reset-credit title is sent.
+Example:
+
+```json
+{"version":1,"kind":"status","key":"<sha256-digest>","provider":"codex","window":"codex:weekly","status":"over"}
+```
+
+Delivery and concurrency are best-effort; hook commands must be idempotent and must
+tolerate missing events. In one normally running engine the dispatcher executes hook
+commands serially, so they do not overlap in normal operation. This is not a strict
+distributed guarantee: overlapping `run` processes, a crashed parent, separate data
+directories, or programs ignoring `hooks-execution.lock` can still overlap. The
+inter-process lock is non-blocking; contention drops the event for that run rather
+than queueing behind another process.
+
+The first snapshot after engine start, after re-enabling hooks, or after any
+configuration reload is a baseline: matching events present in it are recorded but
+not executed. Detecting a configuration reload immediately invalidates old-generation
+commands that have not started yet; already-running commands are left to their normal
+timeout/shutdown boundary. Events may be dropped when the bounded queue is full, the
+execution lock is contended, the ledger is unavailable, or the engine is closing. A
+key evaluated or dropped in one run is not re-evaluated later in that run. After a
+restart the current state becomes the new baseline, so missed events are not
+backfilled. The engine records keys in the ledger before execution and does not retry
+failed, timed-out, oversized, or dropped hooks.
+
+
 ## CLI
 
 Unless specified otherwise, commands print JSON on stdout with `--json`, exit 0 on
@@ -683,6 +756,9 @@ the login expired (`cmd login` again).
 | `providers.gemini.token_refresh` | 受け付けるが使わない | — (engine only; UI なし)。旧設定との互換用。トークンは `agy` 自身が更新する |
 | `providers.<p>.windows` | list of window keys, `[]` = all | サービス: checkbox per window the service reports. A service with 2+ windows keeps its last checked window (unchecking it would save `[]` = all); the UI tells the user to turn the service off to hide every window |
 | `providers.<p>.color` | `"#RRGGBB"` or absent | サービス: theme color picker (bar fill + name dot). Absent = engine default brand color |
+| `hooks.enabled` | bool（既定 `false`） | — (engine only; UI なし)。外部イベントフック。true なら `hooks.argv` が必須 |
+| `hooks.events` | `status` / `reset` / `burst` / `credit` の配列（既定 4 種すべて） | — (engine only; UI なし)。外部フックへ出すイベント種別 |
+| `hooks.argv` | 文字列配列。`argv[0]` は実行ファイルの絶対パス | — (engine only; UI なし)。shell なし固定引数で起動する外部フック |
 | `routing.enabled` | bool（既定 `false`） | 振り分け: 「AI ワーカーの振り分け判定を使う」トグル。true で `routing line|check|hook` が判定を出し、status.json に `"routing"` が現れる |
 | `routing.floor_percent` | 0–100（既定 5） | 振り分け: 「止める下限（残り %）」Stepper。floor 適用中に残りがこれ未満のワーカーは stop |
 | `routing.floor_hours` | number ≥ 0（既定 24） | 長い窓の floor を適用する残り時間の下限（時間）。0 なら常に適用 |

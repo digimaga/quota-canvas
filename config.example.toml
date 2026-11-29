@@ -113,6 +113,24 @@ end_tolerance = 2
 # skip = ["glm"]
 # advice = "bedtime"
 
+# 外部イベントフック。status.json の保存に成功したあと、選んだイベントが
+# 現れたときにコマンドを起動します（既定は無効）。run だけが評価し、once や
+# routing では起動しません。argv[0] は実行ファイルの絶対パス、shell は使わず、
+# 引数は固定文字列だけです。stdin には最小限の 1 行 JSON（kind/key/provider/
+# window/status/時刻など。key は SHA-256 digest。カード・エラー文・クレジット名なし）
+# を渡します。
+# 配送は best-effort です。通常は同時 1 本ですが、行列満杯・ロック競合・台帳不良・
+# 終了処理では捨てることがあり、複数 run やクラッシュ後の重なりは厳密には保証しません。
+# コマンドは冪等に作ってください。台帳 hooks-ledger.json と hooks-execution.lock は
+# ~/Library/Application Support/quota-canvas/ に所有者限定で作られます。
+[hooks]
+enabled = false
+events = ["status", "reset", "burst", "credit"]
+argv = []
+# 有効にする例:
+# enabled = true
+# argv = ["/absolute/path/to/hook", "--fixed-argument"]
+
 # 残量に応じた AI ワーカー振り分け判定（quota-canvas routing line / check 用）。
 # 既定は無効。有効にすると status.json に "routing" も書かれる。
 # [routing]
