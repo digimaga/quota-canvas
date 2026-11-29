@@ -58,6 +58,86 @@ PROVIDER_ORDER = {"claude": 0, "codex": 1, "glm": 2, "grok": 3, "gemini": 4, "op
 
 Card = Tuple[ProviderUsage, Optional[Pace]]
 
+# ------------------------------------------------- リセット境界の追加取得
+# 取得済みの全窓のうち最も早い resets_at の 30 秒後に、通常の poll.interval を
+# 待たずに 1 回だけ取り直す (リセット直後の実値を早く確かめるため)。同じ境界では
+# 1 回だけで、複数サービスが同じ境界ならまとめて 1 回。表示は last-good の
+# rolled_over (リセット時刻を過ぎた窓を 0% で見せる) のまま変えない。429 の
+# バックオフ中のサービスは Poller がスキップし、眠っている間は取得しない。
+RESET_FETCH_DELAY = timedelta(seconds=30)
+#: 覚えておく取得済みの境界の数 (長く動かしても増え続けないよう古い順に捨てる)。
+RESET_ATTEMPT_LIMIT = 64
+
+
+def _boundary_usages(cfg: Config, usages: List[ProviderUsage]) -> List[ProviderUsage]:
+    """リセット境界の対象: 今取得している (= 設定で有効な) サービスの窓だけ。
+
+    表示の絞り込み (display.windows) は判定に使わない (取得は全窓ぶんあるため)。
+    """
+    enabled = cfg.providers.enabled()
+    return [u for u in usages
+            if u.provider in enabled or u.provider.startswith("local:")]
+
+
+class ResetFetches:
+    """リセット境界ごとの追加取得の予定と記録 (run ループ用)。
+
+    取得済みの窓の resets_at のうち最も早いものの RESET_FETCH_DELAY 秒後に、
+    poll.interval を待たずに 1 回だけ取り直すための予定を持つ。
+
+    - next_at(usages): まだ取得していない境界のうち最も早い「取得予定時刻」
+      (境界 + delay)。無ければ None。予定が過ぎていても返す。
+    - due(usages, now): 予定が来ている境界があるか。
+    - mark_fetched(usages, now): 今回の取得で既に過ぎている境界を「取得済み」に
+      する (その取得でリセット後の実値を見ているため)。
+
+    同じ境界 (= 同じ resets_at) は何度も取りに行かない。複数サービスが同じ
+    境界ならまとめて 1 回で済む。API の resets_at が過去/未来にずれても、境界
+    そのものを覚えているので毎秒ループや過剰な取得にならない。実時刻は使わない
+    (now は呼び出し側が渡す) ので単体テストできる。
+    """
+
+    def __init__(self, delay: timedelta = RESET_FETCH_DELAY,
+                 limit: int = RESET_ATTEMPT_LIMIT):
+        self.delay = delay
+        self.limit = max(1, limit)
+        self._done: Dict[datetime, None] = {}  # 挿入順 = 古い順
+
+    @staticmethod
+    def _boundaries(usages):
+        for usage in usages:
+            for window in usage.windows:
+                if window.resets_at is not None:
+                    yield window.resets_at
+
+    def next_at(self, usages) -> Optional[datetime]:
+        """次に取り直す予定時刻 (境界 + delay)。未取得の境界が無ければ None。"""
+        best: Optional[datetime] = None
+        for boundary in self._boundaries(usages):
+            if boundary in self._done:
+                continue
+            at = boundary + self.delay
+            if best is None or at < best:
+                best = at
+        return best
+
+    def due(self, usages, now: datetime) -> bool:
+        at = self.next_at(usages)
+        return at is not None and at <= now
+
+    def mark_fetched(self, usages, now: datetime) -> None:
+        """取得した時点で既に過ぎている境界を取得済みにする。
+
+        境界 + delay を過ぎたものだけを記録すると、境界の直後に通常の取得が
+        あっても 30 秒後にもう 1 回取ることになる。取得した以上その境界の実値は
+        見ているので、過ぎている境界はすべて記録する (過剰取得を避ける)。
+        """
+        for boundary in self._boundaries(usages):
+            if boundary <= now:
+                self._done[boundary] = None
+        while len(self._done) > self.limit:
+            self._done.pop(next(iter(self._done)))
+
 
 def _window_pace(window, usage: ProviderUsage, history: History, now: datetime,
                  early_tolerance: float, end_tolerance: float, sleep: Optional[Sleep]) -> Pace:
@@ -1632,6 +1712,7 @@ def main(argv=None) -> int:
     last_fetch: Optional[float] = None  # 最後に利用量を取り直した monotonic 時刻
     last_local_fetch: Optional[float] = None  # 最後にローカル枠だけを取り直した monotonic 時刻
     deferred_fetch: Optional[float] = None  # 延期した反映要求で取り直す monotonic 時刻
+    reset_fetches = ResetFetches()  # リセット境界ごとの追加取得の予定 (1 回だけ)
     wake = ""  # 前回の待ちを打ち切った理由 ("refresh" / "config" / "display" / "" = 満了)
     started = time.monotonic()
 
@@ -1706,6 +1787,13 @@ def main(argv=None) -> int:
         interval, redraw = _effective_poll(args, cfg)
         mono = time.monotonic()
         due = mono >= next_fetch
+        # リセット境界の追加取得: 取得済みの窓の最も早い resets_at の
+        # RESET_FETCH_DELAY 秒後は、通常の poll.interval を待たずに取り直す。
+        # 同じ境界では 1 回だけ (ResetFetches が記録する)。生の usages を使う
+        # (rolled_over をかけた表示用の値だと、境界を過ぎた瞬間に次の期間へ
+        # 繰り越されてしまい、境界を検出できないため)。
+        if reset_fetches.due(_boundary_usages(cfg, usages), now):
+            due = True
         if now_lang != lang:
             # 表示言語が変わった周回: 取得済みの窓ラベルやエラー文が古い言語
             # のままなので、描き直しだけでなく取得間隔を待たずに取り直す
@@ -1733,6 +1821,9 @@ def main(argv=None) -> int:
             deferred_fetch = mono  # 眠っていて取れなかった要求は、起きた周回で取り直す
         fetched = False
         if (due or requested) and not sleeping:
+            # 取得した時点で過ぎている境界は取得済みにする。境界の直後に通常の
+            # 取得が来たときに 30 秒後にもう 1 回取らない (過剰取得の防止)。
+            reset_fetches.mark_fetched(_boundary_usages(cfg, usages), now)
             usages = poller.fetch(now)
             last_fetch = time.monotonic()
             last_local_fetch = last_fetch  # 全体取得にはローカル枠も含まれる
@@ -1839,6 +1930,12 @@ def main(argv=None) -> int:
                 wait = min(wait, max(0.0, deferred_fetch - now_mono))
             if poller.local and last_local_fetch is not None:
                 wait = min(wait, max(0.0, last_local_fetch + LOCAL_REFRESH - now_mono))
+            # 次のリセット境界の追加取得 (境界 + RESET_FETCH_DELAY) まで待つ。
+            # 境界は datetime なので、待ちはこの周回の経過時間 (now_mono - mono) を
+            # 引いて monotonic に直す (過去の境界なら 0 になり、次の周回で取得する)。
+            at = reset_fetches.next_at(_boundary_usages(cfg, usages))
+            if at is not None:
+                wait = min(wait, max(0.0, (at - now).total_seconds() - (now_mono - mono)))
         wake = wait_for_wakeup(cfg, wait, _sleep_mismatch)
 
 

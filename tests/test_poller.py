@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from quotacanvas import providers
-from quotacanvas.cli import Poller
+from quotacanvas.cli import RESET_FETCH_DELAY, Poller, ResetFetches
 from quotacanvas.history import History
 from quotacanvas.lastgood import LastGood
 from quotacanvas.models import LocalSlots, ProviderUsage, ResetCredit, Window
@@ -585,3 +585,94 @@ def test_zero_length_window_past_reset_is_reset_with_unknown_next():
     rolled = w.rolled_over(NOW)
     assert (rolled.used_percent, rolled.resets_at, rolled.reset_estimated) == (0.0, None, True)
     assert w.rolled_over(NOW - timedelta(minutes=2)) is w
+
+
+# ------------------------------------- リセット境界の追加取得 (予定と記録)
+
+def _reset_usage(pid, *resets):
+    """resets_at を指定した窓だけを持つ usage。各窓の長さは 7 日。"""
+    windows = [Window(pid, "w%d" % i, "w%d" % i, 10.0, at, timedelta(days=7))
+               for i, at in enumerate(resets)]
+    return _usage(pid, windows)
+
+
+def test_reset_fetch_delay_is_30_seconds():
+    assert RESET_FETCH_DELAY == timedelta(seconds=30)
+
+
+def test_reset_fetches_schedules_earliest_boundary_plus_delay():
+    """全サービスの全窓を見て、最も早い resets_at の 30 秒後を取り直す。"""
+    fetches = ResetFetches()
+    usages = [_reset_usage("claude", NOW + timedelta(minutes=5)),
+              _reset_usage("codex", NOW + timedelta(minutes=1))]
+    assert fetches.next_at(usages) == NOW + timedelta(minutes=1, seconds=30)
+    assert fetches.due(usages, NOW + timedelta(minutes=1, seconds=29)) is False
+    assert fetches.due(usages, NOW + timedelta(minutes=1, seconds=30)) is True
+
+
+def test_reset_fetches_ignores_windows_without_reset_time():
+    unknown = Window("claude", "5h", "5h", 10.0, None, timedelta(hours=5))
+    assert ResetFetches().next_at([_usage("claude", [unknown])]) is None
+
+
+def test_reset_fetches_earliest_boundary_wins_within_one_service():
+    fetches = ResetFetches()
+    usages = [_reset_usage("claude", NOW + timedelta(minutes=9),
+                           NOW + timedelta(minutes=2))]
+    assert fetches.next_at(usages) == NOW + timedelta(minutes=2, seconds=30)
+
+
+def test_reset_fetches_same_boundary_is_fetched_once():
+    """複数サービスが同じ境界でも 1 回。同じ resets_at が残っていても再取得しない。"""
+    boundary = NOW + timedelta(minutes=5)
+    usages = [_reset_usage("claude", boundary), _reset_usage("codex", boundary)]
+    fetches = ResetFetches()
+    at = boundary + RESET_FETCH_DELAY
+    assert fetches.next_at(usages) == at
+    fetches.mark_fetched(usages, at)
+    assert fetches.next_at(usages) is None       # 記録済みの境界は予定に入らない
+    assert fetches.due(usages, at + timedelta(minutes=1)) is False
+
+
+def test_reset_fetches_past_boundary_fires_once_not_every_loop():
+    """resets_at が過去でも 1 回だけ。記録後は毎秒ループの対象にならない。"""
+    boundary = NOW - timedelta(hours=1)
+    usages = [_reset_usage("claude", boundary)]
+    fetches = ResetFetches()
+    assert fetches.next_at(usages) == boundary + RESET_FETCH_DELAY
+    assert fetches.due(usages, NOW) is True
+    fetches.mark_fetched(usages, NOW)
+    assert fetches.due(usages, NOW + timedelta(seconds=1)) is False
+    assert fetches.next_at(usages) is None
+
+
+def test_reset_fetches_marks_only_boundaries_already_passed():
+    """取得した時点で過ぎている境界だけを記録し、未来の境界は予定に残す。"""
+    early = NOW + timedelta(minutes=1)
+    late = NOW + timedelta(minutes=10)
+    usages = [_reset_usage("claude", early, late)]
+    fetches = ResetFetches()
+    fetches.mark_fetched(usages, NOW + timedelta(minutes=2))
+    assert fetches.next_at(usages) == late + RESET_FETCH_DELAY
+
+
+def test_reset_fetches_boundary_moved_forward_is_scheduled_again():
+    """リセット時刻が next 側へずれたら、その境界を新しく 1 回だけ予定する。"""
+    fetches = ResetFetches()
+    first = NOW + timedelta(minutes=5)
+    fetches.mark_fetched([_reset_usage("claude", first)], first + RESET_FETCH_DELAY)
+    later = first + timedelta(days=7)
+    assert fetches.next_at([_reset_usage("claude", later)]) == later + RESET_FETCH_DELAY
+
+
+def test_reset_fetches_forgets_oldest_boundaries():
+    """覚えておく境界の数には上限があり、古いものから捨てる (メモリを増やさない)。"""
+    fetches = ResetFetches(limit=2)
+    for minutes in range(3):
+        boundary = NOW + timedelta(minutes=minutes)
+        fetches.mark_fetched([_reset_usage("claude", boundary)],
+                             boundary + timedelta(minutes=1))
+    assert len(fetches._done) == 2
+    assert NOW + timedelta(minutes=1) in fetches._done
+    assert NOW + timedelta(minutes=2) in fetches._done
+    assert NOW not in fetches._done
