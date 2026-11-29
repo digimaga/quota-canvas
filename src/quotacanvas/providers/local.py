@@ -18,11 +18,13 @@ import math
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .. import keychain
+from ..i18n import t
 from ..models import LocalSlots, ProviderUsage
 from . import _base
 from ._base import USER_AGENT, _short_reason
@@ -124,24 +126,37 @@ def locate_local_key(name: str, variable: Optional[str]) -> Optional[str]:
     """API キーを探す (無くてもよい)。キーチェーン account `local:<名前>` →
     環境変数 `variable` の順。見つからなければ None = ヘッダーを送らない。
     キーチェーンが読めなくても (ロック中など) 取得自体は止めない。"""
-    key, _ = locate_local_key_with_source(name, variable)
+    key, _, _ = locate_local_key_with_status(name, variable)
     return key
+
+
+def locate_local_key_with_status(name: str, variable: Optional[str]
+                                 ) -> Tuple[Optional[str], Optional[str], Optional[keychain.KeychainError]]:
+    """キー・出所・キーチェーンの一時失敗を返す。
+
+    ローカルサーバーは匿名公開もあるため、キーチェーンが読めないだけでは
+    取得を止めない。ただし呼び出し側が 401/403 を受けたときは、未設定や
+    認証切れと混同しないようこの失敗を参照する。
+    """
+    keychain_error = None
+    try:
+        stored = keychain.read_available("local:" + name)
+    except keychain.KeychainError as exc:
+        stored, keychain_error = None, exc
+    if stored:
+        return stored, "keychain", None
+    if variable:
+        value = os.environ.get(variable)
+        if value and value.strip():
+            return value.strip(), "environment", None
+    return None, None, keychain_error
 
 
 def locate_local_key_with_source(name: str, variable: Optional[str]
                                  ) -> Tuple[Optional[str], Optional[str]]:
     """キーと、診断で公開できる出所の種類を返す。"""
-    try:
-        stored = keychain.read("local:" + name)
-    except keychain.KeychainError:
-        stored = None
-    if stored:
-        return stored, "keychain"
-    if variable:
-        value = os.environ.get(variable)
-        if value and value.strip():
-            return value.strip(), "environment"
-    return None, None
+    key, source, _ = locate_local_key_with_status(name, variable)
+    return key, source
 
 
 def metrics_url(entry: Any) -> str:
@@ -191,10 +206,12 @@ def fetch_one(name: str, entry: Any, now: datetime) -> ProviderUsage:
     """
     provider = "local:" + name
     usage_name = entry.label or name
+    key = None
+    keychain_error = None
     try:
         running_metric, waiting_metric = metric_names(entry)
         headers = {"User-Agent": USER_AGENT}
-        key = locate_local_key(name, entry.api_key_env)
+        key, _, keychain_error = locate_local_key_with_status(name, entry.api_key_env)
         if key:
             # サーバー実装によってどちらかしか見ないことがあるので両方送る。
             headers["x-api-key"] = key
@@ -234,6 +251,12 @@ def fetch_one(name: str, entry: Any, now: datetime) -> ProviderUsage:
                            capacity=int(entry.capacity))
         return ProviderUsage(provider, usage_name, [], None, now, slots=slots)
     except Exception as exc:  # noqa: BLE001 - 常に usage に変換する
+        if (isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403)
+                and key is None):
+            # 認証情報を送らなかった 401/403 は、設定済みキーの失効ではない。
+            # キーチェーンを一時的に読めなかった可能性があるときはそちらを優先し、
+            # 読めて項目が無かったときは未設定として扱う。
+            exc = keychain_error or _base.CredentialError(t("providers.api_key_not_set"))
         kind = _base.ErrorKind.PARSE if isinstance(exc, MetricsError) else _base._classify(exc)
         return ProviderUsage(provider, usage_name, [], _reason(exc), now, error_kind=kind.value)
 

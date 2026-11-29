@@ -188,11 +188,13 @@
 "リセット権の期限" = "Reset credit expiring";
 "%@ のリセット権が %@ に失効します" = "Reset credit for %1$@ expires %2$@";
 "直近のペースが速いので %@ に尽きる見込み" = "Recent pace is fast — may run out %@";
+"認証が切れています。再度ログインしてください" = "Sign-in expired. Please log in again.";
+"%@ はリセット前に約 %@ 余る見込みです（リセット %@）" = "%1$@ is projected to leave about %2$@ unused (resets %3$@)";
 
 /* MARK: settings (表示タブ) */
 "通知" = "Notifications";
 "通知を出す" = "Show notifications";
-"枠が尽きた・リセットされた・加速で尽きる見込み・リセット権の期限が近い、ときに macOS の通知を出します。" = "Posts macOS notifications when a window runs out, resets, is burning down too fast, or a reset credit is about to expire.";
+"枠の枯渇・リセット・加速・リセット権の期限・認証切れ・リセット前の余りを macOS 通知で知らせます。" = "Posts macOS notifications for exhaustion, resets, fast burn-down, expiring reset credits, expired sign-in, and quota projected to be left over before reset.";
 
 /* MARK: SettingsView (振り分けタブ) */
 "振り分け" = "Routing";

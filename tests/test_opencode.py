@@ -156,7 +156,7 @@ def test_parse_opencode_invalid_percent_is_error(percent):
 # --------------------------------------------------------- key lookup order
 
 def test_keychain_takes_priority(monkeypatch, tmp_path):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: "keychain-dummy")
     monkeypatch.setenv("OPENCODE_API_KEY", "env-dummy")
     _auth_file(monkeypatch, tmp_path, {"opencode-go": {"key": "auth-dummy"}})
 
@@ -166,7 +166,7 @@ def test_keychain_takes_priority(monkeypatch, tmp_path):
 
 
 def test_env_is_used_when_keychain_is_empty(monkeypatch, tmp_path):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: None)
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: None)
     monkeypatch.setenv("OPENCODE_API_KEY", "env-dummy")
     _auth_file(monkeypatch, tmp_path, {"opencode-go": {"key": "auth-dummy"}})
 
@@ -176,7 +176,7 @@ def test_env_is_used_when_keychain_is_empty(monkeypatch, tmp_path):
 
 
 def test_blank_env_falls_back_to_auth_file(monkeypatch, tmp_path):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: None)
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: None)
     monkeypatch.setenv("OPENCODE_API_KEY", " ")
     _auth_file(monkeypatch, tmp_path, {"opencode-go": {"key": "auth-dummy"}})
 
@@ -194,7 +194,7 @@ def test_blank_env_falls_back_to_auth_file(monkeypatch, tmp_path):
     {"opencode-go": {"key": 42}},
 ])
 def test_auth_file_without_usable_key_is_error(monkeypatch, tmp_path, payload):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: None)
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: None)
     monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
     _auth_file(monkeypatch, tmp_path, payload)
     with pytest.raises(CredentialError):
@@ -202,7 +202,7 @@ def test_auth_file_without_usable_key_is_error(monkeypatch, tmp_path, payload):
 
 
 def test_missing_or_broken_auth_file_is_error(monkeypatch, tmp_path):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: None)
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: None)
     monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
 
     monkeypatch.setattr(opencode, "_auth_file", lambda: tmp_path / "missing.json")
@@ -219,7 +219,7 @@ def test_missing_or_broken_auth_file_is_error(monkeypatch, tmp_path):
 # ------------------------------------------------------------- detection
 
 def test_detect_uses_keychain_without_network(monkeypatch):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: "keychain-dummy")
 
     def no_network(*args, **kwargs):
         raise AssertionError("detect must not make a request")
@@ -233,7 +233,7 @@ def test_detect_uses_keychain_without_network(monkeypatch):
 
 
 def test_detect_reports_missing_key_without_network(monkeypatch, tmp_path):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: None)
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: None)
     monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
     monkeypatch.setattr(opencode, "_auth_file", lambda: tmp_path / "missing.json")
 
@@ -250,7 +250,7 @@ def test_detect_reports_missing_key_without_network(monkeypatch, tmp_path):
 # ------------------------------------------------------------------ fetch
 
 def test_fetch_requests_usage_with_bearer_token(monkeypatch):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: "keychain-dummy")
     captured = {}
 
     def fake_http(url, headers, timeout=providers.TIMEOUT):
@@ -272,7 +272,7 @@ def test_fetch_requests_usage_with_bearer_token(monkeypatch):
 
 
 def test_fetch_propagates_http_errors(monkeypatch):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: "keychain-dummy")
 
     def unauthorized(url, headers, timeout=providers.TIMEOUT):
         raise urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
@@ -335,7 +335,7 @@ def test_free_limit_window_missing_file_or_past_is_zero(monkeypatch, tmp_path):
 
 
 def test_fetch_always_adds_free_window(monkeypatch, tmp_path):
-    monkeypatch.setattr(opencode.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(opencode.keychain, "read_available", lambda account: "keychain-dummy")
     monkeypatch.setattr(opencode, "http_get_json",
                         lambda url, headers, timeout=providers.TIMEOUT: USAGE)
     usage = opencode.fetch(NOW)

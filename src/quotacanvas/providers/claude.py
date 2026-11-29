@@ -148,13 +148,13 @@ def _plan_label(subscription: Optional[str], tier: Optional[str]) -> Optional[st
     return subscription
 
 
-def _keychain_error(kind: Optional[str]) -> CredentialError:
+def _keychain_error(kind: str, *, cooling: bool = False) -> CredentialError:
     """冷却の原因に対応する、秘密を含まないエラー。"""
     if kind == "timeout":
         return CredentialError("timeout")
-    if kind == "unavailable":
+    if kind == "unavailable" and not cooling:
         return CredentialError(t("providers.security_unavailable"))
-    return CredentialError(t("providers.no_credentials"))
+    return CredentialError(t("providers.keychain_unavailable"))
 
 
 def _keychain_off_limits() -> bool:
@@ -177,7 +177,7 @@ def _read_keychain_payload() -> Tuple[str, Optional[str], Optional[datetime]]:
     数え直す (ログインし直したのに 30 分待たされるのを防ぐ)。
 
     QUOTA_CANVAS_DISABLE_KEYCHAIN が立っているときは security を起動せずに
-    「認証情報なし」で失敗する。timeout・アクセス拒否・security の失敗のあとは
+    「キーチェーンを利用できない」で失敗する。timeout・アクセス拒否・security の失敗のあとは
     この項目 (Claude Code-credentials) だけ security.FAILURE_COOLDOWN (6 時間。
     壁時計) は再試行しない。項目が無いだけ (rc 44) は冷却しない (ログインし直せば
     すぐ読めるようにする)。判定と冷却は platform_support.security が項目ごとに
@@ -185,26 +185,26 @@ def _read_keychain_payload() -> Tuple[str, Optional[str], Optional[datetime]]:
     """
     global _last_expiry, _soon_retries
     if _keychain_disabled():
-        raise CredentialError(t("providers.no_credentials"))
+        raise _keychain_error("disabled")
     blocked = _keychain_failure_kind(KEYCHAIN_ITEM)
     if blocked is not None:
-        raise _keychain_error(blocked)
+        raise _keychain_error(blocked, cooling=True)
     try:
         proc = security.run(
             ["find-generic-password", "-s", KEYCHAIN_ITEM[0], "-w"],
             timeout=TIMEOUT, item=KEYCHAIN_ITEM,
         )
     except SecurityDisabled:  # 判定のあとにスイッチが入った
-        raise CredentialError(t("providers.no_credentials")) from None
+        raise _keychain_error("disabled") from None
     except SecurityBlocked as exc:  # 別スレッドの失敗で冷却に入った
-        raise _keychain_error(exc.kind) from None
+        raise _keychain_error(exc.kind, cooling=True) from None
     except subprocess.TimeoutExpired:
         raise _keychain_error("timeout") from None
     except OSError:
         raise _keychain_error("unavailable") from None
     if proc.returncode != 0:
-        # 項目が無い (44) と、拒否・権限エラーなど。どちらも認証情報なしとして扱う
-        # (44 以外は security 側が冷却に入れている)
+        if proc.returncode != 44:
+            raise _keychain_error("failed")
         raise CredentialError(t("providers.no_credentials"))
     try:
         data = json.loads(proc.stdout)

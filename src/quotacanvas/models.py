@@ -103,8 +103,13 @@ class ProviderUsage:
     stale_error: Optional[str] = None    # current fetch failure while showing last good data
     balances: List[Balance] = field(default_factory=list)
     slots: Optional[LocalSlots] = None   # providers.local.<名前> の並列枠 (成功時)
-    # last-good 表示時の最新の失敗時刻。fetched_at は表示中の成功値の時刻を保つ。
+    # 連続した失敗の開始時刻。成功へ戻るまで進めない。fetched_at は
+    # last-good 表示中も成功値の時刻を保つ。
     failed_at: Optional[datetime] = field(default=None, kw_only=True)
+    # 最新の失敗試行時刻 (failed_at は失敗開始のまま)。
+    last_attempt_at: Optional[datetime] = field(default=None, kw_only=True)
+    # 自動更新中の失敗だけが連続している期間の開始時刻。
+    auto_refresh_started_at: Optional[datetime] = field(default=None, kw_only=True)
     # 失敗の種類 (providers._base.ErrorKind の値の文字列)。status.json の
     # provider_fetches に診断用として載せる。last-good.json には保存しない。
     # 既存の位置引数を壊さないよう末尾に置く。

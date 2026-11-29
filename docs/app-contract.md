@@ -112,15 +112,24 @@ The app finds the CLI at the path stored in its settings (default
 - HTTP failures — the shared request helper retries once briefly only for HTTP 502/503/504
   and connection setup failures (connect timeout, refused or dropped connection,
   DNS failure). It does not retry 429 (the provider backoff owns that) or a body read that was
-  cut off mid-way. Existing `error` and `stale_error` fields keep their short display reasons.
+  cut off mid-way. Existing `error` and `stale_error` fields keep their short display reasons
+  (`HTTP 429`, `network error`, …).
 
 - `provider_fetches` — optional, additive diagnostic object in `status.json`, keyed by
   provider ID. Each entry has `fetched_at`, `last_attempt_at`, redacted `error` and
-  `stale_error`, `error_kind` (`relogin`, `transient`, `parse`, `permanent`, or null),
-  and `retry_after` (seconds or null). When showing last-good data, `fetched_at` records
-  the successful fetch and `last_attempt_at` records the failed attempt when known.
-  The failure classification is saved only in `status.json`. Routing continues to use
-  `windows`.
+  `stale_error`, `error_kind` (`relogin`, `unconfigured`, `transient`, `parse`,
+  `permanent`, or null), `failed_at`, `auto_refresh_started_at`, and `retry_after`
+  (seconds or null).
+  `relogin` means configured credentials were rejected, expired, or explicitly require
+  signing in again; `unconfigured` means no credential is configured or the user is not
+  signed in yet, and is not an expired-sign-in notification. When showing last-good
+  data, `fetched_at` records the successful fetch and `last_attempt_at` records the
+  latest failed attempt when known. `failed_at` is the start of the current continuous
+  failure episode: retries do not advance it, a successful fetch clears it, and the
+  engine carries it forward across restarts by reading the saved `provider_fetches`.
+  `auto_refresh_started_at` tracks only consecutive failures reporting automatic refresh.
+  The failure classification is saved only in `status.json`, not in `last-good.json`.
+  Routing continues to use `windows`.
 
 - `fetched_at` on a card — optional; when the card's data was actually fetched from the
   service. Unlike the top-level `updated_at` (bumped on every redraw), it does not move
@@ -485,16 +494,28 @@ output is the envelope so callers can judge freshness:
 - `quota-canvas notifications-plan` — reads `{previous, current, now, notified}` JSON on
   stdin; `previous` is null or the prior status object, `current` is the current status,
   `now` is a Unix timestamp in seconds (or an ISO 8601 timestamp), and `notified` is an
-  array of acknowledged keys. Returns
+  array of acknowledged keys. Optional `settings` may override notification settings;
+  otherwise the config file is read, and an invalid config only produces a stderr warning
+  while defaults are used. Returns
   `{"candidates": [...]}` with stable `key` and `kind`: `status`, `reset`, and `burst`
-  carry `card`; `credit` carries `provider`, `name`, and `expires_at`. This command has
+  carry `card`; `credit` carries `provider`, `name`, and `expires_at`; `relogin` carries
+  provider identity only (never the error text); `leftover` carries `provider`, `name`,
+  `window_id`, `window_label`, `projected_leftover`, and `resets_at`. Automatic token/login
+  refresh failures stay `transient` in the fetch diagnostics. After 15 minutes from
+  `auto_refresh_started_at`, the planner can emit one relogin candidate per `failed_at`
+  episode. Leftover candidates require a visible, non-stale window of at least one day,
+  a reset within 24 hours, and a projected leftover at or above the configured threshold
+  (20% by default). The planner excludes extra API-key accounts from all six kinds.
+  External hooks support `status`, `reset`, `burst`, and `credit`.
+  This command has
   no notification or state side effects. The app processes snapshots in order, formats and
   delivers candidates through the OS, and records keys according to delivery acceptance;
   when notifications are disabled it records candidates without delivery. When notification
   permission is missing (not yet granted or denied), it likewise records candidates without
   delivery and drops pending undelivered candidates, so granting permission later does not
   replay old transitions. Initial card
-  transitions are not notified; an expiring reset credit can be notified on the first read.
+  transitions are not notified. Expiring reset credits, relogin, and leftover candidates
+  can be notified on the first read.
   If planning or candidate decoding fails, the app retains that snapshot and later snapshots
   in order and stops the drain; the next normal status read starts a retry. Planning errors
   clear on successful planning, while a delivery error remains until that key is accepted.

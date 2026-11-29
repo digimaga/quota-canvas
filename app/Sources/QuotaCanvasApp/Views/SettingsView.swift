@@ -275,7 +275,7 @@ struct DisplaySettingsView: View {
     private var notificationSection: some View {
         Section("通知") {
             Toggle("通知を出す", isOn: $notificationsOn)
-            Text("枠が尽きた・リセットされた・加速で尽きる見込み・リセット権の期限が近い、ときに macOS の通知を出します。")
+            Text("枠の枯渇・リセット・加速・リセット権の期限・認証切れ・リセット前の余りを macOS 通知で知らせます。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

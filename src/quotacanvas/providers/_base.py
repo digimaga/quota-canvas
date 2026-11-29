@@ -450,7 +450,8 @@ def http_post_json(url: str, headers: Dict[str, str], body: Dict[str, Any],
 class ErrorKind(str, Enum):
     """取得失敗の種類。"""
 
-    RELOGIN = "relogin"     # 再ログインが必要 (資格情報なし・期限切れ・401/403)
+    RELOGIN = "relogin"     # 再ログインが必要 (設定済み認証情報の期限切れ・401/403)
+    UNCONFIGURED = "unconfigured"  # 未設定・未ログイン (認証切れではない)
     TRANSIENT = "transient"  # 一時障害 (5xx・接続断・レート制限)。時間をおいて再試行
     PARSE = "parse"         # 応答の解析失敗 (壊れた JSON・想定外の形)
     PERMANENT = "permanent"  # その他の失敗 (設定違い・想定外の例外)
@@ -460,6 +461,7 @@ class ErrorKind(str, Enum):
 #: 文字列の前方一致で種類を判別できるようにする。
 ERROR_PREFIX = {
     ErrorKind.RELOGIN: "relogin:",
+    ErrorKind.UNCONFIGURED: "unconfigured:",
     ErrorKind.TRANSIENT: "transient:",
     ErrorKind.PARSE: "parse:",
     ErrorKind.PERMANENT: "permanent:",
@@ -556,17 +558,22 @@ def classify_error(value: str) -> Optional[ErrorKind]:
 # 認証エラー文は URL・パス・応答本文を含みうるため、そのまま公開しない。
 _PUBLIC_REASONS = {
     ErrorKind.RELOGIN: (
-        "providers.no_credentials", "providers.unreadable", "providers.malformed",
-        "providers.api_key_not_set", "providers.token_expired_run_claude",
-        "providers.token_expired_refreshing", "providers.login_expired_run_grok",
-        "providers.login_expired_refreshing", "providers.opendesign_login_required",
-        "providers.opendesign_login_expired", "providers.commandcode_login_required",
-        "providers.commandcode_login_expired", "providers.muse.login_required",
-        "providers.muse.logged_out",
+        "providers.unreadable", "providers.malformed",
+        "providers.token_expired_run_claude",
+        "providers.login_expired_run_grok",
+        "providers.opendesign_login_expired",
+        "providers.commandcode_login_expired",
+    ),
+    ErrorKind.UNCONFIGURED: (
+        "providers.no_credentials", "providers.api_key_not_set",
+        "providers.opendesign_login_required", "providers.commandcode_login_required",
+        "providers.muse.login_required", "providers.muse.logged_out",
     ),
     ErrorKind.TRANSIENT: (
         "providers.muse_resolve_unavailable", "providers.muse.app_stale",
-        "providers.gemini.agy_timeout", "cli.keychain.timeout",
+        "providers.token_expired_refreshing", "providers.login_expired_refreshing",
+        "providers.gemini.agy_timeout", "cli.keychain.timeout", "providers.keychain_unavailable",
+        "cli.keychain.disabled", "cli.keychain.paused",
     ),
     ErrorKind.PARSE: ("providers.gemini.agy_invalid", "providers.gemini.no_quota"),
     ErrorKind.PERMANENT: (
@@ -578,8 +585,12 @@ _PUBLIC_REASONS = {
 
 
 def _public_diagnostic(value: str) -> Tuple[str, Optional[ErrorKind]]:
-    if value == "timeout":  # Claude wraps the Keychain timeout in CredentialError.
+    if value == "timeout":
         return value, ErrorKind.TRANSIENT
+    for template in translations("cli.keychain.read_failed"):
+        before, _, after = template.partition("{rc}")
+        if re.fullmatch(re.escape(before) + r"-?[0-9]+" + re.escape(after), value):
+            return value, ErrorKind.TRANSIENT
     if value in ("metric not found", "invalid metrics"):  # local /metrics fixed reasons
         return value, ErrorKind.PARSE
     for category, keys in _PUBLIC_REASONS.items():
@@ -650,18 +661,24 @@ def describe_error(exc: BaseException) -> str:
 
 def locate_api_key(provider: str, variable: str) -> Tuple[str, str]:
     """Read a provider key without making a network request."""
-    stored = keychain.read(provider)
+    keychain_error = None
+    try:
+        stored = keychain.read_available(provider)
+    except keychain.KeychainError as exc:
+        stored, keychain_error = None, exc
     if stored:
         return stored, t("providers.detect.keychain", provider=provider)
     value = os.environ.get(variable)
     if value and value.strip():
         return value.strip(), t("providers.detect.env", variable=variable)
+    if keychain_error is not None:
+        raise CredentialError(str(keychain_error))
     raise CredentialError(t("providers.api_key_not_set"))
 
 
 def read_account_key(account: str) -> str:
     """Extra accounts read only their own Keychain item."""
-    key = keychain.read(account)
+    key = keychain.read_available(account)
     if not key:
         raise CredentialError(t("providers.api_key_not_set"))
     return key

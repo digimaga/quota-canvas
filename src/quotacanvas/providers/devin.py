@@ -155,7 +155,11 @@ def _key_from_desktop_db() -> Optional[str]:
 
 def locate_devin_key() -> Tuple[str, str, str]:
     """(API key, server, 取得元の説明)。どこにも無ければ CredentialError。"""
-    stored = keychain.read("devin")
+    keychain_error = None
+    try:
+        stored = keychain.read_available("devin")
+    except keychain.KeychainError as exc:
+        stored, keychain_error = None, exc
     if stored:
         return stored, DEVIN_SERVER, t("providers.detect.keychain", provider="devin")
     cli = _key_from_credentials_file()
@@ -165,6 +169,8 @@ def locate_devin_key() -> Tuple[str, str, str]:
     key = _key_from_desktop_db()
     if key:
         return key, DEVIN_SERVER, t("providers.detect.devin_desktop")
+    if keychain_error is not None:
+        raise CredentialError(str(keychain_error))
     raise CredentialError(t("providers.api_key_not_set"))
 
 

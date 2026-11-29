@@ -1527,3 +1527,41 @@ def test_wall_time_seconds_survive_json_and_toml(tmp_path):
     assert config_to_dict(restored)["display"]["night"] == data["display"]["night"]
     assert config_to_dict(restored)["pacing"]["sleep"]["start"] == "00:01:04"
     assert config_to_dict(restored)["pacing"]["sleep"]["end"] == "08:01:05"
+
+
+# --- notifications ---------------------------------------------------------------
+
+
+def test_notifications_defaults_and_roundtrip(tmp_path):
+    cfg = load_config(tmp_path / 'none.toml')
+    assert cfg.notifications.planner_settings() == {
+        'status': True, 'reset': True, 'burst': True, 'credit': True,
+        'relogin': True, 'leftover': True, 'leftover_min_percent': 20.0,
+    }
+    assert config_to_dict(cfg)['notifications']['leftover_min_percent'] == 20.0
+    parsed = tomllib.loads(format_toml(cfg))
+    assert parsed['notifications'] == cfg.notifications.planner_settings()
+    assert config_to_dict(config_from_dict(parsed)) == config_to_dict(cfg)
+
+
+def test_notifications_custom_values_roundtrip_and_invalid_values(tmp_path):
+    p = write_cfg(tmp_path, '''
+        [notifications]
+        status = false
+        relogin = false
+        leftover_min_percent = 35.5
+        ''')
+    cfg = load_config(p)
+    assert cfg.notifications.status is False
+    assert cfg.notifications.relogin is False
+    assert cfg.notifications.credit is True
+    assert cfg.notifications.leftover_min_percent == 35.5
+    parsed = tomllib.loads(format_toml(cfg))
+    assert parsed['notifications']['status'] is False
+    assert parsed['notifications']['relogin'] is False
+    assert parsed['notifications']['leftover_min_percent'] == 35.5
+    assert config_to_dict(config_from_dict(parsed)) == config_to_dict(cfg)
+    for bad in ('[notifications]\nrelogin = "yes"', '[notifications]\nleftover_min_percent = -1',
+                '[notifications]\nleftover_min_percent = 101', 'notifications = 1'):
+        with pytest.raises(ConfigError):
+            config_from_dict(tomllib.loads(bad))

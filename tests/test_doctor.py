@@ -38,7 +38,7 @@ def local_state(tmp_path, monkeypatch):
     monkeypatch.setattr(providers.codex, "_refresh_mode", None)
     monkeypatch.setattr(providers.codex, "_child", None)
     monkeypatch.setattr(providers.local, "fetch_all", _unexpected)
-    monkeypatch.setattr(providers.local.keychain, "read", _unexpected)
+    monkeypatch.setattr(providers.local.keychain, "read_available", _unexpected)
     monkeypatch.setattr(providers, "REGISTRY", {
         pid: replace(provider, detect=lambda: providers.Detection(
             False, None, t("providers.no_credentials")), fetch=_unexpected)
@@ -86,7 +86,7 @@ def test_doctor_old_status_and_missing_credentials(local_state, tmp_path, capsys
     assert rows["claude"]["last_good_age_seconds"] == 7200
     assert rows["claude"]["backoff_seconds"] == 90
     assert rows["claude"]["retry_after"] is None
-    assert rows["glm"]["error_kind"] == "relogin"
+    assert rows["glm"]["error_kind"] == "unconfigured"
     assert rows["glm"]["backoff_seconds"] is None
     assert rows["glm"]["credentials_detected"] is False
     assert rows["glm"]["source"] is None
@@ -109,6 +109,8 @@ def test_doctor_old_status_and_missing_credentials(local_state, tmp_path, capsys
     ("muse", "providers.muse.app_stale", "transient"),
     ("opendesign", "providers.opendesign_bad_api_url", "permanent"),
     ("claude", "providers.security_unavailable", "permanent"),
+    ("claude", "providers.token_expired_refreshing", "transient"),
+    ("codex", "providers.token_expired_refreshing", "transient"),
     ("claude", "timeout", "transient"),
     ("glm", "cli.keychain.timeout", "transient"),
     ("glm", "cli.keychain.cannot_run", "permanent"),
@@ -152,7 +154,7 @@ def test_doctor_local_keys_are_optional(local_state, capsys, monkeypatch,
         if key_env:
             handle.write('api_key_env = "DUMMY_LOCAL_SERVER_KEY"\n')
     monkeypatch.delenv("DUMMY_LOCAL_SERVER_KEY", raising=False)
-    monkeypatch.setattr(providers.local.keychain, "read", lambda account: key)
+    monkeypatch.setattr(providers.local.keychain, "read_available", lambda account: key)
 
     _, rows = _run_doctor(local_state, capsys)
     row = rows["local:1"]
@@ -166,12 +168,28 @@ def test_doctor_local_keys_are_optional(local_state, capsys, monkeypatch,
     assert f"credentials {auth}" in line
 
 
+def test_doctor_reports_unavailable_local_keychain(local_state, capsys, monkeypatch):
+    with local_state.open("a", encoding="utf-8") as handle:
+        handle.write('\n[providers.local.dummy]\n'
+                     'base_url = "http://example.test"\ncapacity = 2\n'
+                     'api_key_env = "DUMMY_LOCAL_SERVER_KEY"\n')
+    monkeypatch.delenv("DUMMY_LOCAL_SERVER_KEY", raising=False)
+
+    def unavailable(account):
+        raise KeychainError(t("providers.keychain_unavailable"))
+
+    monkeypatch.setattr(providers.local.keychain, "read_available", unavailable)
+    _, rows = _run_doctor(local_state, capsys)
+    assert rows["local:1"]["credentials_detected"] is None
+    assert rows["local:1"]["detection_error"] == t("providers.keychain_unavailable")
+
+
 @pytest.mark.parametrize("reason", ["metric not found", "invalid metrics"])
 def test_doctor_shows_fixed_local_metrics_errors(local_state, capsys, monkeypatch, reason):
     with local_state.open("a", encoding="utf-8") as handle:
         handle.write('\n[providers.local.dummy]\n'
                      'base_url = "http://example.test"\ncapacity = 2\n')
-    monkeypatch.setattr(providers.local.keychain, "read", lambda account: None)
+    monkeypatch.setattr(providers.local.keychain, "read_available", lambda account: None)
     status.write_status({"updated_at": NOW.isoformat(), "windows": [
         {"provider": "local:dummy", "error": reason},
     ]}, cli.STATUS_PATH)
@@ -299,7 +317,7 @@ def test_doctor_redacts_saved_errors_sources_and_local_names(local_state, tmp_pa
                      'base_url = "http://dummy-private-host.example.test"\n'
                      'capacity = 2\napi_key_env = "DUMMY_API_KEY"\n')
     monkeypatch.setenv("DUMMY_API_KEY", secrets[2])
-    monkeypatch.setattr(providers.local.keychain, "read", lambda *args: None)
+    monkeypatch.setattr(providers.local.keychain, "read_available", lambda *args: None)
     for pid, detect in {
         "opendesign": lambda: providers.Detection(True, t("providers.detect.opendesign_config", path=private_path)),
         "glm": lambda: providers.Detection(True, t("providers.detect.glm", source=t("providers.detect.glm_env"))),

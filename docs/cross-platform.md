@@ -50,15 +50,21 @@ The pure Python `notifications-plan` CLI accepts `{previous, current, now, notif
 as JSON on stdin and returns `{candidates: [...]}`. `now` is Unix seconds or an ISO
 8601 timestamp; `notified` contains acknowledged keys. Each candidate has a stable
 `key` and `kind`: `status`, `reset` and `burst` carry `card`; `credit` carries
-`provider`, `name` and `expires_at`. Planning has no delivery or state side effects.
+`provider`, `name` and `expires_at`; `relogin` carries provider identity only;
+`leftover` carries provider, window identity, projected leftover and reset time.
+Planning has no delivery or state side effects.
 
 Preserve existing Mac decisions and notified-key compatibility, including status,
 reset, expiring credit and burst candidates; first-load behavior, reset tolerance,
-period bucketing and deduplication must remain equivalent. Swift formats and posts
-candidates and retains authorization, preferences and `UserDefaults` ownership.
-When notifications are enabled, record a key only after delivery is accepted; an
-error or denied or undetermined permission must not mark it delivered. When disabled
-or the app delivery gate is unavailable, candidates are recorded without posting.
+period bucketing and deduplication must remain equivalent. Expired-sign-in and
+projected-leftover candidates follow the shared config toggles; relogin excludes
+unconfigured or never-signed-in providers and transient credential-read failures.
+After 15 minutes of consecutive automatic refresh failures, the planner can emit one
+relogin candidate per `failed_at` episode. All kinds exclude extra API-key accounts.
+Swift formats and posts candidates and owns authorization, preferences and
+`UserDefaults`. When the OS accepts a notification, Swift records its key.
+Swift defers failed deliveries for retry and records candidates without delivery when
+notifications are disabled, unavailable, or unauthorized.
 Acceptance checks must cover these distinctions and existing stored keys to avoid
 repeated notices.
 

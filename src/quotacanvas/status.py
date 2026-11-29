@@ -261,7 +261,10 @@ def _provider_fetches(usages: Sequence[ProviderUsage]) -> Dict[str, dict]:
         stale_error, stale_kind = public_error(usage.stale_error, usage.error_kind)
         out[usage.provider] = {
             "fetched_at": _iso(usage.fetched_at),
-            "last_attempt_at": _iso(usage.failed_at if usage.stale_error else usage.fetched_at),
+            "last_attempt_at": _iso(usage.last_attempt_at or (
+                None if usage.stale_error else usage.fetched_at)),
+            "failed_at": _iso(usage.failed_at),
+            "auto_refresh_started_at": _iso(usage.auto_refresh_started_at),
             "error": error,
             "stale_error": stale_error,
             "error_kind": error_kind or stale_kind,

@@ -702,14 +702,14 @@ def test_fetch_all_picks_up_registry_additions(monkeypatch):
 # ------------------------------------------------------- GLM キーの探索順
 
 def test_glm_key_order_keychain_first(monkeypatch):
-    monkeypatch.setattr(providers.glm.keychain, "read", lambda account: "from-keychain")
+    monkeypatch.setattr(providers.glm.keychain, "read_available", lambda account: "from-keychain")
     key, source = providers.glm.locate_glm_key()
     assert key == "from-keychain"
     assert "キーチェーン" in source
 
 
 def test_glm_key_order_env(monkeypatch):
-    monkeypatch.setattr(providers.glm.keychain, "read", lambda account: None)
+    monkeypatch.setattr(providers.glm.keychain, "read_available", lambda account: None)
     monkeypatch.setenv("ZAI_API_KEY", "from-env")
     key, source = providers.glm.locate_glm_key()
     assert key == "from-env" and source == "環境変数 ZAI_API_KEY"
@@ -726,11 +726,11 @@ def test_glm_key_order_env(monkeypatch):
 
 
 def test_glm_detect_sources(monkeypatch):
-    monkeypatch.setattr(providers.glm.keychain, "read", lambda account: "k")
+    monkeypatch.setattr(providers.glm.keychain, "read_available", lambda account: "k")
     det = providers.glm.detect()
     assert det.detected and "キーチェーン" in det.source
 
-    monkeypatch.setattr(providers.glm.keychain, "read", lambda account: None)
+    monkeypatch.setattr(providers.glm.keychain, "read_available", lambda account: None)
     monkeypatch.delenv("ZAI_API_KEY", raising=False)
     det = providers.glm.detect()
     assert det.detected is False and det.error == "API キーが未設定"
@@ -842,7 +842,7 @@ def test_credential_errors_english(monkeypatch, tmp_path):
 
     monkeypatch.setenv("HOME", str(tmp_path))  # どこにも認証情報がない状態
     monkeypatch.delenv("ZAI_API_KEY", raising=False)
-    monkeypatch.setattr(providers.glm.keychain, "read", lambda account: None)
+    monkeypatch.setattr(providers.glm.keychain, "read_available", lambda account: None)
     i18n.set_language("en")
     try:
         with pytest.raises(CredentialError) as codex_exc:
@@ -858,7 +858,7 @@ def test_credential_errors_english(monkeypatch, tmp_path):
         assert str(grok_exc.value) == "No credentials"
 
         # 取得元の説明 (detect の source) も英語
-        monkeypatch.setattr(providers.glm.keychain, "read", lambda account: "k")
+        monkeypatch.setattr(providers.glm.keychain, "read_available", lambda account: "k")
         det = providers.glm.detect()
         assert det.detected
         assert det.source == "GLM (Z.ai) API key (keychain quota-canvas/glm)"

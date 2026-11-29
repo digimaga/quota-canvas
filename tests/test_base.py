@@ -57,10 +57,10 @@ def test_describe_error_prefixes_kind(exc, kind, text):
     assert _base.describe_error(exc) == text
 
 
-def test_credential_error_is_relogin():
+def test_credential_error_is_unconfigured():
     exc = _base.CredentialError("API キーが未設定")
-    assert _base._classify(exc) is _base.ErrorKind.RELOGIN
-    assert _base.describe_error(exc) == "relogin:API キーが未設定"
+    assert _base._classify(exc) is _base.ErrorKind.UNCONFIGURED
+    assert _base.describe_error(exc) == "unconfigured:API キーが未設定"
 
 
 def test_keychain_error_is_relogin():

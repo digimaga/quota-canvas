@@ -12,7 +12,7 @@ Embedded in the desktop like wallpaper — your icons stay on top, and windows c
 
 - Embed the panel on the desktop: choose a display, one of eight positions, width, opacity, and whether it appears in front of or behind desktop icons.
 - View recommendations, quota cards, and Codex reset credits in the menu bar.
-- Receive notifications about quota status.
+- Receive notifications about quota status, expired sign-in for configured credentials, and long windows projected to leave quota unused before reset.
 - See usage pace, projected exhaustion, and history.
 - Show an incident from the official status page (Claude, OpenAI/Codex, Gemini) as a small mark beside the service name — informational only, so routing and recommendations never change because of it.
 - Place a calendar panel in the manual layout (dots on reset days of windows ≥ 1 day; week starts Sunday or Monday).

@@ -99,18 +99,28 @@ def _no_real_api_credentials(monkeypatch):
     from quotacanvas.accounts import API_KEY_PROVIDERS
 
     original = keychain.read
+    original_available = keychain.read_available
 
     def read(provider, service=keychain.SERVICE):
-        if provider in API_KEY_PROVIDERS or provider == "muse" or "@" in provider:
+        if service == keychain.SERVICE and blocked(provider):
             return None
         return original(provider, service)
 
+    def blocked(provider):
+        return provider in API_KEY_PROVIDERS or provider == "muse" or "@" in provider
+
+    def read_available(provider, service=keychain.SERVICE):
+        if service == keychain.SERVICE and blocked(provider):
+            return None
+        return original_available(provider, service)
+
     monkeypatch.setattr(keychain, "read", read)
+    monkeypatch.setattr(keychain, "read_available", read_available)
     for variable in ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
                      "ZAI_API_KEY", "OPENCODE_API_KEY", "MUSE_COOKIE", "VELA_CONTROL_KEY",
                      "VELA_API_URL", "AMR_PROFILE", "COMMANDCODE_API_KEY"):
         monkeypatch.delenv(variable, raising=False)
-    return original
+    return original, original_available
 
 
 @pytest.fixture
@@ -123,7 +133,9 @@ def mocked_keychain_transport(monkeypatch, _no_real_api_credentials):
         pytest.fail("Keychain unit test must stub the security command")
 
     monkeypatch.setattr(security.subprocess, "run", unexpected)
-    monkeypatch.setattr(keychain, "read", _no_real_api_credentials)
+    original, original_available = _no_real_api_credentials
+    monkeypatch.setattr(keychain, "read", original)
+    monkeypatch.setattr(keychain, "read_available", original_available)
 
 
 @pytest.fixture(autouse=True)

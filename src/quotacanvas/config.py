@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from .render import MAX_COLUMNS as MAX_PANEL_COLUMNS, group_columns
 from .accounts import API_KEY_PROVIDERS, ApiAccount, account_identity
 from .i18n import LANGUAGE_CHOICES, t
+from .notifications import NOTIFICATION_KINDS
 from .platform_support.paths import config_path
 from .platform_support.config_lock import config_lock
 
@@ -271,6 +272,29 @@ class Hooks:
 
 
 @dataclass
+class Notifications:
+    """[notifications]: macOS 通知の種別ごとの有効/無効と余り通知の閾値。
+
+    既定は全部有効 (従来の 4 種類の挙動を変えない)。leftover_min_percent は
+    リセット前余り通知を出す予測残り (% ポイント) の下限。
+    """
+
+    status: bool = True
+    reset: bool = True
+    burst: bool = True
+    credit: bool = True
+    relogin: bool = True
+    leftover: bool = True
+    leftover_min_percent: float = 20.0
+
+    def planner_settings(self) -> Dict[str, Any]:
+        """notifications.plan に渡す設定。pure planner 自体は設定ファイルを読まない。"""
+        values: Dict[str, Any] = {kind: getattr(self, kind) for kind in NOTIFICATION_KINDS}
+        values["leftover_min_percent"] = self.leftover_min_percent
+        return values
+
+
+@dataclass
 class Providers:
     claude: bool = True
     codex: bool = True
@@ -327,6 +351,7 @@ class Config:
     routing: Routing = field(default_factory=Routing)
     service_status: ServiceStatus = field(default_factory=ServiceStatus)
     hooks: Hooks = field(default_factory=Hooks)
+    notifications: Notifications = field(default_factory=Notifications)
     path: Optional[Path] = None  # 読み込んだ（読もうとした）設定ファイル
     _state: Optional[Tuple[int, int]] = field(default=None, repr=False, compare=False)
 
@@ -449,7 +474,7 @@ def _build(data: Dict[str, Any], path: Path,
     cfg = Config(path=path, _state=state)
     for key in data:
         if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing",
-                       "service_status", "hooks"):
+                       "service_status", "hooks", "notifications"):
             _unknown(path, key)
 
     display = data.get("display")
@@ -644,6 +669,17 @@ def _build(data: Dict[str, Any], path: Path,
             raise ConfigError(t("config.hooks_argv_required", path=path))
         if cfg.hooks.argv and not os.path.isabs(cfg.hooks.argv[0]):
             raise ConfigError(t("config.hooks_absolute", path=path, value=cfg.hooks.argv[0]))
+    notifications = data.get("notifications")
+    if notifications is not None:
+        _need_table(notifications, "notifications", path)
+        for key, value in notifications.items():
+            if key in NOTIFICATION_KINDS:
+                setattr(cfg.notifications, key, _bool(value, "notifications." + key, path))
+            elif key == "leftover_min_percent":
+                cfg.notifications.leftover_min_percent = _float_in(
+                    value, "notifications.leftover_min_percent", path, 0, 100)
+            else:
+                _unknown(path, "notifications." + key)
     return cfg
 
 
@@ -1292,6 +1328,17 @@ def format_toml(cfg: Config) -> str:
         "events = %s" % json.dumps(cfg.hooks.events, ensure_ascii=False),
         "argv = %s" % json.dumps(cfg.hooks.argv, ensure_ascii=False),
         "",
+        "[notifications]",
+        "# macOS 通知を種別ごとに止められます (既定は全部 true)。",
+        "status = %s" % ("true" if cfg.notifications.status else "false"),
+        "reset = %s" % ("true" if cfg.notifications.reset else "false"),
+        "burst = %s" % ("true" if cfg.notifications.burst else "false"),
+        "credit = %s" % ("true" if cfg.notifications.credit else "false"),
+        "relogin = %s" % ("true" if cfg.notifications.relogin else "false"),
+        "leftover = %s" % ("true" if cfg.notifications.leftover else "false"),
+        "# 長い窓でリセットまで 24 時間を切り、この % ポイント以上余る見込みのとき通知",
+        "leftover_min_percent = %r" % cfg.notifications.leftover_min_percent,
+        "",
         "[routing]",
         "# 残量に応じた AI ワーカー振り分け判定 (`quota-canvas routing line|check`)。",
         "# true にしない限り何も出しません (既定オフ)。status.json への全窓 (windows) の",
@@ -1494,6 +1541,7 @@ def config_to_dict(cfg: Config) -> Dict[str, Any]:
             "events": list(cfg.hooks.events),
             "argv": list(cfg.hooks.argv),
         },
+        "notifications": cfg.notifications.planner_settings(),
         "providers": {
             name: _provider_entry(cfg, name) for name in PROVIDERS
         } | ({"local": _local_entries(cfg)} if cfg.providers.local else {}),

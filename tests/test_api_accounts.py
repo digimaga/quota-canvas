@@ -147,7 +147,7 @@ def test_unmocked_api_provider_credentials_never_reach_keychain_or_network(pid, 
     assert keychain.read(account.id) is None
     assert not provider.detect().detected
     default, extra = providers.fetch_all(NOW, enabled={pid, account.id}, accounts=cfg.providers.accounts)
-    assert default.error_kind == extra.error_kind == "relogin"
+    assert default.error_kind == extra.error_kind == "unconfigured"
 
 
 def test_poller_fetches_all_eight_account_types_in_parallel(tmp_path, monkeypatch):
@@ -202,7 +202,7 @@ def test_poller_fetches_all_eight_account_types_in_parallel(tmp_path, monkeypatc
         assert body["metadata"]["apiKey"] == "dummy-devin@work"
         return {"userStatus": {"planStatus": {"dailyQuotaRemainingPercent": 66}}}
 
-    monkeypatch.setattr(keychain, "read", read)
+    monkeypatch.setattr(keychain, "read_available", read)
     for pid in API_KEY_PROVIDERS - {"devin"}:
         monkeypatch.setattr(getattr(providers, pid), "http_get_json", get)
     monkeypatch.setattr(providers.devin, "http_post_json", post)
@@ -224,7 +224,7 @@ def test_poller_fetches_all_eight_account_types_in_parallel(tmp_path, monkeypatc
 def test_default_and_extra_do_not_share_credentials_or_backoff(tmp_path, monkeypatch):
     cfg = settings("glm")
     monkeypatch.setattr(providers.glm, "_RESET_CACHE", {"at": None, "credits": [], "key_id": None})
-    monkeypatch.setattr(keychain, "read", lambda pid: "dummy" if pid == "glm" else None)
+    monkeypatch.setattr(keychain, "read_available", lambda pid: "dummy" if pid == "glm" else None)
     monkeypatch.setattr(providers.glm, "http_get_json", lambda url, headers: {
         "data": {"limits": [{"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 10}]}
     })
@@ -234,9 +234,9 @@ def test_default_and_extra_do_not_share_credentials_or_backoff(tmp_path, monkeyp
     poller = cli.Poller(History(tmp_path / "history.jsonl"), enabled={"glm", "glm@work"},
                        accounts=cfg.providers.accounts)
     default, work = poller.fetch(NOW)
-    assert default.error is None and work.error and work.error_kind == "relogin"
+    assert default.error is None and work.error and work.error_kind == "unconfigured"
 
-    monkeypatch.setattr(keychain, "read", lambda pid: "dummy-" + pid)
+    monkeypatch.setattr(keychain, "read_available", lambda pid: "dummy-" + pid)
     calls = []
 
     def get(url, headers):
@@ -276,7 +276,7 @@ def test_commandcode_account_relogin_clears_only_its_cache(monkeypatch):
     commandcode = providers.commandcode
     monkeypatch.setattr(commandcode, "_last_subscriptions", {})
     subscription = {"data": {"currentPeriodEnd": (NOW + timedelta(days=1)).isoformat()}}
-    monkeypatch.setattr(keychain, "read", lambda pid: f"dummy-{pid}")
+    monkeypatch.setattr(keychain, "read_available", lambda pid: f"dummy-{pid}")
 
     def unauthorized(path, key, org_id):
         raise HTTPError(path, 401, "dummy", None, None)

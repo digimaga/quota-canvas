@@ -13,11 +13,14 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from quotacanvas import providers
+from quotacanvas import providers, status
 from quotacanvas.cli import RESET_FETCH_DELAY, Poller, ResetFetches
+from quotacanvas.config import Config
 from quotacanvas.history import History
+from quotacanvas.i18n import t
 from quotacanvas.lastgood import LastGood
 from quotacanvas.models import LocalSlots, ProviderUsage, ResetCredit, Window
+from quotacanvas.notifications import plan
 
 NOW = datetime(2026, 10, 25, 9, 0, 0, tzinfo=timezone.utc)
 LAST_GOOD = "last-good.json"
@@ -193,6 +196,97 @@ def test_fetch_records_only_main_windows(tmp_path, monkeypatch):
     # last-good.json には内訳も残る (失敗中の描画で塗り分けに使う)
     assert [w.key for w in poller.last_good["grok"].windows] == \
         ["weekly", "weekly_build"]
+
+
+def test_failure_since_is_stable_in_run_and_after_restart(tmp_path, monkeypatch):
+    state = {"mode": "fail"}
+
+    def behavior(pid, now):
+        if state["mode"] == "fail":
+            return _usage(pid, error="HTTP 401", fetched_at=now)
+        return _usage(pid, [_win(pid, "weekly")], fetched_at=now)
+
+    FakeFetch(monkeypatch, behavior)
+    status_path = tmp_path / "status.json"
+    poller = _poller(tmp_path, enabled={"claude"}, status_path=status_path)
+    first = poller.fetch(NOW)[0]
+    second = poller.fetch(NOW + timedelta(minutes=1))[0]
+    assert first.failed_at == NOW
+    assert second.failed_at == NOW  # 同じ run 内では retry で失敗開始が進まない
+    assert second.last_attempt_at == NOW + timedelta(minutes=1)  # 試行時刻は進む
+
+    status_path.write_text(json.dumps({"provider_fetches": {"claude": {
+        "error": "HTTP 401", "stale_error": None,
+        "error_kind": "relogin", "failed_at": NOW.isoformat(),
+    }}}), encoding="utf-8")
+    restarted = _poller(tmp_path, enabled={"claude"}, status_path=status_path)
+    third = restarted.fetch(NOW + timedelta(minutes=2))[0]
+    assert third.failed_at == NOW  # エンジン再起動でも同じ失敗として引き継ぐ
+
+    state["mode"] = "ok"
+    recovered = restarted.fetch(NOW + timedelta(minutes=3))[0]
+    assert recovered.error is None
+    state["mode"] = "fail"
+    refailed = restarted.fetch(NOW + timedelta(minutes=4))[0]
+    assert refailed.failed_at == NOW + timedelta(minutes=4)  # 成功後の再発は別の失敗
+
+
+def test_auto_refresh_waits_for_continuous_refresh_failure_across_restart(tmp_path, monkeypatch):
+    refresh_at = NOW + timedelta(minutes=20)
+    retry_at = refresh_at + timedelta(minutes=15)
+
+    def behavior(pid, now):
+        reason = "HTTP 503" if now < refresh_at else t("providers.token_expired_refreshing")
+        return replace(_usage(pid, error=reason, fetched_at=now), error_kind="transient")
+
+    FakeFetch(monkeypatch, behavior)
+    status_path = tmp_path / "status.json"
+    poller = _poller(tmp_path, enabled={"claude"}, status_path=status_path)
+    poller.fetch(NOW)
+    refreshing = poller.fetch(refresh_at)
+    assert refreshing[0].failed_at == NOW
+    assert refreshing[0].auto_refresh_started_at == refresh_at
+    before = status.build_status(Config(), [], refreshing, refresh_at)
+    status.write_status(before, status_path)
+    assert plan(None, before, refresh_at, set()) == []
+
+    restarted = _poller(tmp_path, enabled={"claude"}, status_path=status_path)
+    due = status.build_status(Config(), [], restarted.fetch(retry_at), retry_at)
+    assert [candidate["kind"] for candidate in plan(before, due, retry_at, set())] == ["relogin"]
+
+
+def test_failure_since_survives_restart_during_429_backoff(tmp_path, monkeypatch):
+    from quotacanvas import cli
+
+    monkeypatch.setattr(cli, "datetime", _FrozenDatetime)
+    state = {"mode": "ok"}
+
+    def behavior(pid, now):
+        if state["mode"] == "ok":
+            return _usage(pid, [_win(pid, "weekly")], fetched_at=now)
+        return _usage(pid, error="HTTP 429", fetched_at=now, retry_after=300)
+
+    fake = FakeFetch(monkeypatch, behavior)
+    status_path = tmp_path / "status.json"
+    poller = _poller(tmp_path, enabled={"claude"}, status_path=status_path)
+    poller.fetch(NOW - timedelta(minutes=10))  # last_good を作る
+    state["mode"] = "fail"
+    first = poller.fetch(NOW)[0]
+    deferred = poller.fetch(NOW + timedelta(minutes=1))[0]
+    assert first.failed_at == NOW
+    assert deferred.failed_at == NOW
+
+    status_path.write_text(json.dumps({"provider_fetches": {"claude": {
+        "error": None, "stale_error": "HTTP 429", "error_kind": "transient",
+        "failed_at": NOW.isoformat(), "last_attempt_at": NOW.isoformat(),
+    }}}), encoding="utf-8")
+    restarted = _poller(tmp_path, enabled={"claude"}, status_path=status_path)
+    fake.calls.clear()
+    after_restart = restarted.fetch(NOW + timedelta(minutes=2))[0]
+    assert fake.times_called("claude") == 0
+    assert after_restart.stale_error == "HTTP 429"
+    assert after_restart.failed_at == NOW  # バックオフ中でも失敗開始を巻き戻さない
+    assert after_restart.last_attempt_at == NOW  # 取得をスキップした時刻は試行として記録しない
 
 
 # ------------------------------------------------------ (B) 429 バックオフ

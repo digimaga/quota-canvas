@@ -116,7 +116,11 @@ def _key_from_auth_file() -> Optional[str]:
 
 def locate_commandcode_key() -> Tuple[str, str]:
     """(API key, 取得元の説明)。どこにも無ければ CredentialError。"""
-    stored = keychain.read("commandcode")
+    keychain_error = None
+    try:
+        stored = keychain.read_available("commandcode")
+    except keychain.KeychainError as exc:
+        stored, keychain_error = None, exc
     if stored:
         return stored, t("providers.detect.keychain", provider="commandcode")
     env = os.environ.get("COMMANDCODE_API_KEY")
@@ -125,6 +129,8 @@ def locate_commandcode_key() -> Tuple[str, str]:
     key = _key_from_auth_file()
     if key:
         return key, t("providers.detect.commandcode_auth")
+    if keychain_error is not None:
+        raise CredentialError(str(keychain_error))
     raise CredentialError(t("providers.commandcode_login_required"))
 
 

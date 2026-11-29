@@ -4,9 +4,19 @@ struct NotificationCandidate: Decodable {
     let key: String
     let kind: String
     let card: StatusCard?
+    let provider: String?
     let name: String?
     let expiresAt: String?
-    enum CodingKeys: String, CodingKey { case key, kind, card, name; case expiresAt = "expires_at" }
+    let windowLabel: String?
+    let projectedLeftover: Double?
+    let resetsAt: String?
+    enum CodingKeys: String, CodingKey {
+        case key, kind, card, provider, name
+        case expiresAt = "expires_at"
+        case windowLabel = "window_label"
+        case projectedLeftover = "projected_leftover"
+        case resetsAt = "resets_at"
+    }
 }
 
 /// Display-only conversion. Candidate selection lives in the Python engine.
@@ -29,6 +39,21 @@ enum NotificationPresentation {
             let rel = relativeText(date, now: now)
             return Planned(key: candidate.key, title: String(localized: "リセット権の期限"),
                            body: String(localized: "\(name) のリセット権が \(rel) に失効します"))
+        case "relogin":
+            let service = candidate.name ?? candidate.provider ?? "QuotaCanvas"
+            return Planned(key: candidate.key, title: service,
+                           body: String(localized: "認証が切れています。再度ログインしてください"))
+        case "leftover":
+            guard let label = candidate.windowLabel, let raw = candidate.resetsAt,
+                  let reset = ISO8601Support.parse(raw), let leftover = candidate.projectedLeftover,
+                  (0...100).contains(leftover) else {
+                throw EngineError(message: "Invalid leftover candidate")
+            }
+            let service = candidate.name ?? candidate.provider ?? "QuotaCanvas"
+            let percent = percentText(leftover)
+            let rel = relativeText(reset, now: now)
+            return Planned(key: candidate.key, title: service,
+                           body: String(localized: "\(label) はリセット前に約 \(percent) 余る見込みです（リセット \(rel)）"))
         default:
             throw EngineError(message: "Unknown notification candidate: \(candidate.kind)")
         }
@@ -61,6 +86,14 @@ enum NotificationPresentation {
 
     private static func burstBody(_ card: StatusCard, at burst: Date, now: Date) -> String {
         String(localized: "直近のペースが速いので \(relativeText(burst, now: now)) に尽きる見込み")
+    }
+
+    private static func percentText(_ value: Double) -> String {
+        let rounded = (value * 10).rounded() / 10
+        if rounded == rounded.rounded() {
+            return "\(Int(rounded))%"
+        }
+        return String(format: "%.1f%%", rounded)
     }
 
     private static func relativeText(_ date: Date, now: Date) -> String {

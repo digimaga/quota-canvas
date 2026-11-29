@@ -315,3 +315,15 @@ enabled = true
 #   deepseek = ["local:myserver"]
 # 起動直前のチェックは `quota-canvas routing local-check <名前>`
 # （空き/満杯は exit 0、待ちあり・届かないは exit 3）。
+
+[notifications]
+# macOS notification categories. All default to true.
+# relogin reports expired sign-in; leftover reports long windows expected
+# to leave at least leftover_min_percent unused within 24 hours of reset.
+# status = true
+# reset = true
+# burst = true
+# credit = true
+# relogin = true
+# leftover = true
+# leftover_min_percent = 20.0

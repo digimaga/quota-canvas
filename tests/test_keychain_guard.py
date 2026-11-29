@@ -17,7 +17,7 @@ import types
 
 import pytest
 
-from quotacanvas import keychain
+from quotacanvas import keychain, providers
 from quotacanvas.i18n import t
 from quotacanvas.platform_support import security
 from quotacanvas.providers import CredentialError, claude, gemini, glm, opencode
@@ -285,8 +285,7 @@ def test_gemini_antigravity_entry_does_not_launch_security_while_disabled(
     with pytest.raises(CredentialError) as exc:
         gemini._read_entry()
 
-    # Keychain だけが頼りの経路は、これまでどおり認証情報なしに見える
-    assert str(exc.value) == t("providers.no_credentials")
+    assert str(exc.value) == t("providers.keychain_unavailable")
     assert stub.calls == []
 
 
@@ -338,6 +337,10 @@ def test_same_provider_failure_uses_env_fallback(monkeypatch, clock):
     assert key == "dummy-zai-key"
     assert source == t("providers.detect.glm_env")
     assert len(stub.calls) == 1  # 冷却中の項目は起動しない
+    monkeypatch.delenv("ZAI_API_KEY")
+    usage, = providers.fetch_all(enabled={"glm"})
+    assert usage.error_kind == "transient"
+    assert len(stub.calls) == 1
 
 
 def test_disable_switch_falls_back_to_env_key(monkeypatch, clock):

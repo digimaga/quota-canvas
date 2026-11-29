@@ -116,14 +116,14 @@ def clock(monkeypatch):
 
 @pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on", " 1 "])
 def test_disable_switch_never_calls_security(monkeypatch, clock, value):
-    """停止スイッチ中は security を 1 回も起動せず、認証情報なしで失敗する。"""
+    """停止スイッチ中は security を 1 回も起動せず、読み取り不可として失敗する。"""
     monkeypatch.setenv(claude.KEYCHAIN_DISABLE_ENV, value)
     stub = SecurityStub(monkeypatch, payload())
 
     with pytest.raises(claude.CredentialError) as exc:
         claude.read_claude_credentials()
 
-    assert str(exc.value) == t("providers.no_credentials")
+    assert str(exc.value) == t("providers.keychain_unavailable")
     assert stub.calls == []
     assert security.blocked_kind(claude.KEYCHAIN_ITEM) is None  # 失敗の冷却にも入らない
 
@@ -135,7 +135,7 @@ def test_disable_switch_makes_detect_undetected(monkeypatch, clock):
     detection = claude.detect()
 
     assert detection.detected is False
-    assert detection.error == t("providers.no_credentials")
+    assert detection.error == t("providers.keychain_unavailable")
     assert stub.calls == []
 
 
@@ -149,7 +149,7 @@ def test_disable_switch_fails_fetch_without_network(monkeypatch, clock):
     with pytest.raises(claude.CredentialError) as exc:
         claude.fetch(NOW)
 
-    assert str(exc.value) == t("providers.no_credentials")
+    assert str(exc.value) == t("providers.keychain_unavailable")
     assert stub.calls == []
 
 
@@ -233,7 +233,7 @@ def test_security_unavailable_cools_down(monkeypatch, clock):
 
     with pytest.raises(claude.CredentialError) as again:
         claude.read_claude_credentials()
-    assert str(again.value) == t("providers.security_unavailable")
+    assert str(again.value) == t("providers.keychain_unavailable")
     assert len(stub.calls) == 1  # 冷却中は起動しない
 
 
@@ -245,12 +245,12 @@ def test_denied_or_failed_read_cools_down(monkeypatch, clock, returncode):
 
     with pytest.raises(claude.CredentialError) as exc:
         claude.read_claude_credentials()
-    assert str(exc.value) == t("providers.no_credentials")
+    assert str(exc.value) == t("providers.keychain_unavailable")
     assert security.blocked_kind(claude.KEYCHAIN_ITEM) == "failed"
 
     with pytest.raises(claude.CredentialError) as again:
         claude.read_claude_credentials()
-    assert str(again.value) == t("providers.no_credentials")
+    assert str(again.value) == t("providers.keychain_unavailable")
     assert len(stub.calls) == 1
 
 

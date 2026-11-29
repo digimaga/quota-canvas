@@ -187,7 +187,7 @@ def test_key_order_keychain_env_file(monkeypatch, tmp_path):
     assert key == "env-key" and "COMMANDCODE_API_KEY" in source
 
     from quotacanvas import keychain
-    monkeypatch.setattr(keychain, "read",
+    monkeypatch.setattr(keychain, "read_available",
                         lambda provider: "kc-key" if provider == "commandcode" else None)
     assert commandcode.locate_commandcode_key()[0] == "kc-key"
 

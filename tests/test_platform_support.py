@@ -411,6 +411,10 @@ def test_security_unavailable_and_timeout_remain_distinct(monkeypatch, mocked_ke
     monkeypatch.setattr(security.subprocess, "run", fail)
     with pytest.raises(keychain.KeychainError):
         keychain.read("glm")
+    with pytest.raises(claude.CredentialError) as cooling:
+        claude.read_claude_credentials()
+    assert str(cooling.value) == i18n.t("providers.keychain_unavailable")
+    security.note_success()
     with pytest.raises(claude.CredentialError, match="security"):
         claude.read_claude_credentials()
     def timeout(*args, **kwargs):

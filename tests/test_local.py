@@ -54,8 +54,8 @@ from quotacanvas.render import PanelSpec, render
 NOW = datetime(2026, 10, 31, 9, 0, 0, tzinfo=timezone.utc)
 LOCAL_KEY = "local:test-server"
 # autouse フィクスチャ (_no_real_local_keychain) が差し替える前の本物。
-# 実キーチェーンを使わせずに本物の read を通すテストで使う。
-_REAL_KEYCHAIN_READ = keychain.read
+# 実キーチェーンを使わせずに本物の read_available を通すテストで使う。
+_REAL_KEYCHAIN_READ_AVAILABLE = keychain.read_available
 
 TENSORFOLD_METRICS = """\
 # HELP tensorfold:num_requests_running requests being processed
@@ -72,8 +72,8 @@ def _no_real_local_keychain(monkeypatch):
     local: アカウントには明らかなダミーを返し、ほかは既定の動作に任せる。"""
     from quotacanvas import keychain
 
-    prev = keychain.read
-    monkeypatch.setattr(keychain, "read",
+    prev = keychain.read_available
+    monkeypatch.setattr(keychain, "read_available",
                         lambda account: "test-dummy-key"
                         if account.startswith("local:") else prev(account))
     monkeypatch.delenv("TEST_SERVER_API_KEY", raising=False)
@@ -273,7 +273,7 @@ def test_fetch_one_label_is_used_as_display_name(monkeypatch):
 def test_fetch_one_sends_key_from_keychain_in_both_headers(monkeypatch):
     """キーチェーンのキーを x-api-key / Authorization の両方のヘッダーで送る。
 
-    読み出しは本物の keychain.read を通し、security コマンドの起動だけを
+    読み出しは本物の keychain.read_available を通し、security コマンドの起動だけを
     差し替えて (実キーチェーンには触れない)、service "quota-canvas" /
     account "local:<名前>" が渡ることを固定する。"""
     import subprocess
@@ -286,7 +286,7 @@ def test_fetch_one_sends_key_from_keychain_in_both_headers(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="test-dummy-key\n")
 
     monkeypatch.setattr(subprocess, "run", fake_security_run)
-    monkeypatch.setattr(keychain, "read", _REAL_KEYCHAIN_READ)
+    monkeypatch.setattr(keychain, "read_available", _REAL_KEYCHAIN_READ_AVAILABLE)
     calls = _fake_http(monkeypatch, body=TENSORFOLD_METRICS)
     fetch_one("test-server", entry(), NOW)
     headers = calls[0]["headers"]
@@ -303,7 +303,7 @@ def test_fetch_one_sends_key_from_keychain_in_both_headers(monkeypatch):
 def test_fetch_one_env_var_key_when_keychain_empty(monkeypatch):
     from quotacanvas import keychain
 
-    monkeypatch.setattr(keychain, "read", lambda account: None)
+    monkeypatch.setattr(keychain, "read_available", lambda account: None)
     monkeypatch.setenv("TEST_SERVER_API_KEY", "env-dummy-key")
     calls = _fake_http(monkeypatch, body=TENSORFOLD_METRICS)
     fetch_one("test-server", entry(api_key_env="TEST_SERVER_API_KEY"), NOW)
@@ -313,7 +313,7 @@ def test_fetch_one_env_var_key_when_keychain_empty(monkeypatch):
 def test_fetch_one_sends_no_key_headers_without_key(monkeypatch):
     from quotacanvas import keychain
 
-    monkeypatch.setattr(keychain, "read", lambda account: None)
+    monkeypatch.setattr(keychain, "read_available", lambda account: None)
     calls = _fake_http(monkeypatch, body=TENSORFOLD_METRICS)
     fetch_one("test-server", entry(), NOW)
     assert "x-api-key" not in calls[0]["headers"]
@@ -326,6 +326,32 @@ def test_fetch_one_http_error_is_short_reason(monkeypatch):
     usage = fetch_one("test-server", entry(), NOW)
     assert usage.error == "HTTP 401"
     assert usage.slots is None
+
+
+def test_fetch_one_unauthenticated_401_is_unconfigured(monkeypatch):
+    from quotacanvas import keychain
+
+    monkeypatch.setattr(keychain, "read_available", lambda account: None)
+    _fake_http(monkeypatch, error=urllib.error.HTTPError(
+        "url", 401, "Unauthorized", hdrs=None, fp=io.BytesIO(b"secret-body")))
+    usage = fetch_one("test-server", entry(), NOW)
+    assert usage.error == "API キーが未設定"
+    assert usage.error_kind == "unconfigured"
+
+
+def test_fetch_one_keychain_unavailable_401_is_transient(monkeypatch):
+    from quotacanvas import keychain
+    from quotacanvas.i18n import t
+
+    def unavailable(account):
+        raise keychain.KeychainError(t("providers.keychain_unavailable"))
+
+    monkeypatch.setattr(keychain, "read_available", unavailable)
+    _fake_http(monkeypatch, error=urllib.error.HTTPError(
+        "url", 401, "Unauthorized", hdrs=None, fp=io.BytesIO(b"secret-body")))
+    usage = fetch_one("test-server", entry(), NOW)
+    assert usage.error == t("providers.keychain_unavailable")
+    assert usage.error_kind == "transient"
 
 
 def test_fetch_one_network_error_is_short_reason(monkeypatch):
@@ -482,7 +508,7 @@ def test_fetch_one_keychain_error_falls_back_to_env(monkeypatch):
     def broken_read(account):
         raise keychain.KeychainError("keychain locked")
 
-    monkeypatch.setattr(keychain, "read", broken_read)
+    monkeypatch.setattr(keychain, "read_available", broken_read)
     monkeypatch.setenv("TEST_SERVER_API_KEY", "env-dummy-key")
     calls = _fake_http(monkeypatch, body=TENSORFOLD_METRICS)
     usage = fetch_one("test-server", entry(api_key_env="TEST_SERVER_API_KEY"), NOW)
@@ -496,7 +522,7 @@ def test_fetch_one_keychain_error_without_env_sends_no_key(monkeypatch):
     def broken_read(account):
         raise keychain.KeychainError("keychain locked")
 
-    monkeypatch.setattr(keychain, "read", broken_read)
+    monkeypatch.setattr(keychain, "read_available", broken_read)
     calls = _fake_http(monkeypatch, body=TENSORFOLD_METRICS)
     usage = fetch_one("test-server", entry(), NOW)
     assert usage.error is None

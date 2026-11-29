@@ -33,6 +33,7 @@ from .history import History, _parse_iso
 from .hooks import HookRunner
 from .lastgood import LastGood
 from .models import ROUTING_ONLY_WINDOWS, Pace, ProviderUsage
+from .notifications import is_auto_refresh_message
 from . import refresh as refresh_mod
 from .refresh import REFRESH_MIN_GAP, request_refresh, wait_for_wakeup
 from .pacing import compute_pace
@@ -309,7 +310,8 @@ class Poller:
                  last_good_path: Optional[Path] = None, record: bool = True,
                  local: Optional[Dict[str, Any]] = None,
                  backoff_path: Optional[Path] = None,
-                 accounts: Optional[Dict[str, ApiAccount]] = None):
+                 accounts: Optional[Dict[str, ApiAccount]] = None,
+                 status_path: Optional[Path] = None):
         self.history = history
         self.enabled = enabled  # None なら全部、集合ならその provider だけ取得
         self.accounts = dict(accounts or {})
@@ -336,7 +338,65 @@ class Poller:
         self._next_attempt: Dict[str, datetime] = {}
         self._rate_limited: Dict[str, int] = {}
         self._last_429: Dict[str, ProviderUsage] = {}
+        self._failure_since: Dict[str, datetime] = {}
+        self._last_failure_attempt: Dict[str, datetime] = {}
+        self._auto_refresh_since: Dict[str, datetime] = {}
+        self._load_failure_state(status_path)
         self._load_backoff()
+
+    def _load_failure_state(self, status_path: Optional[Path]) -> None:
+        """既存 status.json から継続中の失敗開始時刻を引き継ぐ。
+
+        エンジン再起動で failed_at が進むと、macOS アプリ側では同じ失敗を別の
+        失敗として再通知してしまう。失敗中に書いた直近の status.json だけを見て、
+        成功へ戻ったことが分かる古い値は使わない。
+        """
+        if status_path is None:
+            return
+        try:
+            with status_path.open(encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
+            return
+        fetches = payload.get("provider_fetches") if isinstance(payload, dict) else None
+        if not isinstance(fetches, dict):
+            return
+        for pid, entry in fetches.items():
+            if not isinstance(pid, str) or not isinstance(entry, dict):
+                continue
+            error = entry.get("error") or entry.get("stale_error")
+            if not error:
+                continue
+            started = _parse_iso(entry.get("failed_at"))
+            attempt = _parse_iso(entry.get("last_attempt_at"))
+            last_good = self.last_good.get(pid)
+            if (attempt is not None and last_good is not None
+                    and last_good.fetched_at is not None and last_good.fetched_at > attempt):
+                continue
+            if started is not None:
+                self._failure_since[pid] = started
+            if attempt is not None:
+                self._last_failure_attempt[pid] = attempt
+            refresh_started = _parse_iso(entry.get("auto_refresh_started_at"))
+            if refresh_started is not None and is_auto_refresh_message(error):
+                self._auto_refresh_since[pid] = refresh_started
+
+    def _track_failure(self, usage: ProviderUsage, now: datetime) -> ProviderUsage:
+        pid = usage.provider
+        if not usage.error:
+            self._failure_since.pop(pid, None)
+            self._last_failure_attempt.pop(pid, None)
+            self._auto_refresh_since.pop(pid, None)
+            return usage
+        attempt = usage.fetched_at or now
+        self._last_failure_attempt[pid] = attempt
+        since = self._failure_since.setdefault(pid, attempt)
+        if is_auto_refresh_message(usage.error):
+            self._auto_refresh_since.setdefault(pid, attempt)
+        else:
+            self._auto_refresh_since.pop(pid, None)
+        return replace(usage, failed_at=since, last_attempt_at=attempt,
+                       auto_refresh_started_at=self._auto_refresh_since.get(pid))
 
     # ------------------------------------------------------- 429 backoff
 
@@ -400,16 +460,19 @@ class Poller:
         無ければ直近の 429 エラー。"""
         good = self.last_good.get(pid)
         err = self._last_429.get(pid)
+        since = self._failure_since.get(pid)
+        attempt = self._last_failure_attempt.get(pid)
         if good is not None:
             return replace(good, stale_error="HTTP 429", error_kind="transient",
                            retry_after=err.retry_after if err else None,
-                           failed_at=err.fetched_at if err else None)
+                           failed_at=since, last_attempt_at=attempt)
         if err is not None:
             return err
         entry = self.accounts.get(pid)
         provider = providers.account_provider(entry) if entry else providers.REGISTRY[pid]
         return ProviderUsage(pid, provider.name, [], "HTTP 429",
-                             error_kind="transient")
+                             fetched_at=attempt, error_kind="transient",
+                             failed_at=since, last_attempt_at=attempt)
 
     # -------------------------------------------------------------- fetch
 
@@ -442,6 +505,7 @@ class Poller:
             u = by_pid.get(pid)
             if u is None:
                 continue
+            u = self._track_failure(u, now)
             if u.error:
                 if u.error == "HTTP 429":
                     self._start_backoff(u, now)  # 警告は 1 回だけこちらで出す
@@ -453,7 +517,9 @@ class Poller:
                     # 失敗中も最後の成功データを表示し続ける (経過時間は問わない)。
                     # この周回の失敗情報を添える。保存済みの last_good 本体は成功値のまま。
                     u = replace(prev, stale_error=u.error, error_kind=u.error_kind,
-                                retry_after=u.retry_after, failed_at=u.fetched_at)
+                                retry_after=u.retry_after, failed_at=u.failed_at,
+                                last_attempt_at=u.last_attempt_at,
+                                auto_refresh_started_at=u.auto_refresh_started_at)
             else:
                 self._clear_backoff(pid)
                 self.last_good[u.provider] = u
@@ -483,7 +549,8 @@ class Poller:
         無ければ空)。run ループが他のサービスと別に LOCAL_REFRESH 秒ごとに呼ぶ。"""
         if not self.local:
             return []
-        return providers.local.fetch_all(self.local, now)
+        return [self._track_failure(usage, now)
+                for usage in providers.local.fetch_all(self.local, now)]
 
 
 def _open_screen():
@@ -1043,7 +1110,7 @@ def _unique_config_keys(pairs: List[Tuple[str, Any]]) -> dict:
     return data
 
 
-def _cmd_notifications_plan() -> int:
+def _cmd_notifications_plan(args) -> int:
     from .notifications import plan, _date
     try:
         data = json.loads(sys.stdin.read())
@@ -1057,7 +1124,16 @@ def _cmd_notifications_plan() -> int:
         keys = data.get("notified")
         if now is None or (isinstance(now, (int, float)) and not math.isfinite(now)) or not isinstance(keys, list) or any(not isinstance(k, str) for k in keys):
             raise ValueError("now must be a finite Unix timestamp or ISO 8601 timestamp; notified must be an array of strings")
-        _print_json({"candidates": plan(previous, data["current"], now, set(keys))})
+        settings = data.get("settings")
+        if settings is not None and not isinstance(settings, dict):
+            raise ValueError("settings must be an object when present")
+        if settings is None:
+            try:
+                settings = load_config(args.config).notifications.planner_settings()
+            except ConfigError as exc:
+                print("notifications-plan: invalid config; using defaults: %s" % exc, file=sys.stderr)
+                settings = None
+        _print_json({"candidates": plan(previous, data["current"], now, set(keys), settings)})
         return 0
     except (ValueError, TypeError) as exc:
         return _fail(str(exc))
@@ -1897,7 +1973,8 @@ def main(argv=None) -> int:
     config_flags.add_argument("--apply-json", action="store_true", dest="apply_json",
                               help="merge original/edited JSON into the latest config")
     _add_config_arg(p_config)
-    sub.add_parser("notifications-plan", help="read notification snapshot JSON from stdin")
+    p_notifications = sub.add_parser("notifications-plan", help="read notification snapshot JSON from stdin")
+    _add_config_arg(p_notifications)
     p_detect = sub.add_parser("detect", help=t("cli.help.detect"))
     p_detect.add_argument("--json", action="store_true", help="print the result as JSON")
     p_detect.add_argument("--cached", action="store_true",
@@ -1989,9 +2066,9 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
                         format="%(asctime)s %(levelname)s %(message)s")
 
-    # 設定ファイル不要のコマンドを先に処理する
+    # 常駐エンジンを起動しないコマンドを先に処理する
     if args.command == "notifications-plan":
-        return _cmd_notifications_plan()
+        return _cmd_notifications_plan(args)
     if args.command == "detect":
         return _cmd_detect(args)
     if args.command == "set-key":
@@ -2041,7 +2118,7 @@ def main(argv=None) -> int:
     history = History(args.history, retention_days=cfg.history.retention_days) \
         if args.history else History(retention_days=cfg.history.retention_days)
     poller = Poller(history, enabled=cfg.providers.enabled(), local=cfg.providers.local,
-                    accounts=cfg.providers.accounts)
+                    accounts=cfg.providers.accounts, status_path=STATUS_PATH)
     screen = None if args.no_screen else _open_screen()
     applied_brightness = _apply_brightness(screen, cfg, None)
 

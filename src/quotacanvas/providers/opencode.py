@@ -68,7 +68,11 @@ def _key_from_auth_file() -> Optional[str]:
 
 def locate_opencode_key() -> Tuple[str, str]:
     """(API key, 取得元の説明)。どこにも無ければ CredentialError。"""
-    stored = keychain.read("opencode")
+    keychain_error = None
+    try:
+        stored = keychain.read_available("opencode")
+    except keychain.KeychainError as exc:
+        stored, keychain_error = None, exc
     if stored:
         return stored, t("providers.detect.keychain", provider="opencode")
     env = os.environ.get("OPENCODE_API_KEY")
@@ -77,6 +81,8 @@ def locate_opencode_key() -> Tuple[str, str]:
     key = _key_from_auth_file()
     if key:
         return key, t("providers.detect.opencode_auth")
+    if keychain_error is not None:
+        raise CredentialError(str(keychain_error))
     raise CredentialError(t("providers.api_key_not_set"))
 
 

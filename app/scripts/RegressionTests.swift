@@ -557,6 +557,26 @@ struct RegressionTests {
         let changes = try await client.notificationCandidates(previous: previous, current: current, now: now, notified: [])
         check(changes.map(\.kind) == ["status", "credit"], "transition candidates through Python CLI")
 
+        let currentWithNewKinds = Data("""
+        {"provider_fetches":{"glm":{"error":"HTTP 401","error_kind":"relogin","name":"GLM"},
+                             "glm@work":{"error":"HTTP 401","error_kind":"relogin"}},
+         "cards":[{"id":"codex:weekly","provider":"codex","label":"週間","name":"Codex"}],
+         "windows":[{"id":"codex:weekly","provider":"codex","length":604800,
+                     "projected_leftover":25,"resets_at":"2026-01-01T12:00:00Z"}]}
+        """.utf8)
+        let newKinds = try await client.notificationCandidates(previous: nil, current: currentWithNewKinds,
+                                                               now: now, notified: [])
+        check(newKinds.map(\.kind) == ["relogin", "leftover"], "new candidates through Python CLI")
+        let reloginPlanned = try NotificationPresentation.format(newKinds[0], now: now)
+        check(reloginPlanned.title == "GLM", "relogin notification uses the service as title")
+        check(reloginPlanned.body == "認証が切れています。再度ログインしてください",
+              "relogin notification body does not include an error string")
+        let leftoverPlanned = try NotificationPresentation.format(newKinds[1], now: now)
+        check(leftoverPlanned.title == "Codex", "leftover notification uses the service as title")
+        check(leftoverPlanned.body.contains("週間") && leftoverPlanned.body.contains("25%")
+              && leftoverPlanned.body.contains("リセット"),
+              "leftover notification body names the window, projected percent and reset")
+
         var keys = Set<String>()
         var isEnabled = false
         var isAuthorized = true

@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .atomic import atomic_write
-from .notifications import plan
+from .config import HOOK_EVENTS
+from .notifications import NOTIFICATION_KINDS, plan
 from .platform_support import process
 from .platform_support.config_lock import config_lock
 from .platform_support.paths import data_dir
@@ -738,9 +739,10 @@ class HookRunner:
                 self._prime_job = None
 
         force_prime = self._prime_needed
-        selected = set(hooks.events)
+        selected = set(hooks.events).intersection(HOOK_EVENTS)
+        settings = {kind: kind in selected for kind in NOTIFICATION_KINDS}
         by_key: Dict[str, PreparedEvent] = {}
-        for candidate in plan(previous, current, now, set()):
+        for candidate in plan(previous, current, now, set(), settings):
             if candidate.get("kind") not in selected:
                 continue
             prepared = prepare_event(candidate)

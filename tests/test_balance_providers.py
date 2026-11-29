@@ -59,7 +59,7 @@ def test_openrouter_missing_limit_and_remaining():
 ])
 def test_detect_and_fetch(monkeypatch, module, env, url, payload):
     monkeypatch.delenv(env, raising=False)
-    monkeypatch.setattr(keychain, "read", lambda provider: None)
+    monkeypatch.setattr(keychain, "read_available", lambda provider: None)
     assert not module.detect().detected
     monkeypatch.setenv(env, " " + DUMMY + " ")
     assert module.detect().detected and env in module.detect().source
@@ -72,7 +72,7 @@ def test_detect_and_fetch(monkeypatch, module, env, url, payload):
     assert calls[0][0] == url and all(c[1]["Authorization"] == "Bearer " + DUMMY for c in calls)
     assert usage.fetched_at == NOW and usage.error is None
     assert usage.balances
-    monkeypatch.setattr(keychain, "read", lambda provider: "sk-test-keychain")
+    monkeypatch.setattr(keychain, "read_available", lambda provider: "sk-test-keychain")
     assert "keychain" in module.detect().source.lower() or "キーチェーン" in module.detect().source
     calls.clear()
     module.fetch(NOW)
@@ -80,7 +80,7 @@ def test_detect_and_fetch(monkeypatch, module, env, url, payload):
 
 
 def test_credits_forbidden_keeps_key_result(monkeypatch, caplog):
-    monkeypatch.setattr(keychain, "read", lambda _: DUMMY)
+    monkeypatch.setattr(keychain, "read_available", lambda _: DUMMY)
     monkeypatch.setattr(openrouter, "_credits_warning_logged", False)
     def get(url, headers):
         if url == openrouter.CREDITS_URL:
@@ -216,7 +216,7 @@ def test_openrouter_monthly_actual_calendar_length(year, month, days):
 
 
 def test_openrouter_credits_transport_failure_logs_once_and_keeps_usage(monkeypatch, caplog):
-    monkeypatch.setattr(keychain, "read", lambda _: DUMMY)
+    monkeypatch.setattr(keychain, "read_available", lambda _: DUMMY)
     monkeypatch.setattr(openrouter, "_credits_warning_logged", False)
     def get(url, headers):
         if url == openrouter.CREDITS_URL:
@@ -232,7 +232,7 @@ def test_openrouter_credits_transport_failure_logs_once_and_keeps_usage(monkeypa
 
 
 def test_openrouter_key_balance_and_credits_are_both_kept(monkeypatch):
-    monkeypatch.setattr(keychain, "read", lambda _: DUMMY)
+    monkeypatch.setattr(keychain, "read_available", lambda _: DUMMY)
     monkeypatch.setattr(openrouter, "http_get_json", lambda url, headers:
                         CREDITS if url == openrouter.CREDITS_URL else {"data": {"limit": None, "usage_monthly": 10}})
     assert openrouter.fetch(NOW).balances == [Balance("USD", 10, "今月の使用"), Balance("USD", 74.75)]

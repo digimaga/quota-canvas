@@ -30,6 +30,7 @@ _DETECTION_SOURCES = {
 
 _FAILURE_HINTS = {
     "relogin": "check credentials or sign in again",
+    "unconfigured": "set credentials or sign in",
     "transient": "temporary failure",
     "parse": "unexpected response format",
     "permanent": "check provider configuration",
@@ -177,12 +178,14 @@ def build_report(cfg: Config, status_path: Path, last_good_path: Path,
     # Custom server names and labels can be hostnames or other private identifiers.
     for number, (name, local) in enumerate(cfg.providers.local.items(), start=1):
         pid = "local:" + name
-        key, source = providers.local.locate_local_key_with_source(name, local.api_key_env)
+        key, source, key_error = providers.local.locate_local_key_with_status(
+            name, local.api_key_env)
         # The server may accept anonymous requests when no key is configured.
-        credentials = bool(key) if key or local.api_key_env else None
+        credentials = bool(key) if key_error is None and (key or local.api_key_env) else None
+        detection_error, _ = public_error(str(key_error)) if key_error else (None, None)
         entries.append({"provider": f"local:{number}", "enabled": local.enabled,
                         "detected": bool(key), "credentials_detected": credentials,
-                        "source": source, "detection_error": None,
+                        "source": source, "detection_error": detection_error,
                         **_fetch_details(latest.get(pid), good.get(pid), backoff.get(pid), now)})
     return {"status": {"updated_at": updated_at, "age_seconds": age, "stale": state == "stale",
                        "reason": reason or None, "paused": status.get("paused") is True},

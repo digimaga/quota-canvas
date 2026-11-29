@@ -77,11 +77,23 @@ def read(account: str, service: str = SERVICE) -> Optional[str]:
     「キーチェーンには無い」として環境変数や CLI の auth ファイルへ進める。
     """
     try:
-        proc = _launch(
-            ["find-generic-password", "-a", account, "-s", service, "-w"],
-            item=_item(account, service), respect_cooldown=True)
+        return _read(account, service)
     except (security.SecurityDisabled, security.SecurityBlocked):
         return None
+
+
+def read_available(account: str, service: str = SERVICE) -> Optional[str]:
+    """Return a saved value and report a disabled or cooling item as unavailable."""
+    try:
+        return _read(account, service)
+    except (security.SecurityDisabled, security.SecurityBlocked):
+        raise KeychainError(t("providers.keychain_unavailable")) from None
+
+
+def _read(account: str, service: str) -> Optional[str]:
+    proc = _launch(
+        ["find-generic-password", "-a", account, "-s", service, "-w"],
+        item=_item(account, service), respect_cooldown=True)
     if proc.returncode == _NOT_FOUND:
         return None
     if proc.returncode != 0:

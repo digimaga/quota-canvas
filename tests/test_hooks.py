@@ -21,7 +21,7 @@ from PIL import Image
 from quotacanvas import cli, providers, refresh
 import quotacanvas.hooks as hooks_mod
 from quotacanvas.atomic import atomic_write
-from quotacanvas.config import ConfigError, config_from_dict, config_to_dict, format_toml, load_config
+from quotacanvas.config import HOOK_EVENTS, ConfigError, config_from_dict, config_to_dict, format_toml, load_config
 from quotacanvas.hooks import HookDispatcher, HookLedger, HookRunner
 from quotacanvas.platform_support.config_lock import config_lock
 from quotacanvas.models import ProviderUsage, Window
@@ -542,6 +542,25 @@ def test_events_filter_sends_only_selected_kinds(tmp_path):
 
     payloads = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
     assert [payload["kind"] for payload in payloads] == ["reset"]  # status は絞り込みで出ない
+
+
+def test_hooks_default_events_exclude_desktop_only_notifications(tmp_path):
+    script = _write_executable(tmp_path / "hook.sh", 'cat >> "$1"\n')
+    out = tmp_path / "payloads.jsonl"
+    cfg, runner = _runner(tmp_path, script, events=HOOK_EVENTS, extra_argv=(out,))
+    before = {"cards": [GO_CARD]}
+    after = {"cards": [OVER_CARD],
+             "provider_fetches": {"codex": {"error": "HTTP 401", "error_kind": "relogin"}},
+             "windows": [dict(GO_CARD, length=86400, projected_leftover=25)]}
+    try:
+        runner.handle_status(cfg, before, before, NOW)
+        assert runner.dispatcher.wait_idle(2.0)
+        runner.handle_status(cfg, before, after, NOW)
+        assert runner.dispatcher.wait_idle(2.0)
+    finally:
+        runner.close()
+    payloads = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert [payload["kind"] for payload in payloads] == ["status"]
 
 
 @pytest.mark.parametrize("change", ["argv", "events"])

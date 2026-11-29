@@ -211,12 +211,12 @@ def real_keychain(monkeypatch):
 
 
 class FakeKeychain:
-    """keychain.read の置き換え。values: 生の値か例外。足りなければ最後を使い回す。"""
+    """keychain.read_available の置き換え。values: 生の値か例外。足りなければ最後を使い回す。"""
 
     def __init__(self, monkeypatch, values):
         self.values = list(values)
         self.calls = 0
-        monkeypatch.setattr(gemini.keychain, "read", self)
+        monkeypatch.setattr(gemini.keychain, "read_available", self)
 
     def __call__(self, account, service=None):
         assert (account, service) == (gemini.KEYCHAIN_ACCOUNT, gemini.KEYCHAIN_SERVICE)

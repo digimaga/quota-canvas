@@ -130,10 +130,10 @@ def set_token_refresh(mode: str) -> None:
 def _read_entry(now: Optional[datetime] = None) -> Tuple[str, Optional[datetime]]:
     """(access token, expiry) from the keychain item gemini/antigravity.
 
-    項目が無い・読めない・形が違うときは CredentialError。
+    項目が無い・形が違うときは CredentialError。Keychain を一時的に読めないときも CredentialError だが、文言は未ログインと区別する。
     """
     try:
-        raw = keychain.read(KEYCHAIN_ACCOUNT, service=KEYCHAIN_SERVICE)
+        raw = keychain.read_available(KEYCHAIN_ACCOUNT, service=KEYCHAIN_SERVICE)
     except keychain.KeychainError as exc:
         raise CredentialError(str(exc)) from None
     if raw is None:

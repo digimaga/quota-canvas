@@ -303,7 +303,7 @@ def test_parse_devin_no_windows_and_no_balance_is_error(plan_status):
 # --------------------------------------------------------- key lookup order
 
 def test_keychain_takes_priority(monkeypatch, tmp_path):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: "keychain-dummy")
     _credentials(monkeypatch, tmp_path,
                  'windsurf_api_key = "cli-dummy"\n'
                  'api_server_url = "https://api.devin.ai"\n')
@@ -317,7 +317,7 @@ def test_keychain_takes_priority(monkeypatch, tmp_path):
 
 
 def test_cli_credentials_are_used_when_keychain_is_empty(monkeypatch, tmp_path):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
     _credentials(monkeypatch, tmp_path,
                  'windsurf_api_key = "cli-dummy"\n'
                  'api_server_url = "https://api.devin.ai/v1?x=1"\n')
@@ -344,7 +344,7 @@ def test_cli_credentials_are_used_when_keychain_is_empty(monkeypatch, tmp_path):
     ('api_server_url = "https://api.devin.ai"\n', "https://api.devin.ai"),
 ])
 def test_cli_server_url(monkeypatch, tmp_path, server_line, expected_server):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
     _credentials(monkeypatch, tmp_path,
                  'windsurf_api_key = "cli-dummy"\n' + server_line)
     _state_db(monkeypatch, tmp_path, [])
@@ -354,7 +354,7 @@ def test_cli_server_url(monkeypatch, tmp_path, server_line, expected_server):
 
 
 def test_desktop_state_db_is_used_as_last_resort(monkeypatch, tmp_path):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
     _credentials(monkeypatch, tmp_path, "")  # 空の TOML
     _state_db(monkeypatch, tmp_path,
               [("windsurfAuthStatus", json.dumps({"apiKey": "desktop-dummy"}))])
@@ -367,7 +367,7 @@ def test_desktop_state_db_is_used_as_last_resort(monkeypatch, tmp_path):
 
 def test_desktop_state_db_blob_value(monkeypatch, tmp_path):
     # VS Code の state.vscdb は value を BLOB で保存することがある
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
     _credentials(monkeypatch, tmp_path, "")
     _state_db(monkeypatch, tmp_path,
               [("windsurfAuthStatus",
@@ -379,7 +379,7 @@ def test_desktop_state_db_blob_value(monkeypatch, tmp_path):
 
 
 def test_desktop_state_db_without_api_key_falls_through(monkeypatch, tmp_path):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
     _credentials(monkeypatch, tmp_path, "")
     _state_db(monkeypatch, tmp_path,
               [("windsurfAuthStatus", json.dumps({"other": "x"}))])
@@ -395,7 +395,7 @@ def test_desktop_state_db_without_api_key_falls_through(monkeypatch, tmp_path):
     {"windsurf_api_key": 42},
 ])
 def test_cli_credentials_without_usable_key_fall_through(monkeypatch, tmp_path, payload):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
     _credentials(monkeypatch, tmp_path,
                  "".join('%s = "%s"\n' % (k, v) if isinstance(v, str) else ""
                          for k, v in payload.items()) or "")
@@ -406,7 +406,7 @@ def test_cli_credentials_without_usable_key_fall_through(monkeypatch, tmp_path, 
 
 
 def test_missing_or_broken_credentials_are_error(monkeypatch, tmp_path):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
 
     monkeypatch.setattr(devin, "_credentials_file",
                         lambda: tmp_path / "missing.toml")
@@ -431,7 +431,7 @@ def test_missing_or_broken_credentials_are_error(monkeypatch, tmp_path):
 # ------------------------------------------------------------- detection
 
 def test_detect_uses_keychain_without_network(monkeypatch):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: "keychain-dummy")
 
     def no_network(*args, **kwargs):
         raise AssertionError("detect must not make a request")
@@ -445,7 +445,7 @@ def test_detect_uses_keychain_without_network(monkeypatch):
 
 
 def test_detect_reports_missing_key_without_network(monkeypatch, tmp_path):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
     monkeypatch.setattr(devin, "_credentials_file",
                         lambda: tmp_path / "missing.toml")
     monkeypatch.setattr(devin, "_desktop_state_db",
@@ -464,7 +464,7 @@ def test_detect_reports_missing_key_without_network(monkeypatch, tmp_path):
 # ------------------------------------------------------------------ fetch
 
 def test_fetch_posts_status_request(monkeypatch):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: "keychain-dummy")
     captured = {}
 
     def fake_http(url, headers, body, timeout=providers.TIMEOUT):
@@ -497,7 +497,7 @@ def test_fetch_posts_status_request(monkeypatch):
 
 
 def test_fetch_uses_cli_server_url(monkeypatch, tmp_path):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: None)
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: None)
     _credentials(monkeypatch, tmp_path,
                  'windsurf_api_key = "cli-dummy"\n'
                  'api_server_url = "https://api.devin.ai/v1?x=1"\n')
@@ -516,7 +516,7 @@ def test_fetch_uses_cli_server_url(monkeypatch, tmp_path):
 
 
 def test_fetch_propagates_http_errors(monkeypatch):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: "keychain-dummy")
 
     def unauthorized(url, headers, body, timeout=providers.TIMEOUT):
         raise urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
@@ -592,7 +592,7 @@ def test_free_limit_window_missing_file_or_past_is_zero(monkeypatch, tmp_path):
 
 
 def test_fetch_always_adds_free_window(monkeypatch, tmp_path):
-    monkeypatch.setattr(devin.keychain, "read", lambda account: "keychain-dummy")
+    monkeypatch.setattr(devin.keychain, "read_available", lambda account: "keychain-dummy")
     monkeypatch.setattr(devin, "http_post_json",
                         lambda url, headers, body, timeout=providers.TIMEOUT: STATUS)
     usage = devin.fetch(FREE_NOW)
