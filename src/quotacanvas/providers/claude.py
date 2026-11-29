@@ -2,11 +2,18 @@
 
 トークンの更新は Claude Code CLI に任せる (自分で OAuth refresh はしない):
 - providers.claude.token_refresh = "cli": 期限切れ間近か HTTP 401/403 のとき
-  `claude -p` を軽く 1 回バックグラウンドで実行し、CLI 自身にキーチェーンへ
-  書き戻させる。`run` のあいだだけ有効で、30 分に 1 回まで (ただし exit 0 でも
-  expiresAt が進まなかったときは 5 分後に再試行し、それが 3 回続いたら 30 分に
-  戻す)。成功したら run ループに反映要求を出して取り直させる。fetch は
-  ブロックしない。
+  `claude` の対話画面を PTY で短時間だけ開いて `/status` を送り (モデルは呼ばず
+  利用枠を使わない)、CLI 自身にキーチェーンへ書き戻させる。画面は _pty_screen で
+  再現し、Enter は直前に出力を読み切ってから、打った文字だけの入力欄が 1 行だけ
+  桁位置も確かに見えるときだけ送る (制御列や UTF-8 の読みかけがある・画面のどこかに
+  "❯ 1. Yes" のような選択肢があるときは送らない)。PTY を使えない・対話画面が確認 (ワーク
+  スペース信頼など) を求める・未対応の端末制御が出た・入力欄を確認できないときは、
+  許可は与えずに閉じて更新失敗にする (`claude -p` には切り替えない。ただし /status を打ったあとで
+  expiresAt が進んでいれば成功)。`run` のあいだだけ有効で、
+  30 分に 1 回まで (ただし正常に終わっても expiresAt が進まなかったときは 5 分後に
+  再試行し、それが 3 回続いたら 30 分に戻す)。成功したら run ループに反映要求を
+  出して取り直させる。fetch はブロックしない。
+- "exec": 従来どおり `claude -p` を軽く 1 回実行する (利用枠をわずかに使う)。
 - "off": CLI は呼ばない。401/403 は「claude を一度起動してください」のエラー。
 - 未設定 (None): run 以外 (once / detect など)。CLI は起動せず "off" と同じ。
 """
@@ -14,28 +21,33 @@
 from __future__ import annotations
 
 import atexit
+import fcntl
 import json
 import logging
 import os
 import re
+import select
 import shutil
+import stat
+import struct
 import subprocess
+import termios
 import threading
 import time
 import unicodedata
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from shutil import rmtree
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..platform_support import process, security
-from ..platform_support.process import kill_group as _kill_process_group
 from ..i18n import t
-from ..models import ProviderUsage, Window
+from ..models import Balance, ProviderUsage, ResetCredit, Window
 from ._base import (
     TIMEOUT, USER_AGENT, CredentialError, Detection, Provider,
     _from_epoch_millis, _parse_iso, finite_number, http_get_json,
 )
+from . import _pty_screen
 
 log = logging.getLogger("quotacanvas.claude")
 
@@ -47,21 +59,62 @@ CLI_RETRY_SOON = 5 * 60.0          # exit 0 でも expiresAt が進まなかっ�
 CLI_RETRY_SOON_MAX = 3             # 5 分での再試行が続いてよい回数。超えたら 30 分あける
 EXPIRY_MARGIN = timedelta(minutes=5)  # これより先に切れるなら先回りで更新する
 
-TOKEN_REFRESH_MODES = ("cli", "off")  # providers.claude.token_refresh の値
+TOKEN_REFRESH_MODES = ("cli", "off", "exec")  # providers.claude.token_refresh の値
+_REFRESH_ENABLED = ("cli", "exec")             # CLI を起動してよいモード
+
+# /status の PTY セッション (秒はすべて monotonic)
+STATUS_TIMEOUT = 30.0              # セッション全体の上限
+STATUS_STARTUP_QUIET = 1.5         # 起動後、入力欄が出て出力がこれだけ止まったら入力してよい
+STATUS_INPUT_QUIET = 0.5           # 入力 1 回ごとの画面の落ち着き待ち
+STATUS_QUIET = 3.0                 # /status の出力がこれだけ止まったら終了する
+STATUS_MIN_HOLD = 5.0              # /status 送信後、認証処理のために最低限開いておく時間
+STATUS_EXIT_GRACE = 5.0            # /exit を送ってから強制終了するまで
+STATUS_EXIT_CHECK = 0.5            # 出力が無いとき代表の終了を ps で確かめる間隔
+STATUS_MAX_OUTPUT = 1024 * 1024    # 読み取る出力の上限 (バイト)
+STATUS_ROWS, STATUS_COLS = 50, 160  # PTY の画面サイズ
+_ENTER_CHECKS = 3                  # Enter 直前に新しい出力が届いていたとき、待ち直す回数の上限
+_STATUS_DIR_NAME = "claude-status"  # /status 用の固定の空ディレクトリ名
+
+_TOUCH_OK = "ok"
+_TOUCH_FAILED = "failed"
+_TOUCH_BLOCKED = "blocked"  # /status を打ったあとで先へ進めなくなった
+
+# 対話画面が人の確認を求めている目印 (空白と制御文字を除いて小文字にした画面と比べる)
+_DIALOG_NEEDLES = (
+    "trustthefilesinthisfolder", "quicksafetycheck", "readytocodehere",
+    "itrustthisfolder", "projectyoucreatedoroneyoutrust", "pressentertocontinue",
+    "entertoconfirm", "selectloginmethod", "choosethetextstyle",
+)
+_ANSI_ESCAPE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)", re.DOTALL)
+_INPUT_PREFIX = r"^\s*(?:[│┃|]\s*)?[>❯]"  # 入力欄の行頭 (枠線は任意)
+# 空欄や案内文の入った入力欄。"❯ 1. Yes" のような番号付きの選択肢は含めない
+_PROMPT_LINE = re.compile(_INPUT_PREFIX + r"(?!\s*\d+\.)(?:\s|$)")
+# 選択肢にカーソルが当たっている行 ("❯ 1. Yes")。画面のどこかにあれば Enter で選んでしまう
+_CHOICE_LINE = re.compile(_INPUT_PREFIX + r"\s*\d+[.)](?:\s|$)")
 
 # claude 実行ファイルのフォールバック候補 (which("claude") で見つからないとき)。
 # LaunchAgent は PATH が最小限なため ~ 配下も明示する。
 _CLAUDE_FALLBACKS = process.CLAUDE_PATHS
 
 _refresh_mode: Optional[str] = None        # None = 未設定 (run 以外は触らない)
-_cooldown_until: Optional[float] = None    # 次に claude -p を起動してよい monotonic 時刻
+_cooldown_until: Optional[float] = None    # 次に claude を起動してよい monotonic 時刻
 _last_not_found: Optional[float] = None    # 最後に「CLI が見つからない」警告を出した時刻
 _last_expiry: Optional[datetime] = None    # 最後にキーチェーンを読んだときの expiresAt
 _soon_retries = 0                          # 続けて 5 分再試行にした回数
 _refresh_lock = threading.Lock()           # 同時に走る更新スレッドは 1 本まで
 _refresh_thread: Optional[threading.Thread] = None
 _refresh_started_at: Optional[float] = None  # 更新スレッドの開始時刻 (反映要求の待ちに使う)
-_child: Optional[subprocess.Popen] = None    # 起動中の子プロセス (終了時に killpg)
+# exec の子と /status の画面の子。どちらも process.stop_group で停止を確認するまで
+# 手放さない。終了は process.wait_exit / exit_code で見て、回収は process の関数が
+# 「グループに生きた構成員が残っていない」と確かめたときだけ行う (未回収のあいだは
+# pid / pgid が再利用されないので、更新スレッドと off / atexit の停止処理が並んでも、
+# 後から止め直しても他人を巻き込まない)
+_child: Optional[subprocess.Popen] = None
+_status_child: Optional[subprocess.Popen] = None
+# 子の登録 (_track) と off への切り替え (set_token_refresh) を直列にする。持つのは
+# 代入と判定のあいだだけで、子を止める (stop_group) のはロックの外。
+_child_lock = threading.Lock()
 
 
 # ----------------------------------------------------------- credentials
@@ -135,29 +188,90 @@ def read_claude_credentials() -> Tuple[str, Optional[str]]:
 # ------------------------------------------------- refresh via Claude CLI
 
 def set_token_refresh(mode: str) -> None:
-    """トークン自動更新の設定を反映する ("cli" = CLI に更新させる / "off" = しない)。
+    """トークン自動更新の設定を反映する ("cli" = CLI の /status で更新させる /
+    "exec" = `claude -p` で更新させる / "off" = しない)。
 
     "off" への切り替えのとき、走っている claude 子プロセスがいれば kill して
-    更新スレッドの待ちを解く。
+    更新スレッドの待ちを解く。切り替えは子の登録 (_track) と同じロックの中で行う
+    ので、起動したばかりでまだ登録されていない子も取りこぼさない (off より先に
+    登録された子はここで止め、後に登録された子は更新スレッドがすぐ止める)。
     """
     global _refresh_mode
     if mode not in TOKEN_REFRESH_MODES:
         raise ValueError("token_refresh は %s のいずれか" % (TOKEN_REFRESH_MODES,))
-    _refresh_mode = mode
+    with _child_lock:
+        _refresh_mode = mode
     if mode == "off":
-        _kill_running_child()
+        _kill_running_child()  # ロックの外で止める (止めるのに数秒かかりうる)
+
+
+def _track(proc: subprocess.Popen, *, status: bool) -> bool:
+    """起動した子を追跡に登録し、まだ更新を続けてよいか (off でないか) を返す。
+
+    登録と判定は set_token_refresh の切り替えと同じロックの中で行う。False の
+    ときは、呼び出し側が待たずにすぐ止めること (追跡には入っているので、止め
+    られなくても atexit / 次回起動前の止め直しで拾える)。
+    """
+    global _child, _status_child
+    with _child_lock:
+        if status:
+            _status_child = proc
+        else:
+            _child = proc
+        return _refresh_mode in _REFRESH_ENABLED
+
+
+def _forget(proc: subprocess.Popen) -> None:
+    """停止を確かめた子を追跡から外す (別の子に入れ替わっていれば触らない)。"""
+    global _child, _status_child
+    with _child_lock:
+        if _child is proc:
+            _child = None
+        if _status_child is proc:
+            _status_child = None
 
 
 def _kill_running_child() -> None:
-    """起動中 (または前回止められなかった) 子プロセス (claude -p) がいれば killpg する。
+    """起動中 (または前回止められなかった) claude 子プロセスがいれば止める。
 
-    終了を確認できたときだけ _child を手放す。確認できないときは残して、
-    atexit の次の呼び出しや、次回起動前の _stop_previous_child で再試行する。
+    終了を確認できたときだけ手放す。確認できないときは残して、atexit の次の
+    呼び出しや、次回起動前の _stop_previous_child で再試行する。
     """
-    global _child
+    _stop_exec_child()
+    _stop_status_child()
+
+
+def _stop_exec_child() -> bool:
+    """exec の子を、そのプロセスグループに残った孫ごと止める。
+
+    process.stop_group が停止を確かめて回収できたときだけ追跡をやめて True。
+    更新スレッドが wait_exit で終了を待っている最中に off / atexit から呼ばれても、
+    回収は process の関数が _REAP_LOCK の中でだけ行うので pid を取り違えない。
+    """
     proc = _child
-    if proc is not None and proc.poll() is None and _kill_process_group(proc):
-        _child = None
+    if proc is None:
+        return True
+    if not process.stop_group(proc):
+        return False
+    _forget(proc)
+    return True
+
+
+def _stop_status_child() -> bool:
+    """/status の画面の子を、そのプロセスグループに残った孫ごと止める。
+
+    process.stop_group が「代表のゾンビ以外に誰も残っていない」と確かめて回収
+    できたときだけ追跡をやめて True。確かめられなければ (ps を使えないなど)
+    子をゾンビのまま持ち続けて False (pgid が他人に再利用されないので、次回の
+    止め直しも自分のグループにしか届かない)。
+    """
+    proc = _status_child
+    if proc is None:
+        return True
+    if not process.stop_group(proc):
+        return False
+    _forget(proc)
+    return True
 
 
 atexit.register(_kill_running_child)  # 終了時にもみ消し (実行中の claude を残さない)
@@ -169,18 +283,15 @@ def _stop_previous_child() -> bool:
     終了を確認できたら True。生き残っていれば警告を出して False を返すので、
     呼び出し側は新しい子を起動しない (同じ CLI を並走させない)。
     """
-    global _child
-    proc = _child
-    if proc is None:
-        return True
-    if proc.poll() is not None:
-        _child = None
-        return True
-    if _kill_process_group(proc):
-        _child = None
-        return True
+    proc, status = _child, _status_child
+    if _stop_exec_child():
+        if _stop_status_child():
+            return True
+        pid = status.pid if status is not None else None
+    else:
+        pid = proc.pid if proc is not None else None
     log.warning("前回の claude CLI (pid=%s) がまだ終了していない。"
-                "並走させないため今回の更新を見送る", proc.pid)
+                "並走させないため今回の更新を見送る", pid)
     return False
 
 
@@ -198,18 +309,405 @@ def _current_expiry() -> Optional[datetime]:
         return None
 
 
-def _refresh_via_cli() -> bool:
-    """(ブロッキング本体) `claude -p` を起動し、CLI 自身にトークンを更新させる。
+# ------------------------------------------------- /status touch (PTY)
 
-    成功 = exit 0 かつ、キーチェーンを読み直した expiresAt が起動前より進んでいる。
-    クールダウンは「起動できたとき」だけ記録する (見つからない・起動失敗は記録
-    しない。ただし「見つからない」警告は 30 分に 1 回)。30 分のところ、exit 0 でも
-    expiresAt が進まなかったときだけ 5 分にする (CLI は期限前にはまだ更新しない
-    ので、期限切れ後すぐ再試行できるように)。ただし 5 分の再試行が続くときは
-    CLI_RETRY_SOON_MAX 回で 30 分に戻す (ログインが必要な状態で取得のたびに
-    claude -p を起動し続けない)。成功したら回数を数え直す。
+def _screen_text(raw: bytes) -> str:
+    """PTY 出力から端末制御と空白を除いて小文字にする (ダイアログの目印探し用)。"""
+    text = _ANSI_ESCAPE.sub("", raw.decode("utf-8", "replace"))
+    return _squash(text)
+
+
+def _squash(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isprintable() and not ch.isspace())
+
+
+def _input_line(command: str) -> "re.Pattern[str]":
+    """入力欄に command だけが表示されている行。"""
+    return re.compile(_INPUT_PREFIX + r"\s*" + re.escape(command) + r"\s*(?:[│┃|]\s*)?$")
+
+
+class _PtySession:
+    """PTY の親側の読み書き。出力は STATUS_MAX_OUTPUT まで。
+
+    届いた出力はすべて _pty_screen.Screen に流して画面を再現する。代表 (proc) の
+    終了は process.exit_code / wait_exit で見る (どちらもグループに生きた構成員が
+    残っていないと確かめてからしか回収しないので、回収前に pgid は再利用されない)。
     """
-    global _cooldown_until, _child, _last_not_found, _soon_retries
+
+    def __init__(self, fd: int, proc: subprocess.Popen) -> None:
+        self.fd = fd
+        self.proc = proc
+        self.output = bytearray()
+        self.screen = _pty_screen.Screen(STATUS_ROWS, STATUS_COLS)
+        self.deadline = time.monotonic() + STATUS_TIMEOUT
+        self.overflow = False
+        self._raw_text: Tuple[int, str] = (0, "")  # (調べた出力の長さ, _screen_text)
+        self._exit_checked = time.monotonic()  # 最後に代表の終了を ps で確かめた時刻
+
+    def send(self, data: bytes) -> None:
+        try:
+            os.write(self.fd, data)  # 非ブロッキング。子が読まなくても止まらない
+        except OSError:
+            pass  # 子の終了や詰まりは settle の終了確認 / timeout で分かる
+
+    def _take(self, chunk: bytes) -> bool:
+        """届いた出力を記録して画面に流す (問い合わせには答える)。上限を超えたら False。"""
+        self.output.extend(chunk)
+        if len(self.output) > STATUS_MAX_OUTPUT:
+            self.overflow = True
+            return False
+        reply = self.screen.feed(chunk)
+        if reply:
+            self.send(reply)
+        return True
+
+    def raw_text(self) -> str:
+        if self._raw_text[0] != len(self.output):
+            self._raw_text = (len(self.output), _screen_text(bytes(self.output)))
+        return self._raw_text[1]
+
+    def has_dialog(self) -> bool:
+        """確認を求める画面の目印が、これまでの出力か、いまの画面にあるか。"""
+        screen = _squash("".join(text for text, _certain in self.screen.lines()))
+        return any(needle in self.raw_text() or needle in screen
+                   for needle in _DIALOG_NEEDLES)
+
+    def has_choice(self) -> bool:
+        """いまの画面のどこかに、カーソルの当たった選択肢 ("❯ 1. Yes") があるか。"""
+        return any(_CHOICE_LINE.search(text) for text, _certain in self.screen.lines())
+
+    def blocked(self) -> bool:
+        """画面を信用して先へ進めない (未対応の制御が出た・確認や選択を求めている)。"""
+        return (self.screen.unknown is not None or self.has_dialog()
+                or self.has_choice())
+
+    def shows(self, line: "re.Pattern[str]", *, only: bool = False) -> bool:
+        """いまの画面に、桁位置が確かで line に一致する行があるか。only なら一致する行が
+        ちょうど 1 行で、それが確かなときだけ True。"""
+        hits = [certain for text, certain in self.screen.lines() if line.search(text)]
+        return (len(hits) == 1 and hits[0]) if only else any(hits)
+
+    def _read(self, wait: float) -> Optional[bytes]:
+        """届いた出力。まだ無ければ b""、PTY が閉じていれば None。"""
+        if not select.select([self.fd], [], [], wait)[0]:
+            return b""
+        try:
+            return os.read(self.fd, 4096) or None
+        except BlockingIOError:
+            return b""
+        except OSError:  # 子が PTY を閉じた (EIO)
+            return None
+
+    def _drain(self) -> Optional[bool]:
+        """いま届いている出力を待たずに読み切る。新しい出力があれば True、無ければ
+        False、PTY が閉じた・上限を超えたら None。"""
+        fresh = False
+        while True:
+            chunk = self._read(0)
+            if chunk is None:
+                return None
+            if not chunk:
+                return fresh
+            fresh = True
+            if not self._take(chunk):
+                return None
+
+    def _leader_exited(self) -> bool:
+        """代表が終わって回収できたか。ps を起動するので STATUS_EXIT_CHECK 秒に
+        1 回だけ確かめる (残った子孫は wait_exit が止める)。"""
+        now = time.monotonic()
+        if now - self._exit_checked < STATUS_EXIT_CHECK:
+            return False
+        self._exit_checked = now
+        return process.wait_exit(self.proc, 0) is not None
+
+    def _ended(self) -> str:
+        """読めなくなった理由: "overflow" か、PTY が閉じたなら代表の終了を待って
+        "exited" (待ちきれなければ "timeout")。"""
+        if self.overflow:
+            return "overflow"
+        remaining = max(0.0, self.deadline - time.monotonic())
+        return "exited" if process.wait_exit(self.proc, remaining) is not None else "timeout"
+
+    def settle(self, quiet: float, *, min_wait: float = 0.0,
+               ready: Optional[Callable[[], bool]] = None) -> Optional[str]:
+        """出力が quiet 秒止まり、読み切っても新しい出力が無く、ready があれば真に
+        なるまで読む。そうなれば None、そうでなければ "exited" / "timeout" /
+        "overflow"。画面に文字があって止まっているのに ready にならないまま上限に
+        達したら "unready"。"""
+        started = last = time.monotonic()
+        while True:
+            now = time.monotonic()
+            still = now - last >= quiet
+            if now >= self.deadline:
+                if ready is not None and still and self.raw_text():
+                    return "unready"
+                return "timeout"
+            if still and now - started >= min_wait:
+                fresh = self._drain()
+                if fresh is None:
+                    return self._ended()
+                if fresh:  # 止まったと見えたあとに届いていた: 落ち着くまで待ち直す
+                    last = time.monotonic()
+                    continue
+                if ready is None or ready():
+                    return None
+            chunk = self._read(0.05)
+            if chunk:
+                if not self._take(chunk):
+                    return "overflow"
+                last = time.monotonic()
+            elif chunk is None:
+                return self._ended()
+            elif self._leader_exited():
+                return "exited"
+
+    def confirm_enter(self, line: "re.Pattern[str]") -> Optional[bool]:
+        """Enter を送る直前の確認。出力を読み切り、新しい出力が届いていたか、制御列や
+        UTF-8 の 1 文字を読みかけていれば None (落ち着くのを待ち直す)。確認や選択を
+        求める画面でも未対応の制御でもなく、line に一致する行が 1 行だけ確かに見える
+        ときだけ True、それ以外 (PTY が閉じた等) は False。"""
+        fresh = self._drain()
+        if fresh is None:
+            return False
+        if fresh or self.screen.pending:
+            return None
+        return not self.blocked() and self.shows(line, only=True)
+
+
+def _give_up(session: _PtySession, typed: bool) -> str:
+    """Escape だけ送って (Enter で許可しない) 諦める。"""
+    session.send(b"\x1b")
+    if session.screen.unknown is not None:
+        log.warning("claude の対話画面に未対応の端末制御 (%s) が出たため閉じる",
+                    session.screen.unknown)
+    else:
+        log.warning("claude の対話画面が確認を求めたか入力欄を確認できないため閉じる "
+                    "(~/Library/Caches/quota-canvas/%s で claude を一度起動して"
+                    "信頼すると使える)", _STATUS_DIR_NAME)
+    return _TOUCH_BLOCKED if typed else _TOUCH_FAILED
+
+
+def _drive_status(session: _PtySession) -> str:
+    """入力欄を待つ → "/status" を入力 → 表示を確かめて Enter → 落ち着いたら /exit。
+
+    Enter は confirm_enter が通ったとき (読み切った直後の画面で、打った文字だけの
+    入力欄が 1 行だけ確かに見える) だけ送る。確認ダイアログ・未対応の端末制御が
+    出た・入力欄を確認できないときは Escape だけ送る (Enter で許可しない)。モデル
+    への質問は送らない。止めるのが "/status" を打つ前なら _TOUCH_FAILED、打った
+    あとなら _TOUCH_BLOCKED。
+    """
+    status_line, exit_line = _input_line("/status"), _input_line("/exit")
+
+    def ready(line: "re.Pattern[str]", only: bool) -> Callable[[], bool]:
+        # 読みかけ (同期出力の途中を含む) のあいだの画面は、入力欄が見えても使わない
+        return lambda: session.blocked() or (
+            not session.screen.pending and session.shows(line, only=only))
+
+    def enter_ok(line: "re.Pattern[str]") -> bool:
+        for _ in range(_ENTER_CHECKS):
+            ok = session.confirm_enter(line)
+            if ok is not None:
+                return ok
+            if session.settle(STATUS_INPUT_QUIET, ready=ready(line, True)) is not None:
+                return False
+        return False
+
+    steps = (
+        (None, {"quiet": STATUS_STARTUP_QUIET, "ready": ready(_PROMPT_LINE, False)}),
+        (b"/status", {"quiet": STATUS_INPUT_QUIET, "ready": ready(status_line, True)}),
+        (b"\r", {"quiet": STATUS_QUIET, "min_wait": STATUS_MIN_HOLD}),
+        (b"\x1b", {"quiet": STATUS_INPUT_QUIET}),  # /status の画面を閉じる
+    )
+    typed = submitted = False
+    for data, wait in steps:
+        if data == b"\r" and not enter_ok(status_line):
+            return _give_up(session, typed)
+        if data is not None:
+            session.send(data)
+            typed = True
+            submitted = submitted or data == b"\r"
+        state = session.settle(**wait)
+        if state != "overflow" and (state == "unready" or session.blocked()):
+            return _give_up(session, typed)
+        if state == "exited" and submitted and process.exit_code(session.proc) == 0:
+            return _TOUCH_OK
+        if state is not None:
+            log.warning("claude CLI の /status が完了しなかった (%s)", state)
+            return _TOUCH_FAILED
+    session.deadline = time.monotonic() + STATUS_EXIT_GRACE
+    session.send(b"/exit")
+    state = session.settle(STATUS_INPUT_QUIET, ready=ready(exit_line, True))
+    if state is None and enter_ok(exit_line):
+        session.send(b"\r")
+        # 自分で終われるように読み続ける。終わらなければ呼び出し側が強制終了する
+        session.settle(STATUS_EXIT_GRACE)
+    return _TOUCH_OK
+
+
+def _prepare_status_dir(refresh_dir: str) -> str:
+    """/status を開く固定の空ディレクトリ (refresh_dir と同じ非公開の親の下)。
+
+    固定なのは、利用者が一度だけ自分で信頼できるようにするため (こちらからは
+    許可しない)。中身は毎回消し、設定や指示ファイルを読み込ませない。
+    """
+    path = os.path.join(os.path.dirname(refresh_dir), _STATUS_DIR_NAME)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise OSError("unsafe Claude status directory")
+    os.chmod(path, 0o700)
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+    return path
+
+
+def _open_status_pty() -> Tuple[int, int]:
+    """(master, slave)。画面サイズを設定し、master は非ブロッキングにする。"""
+    master, slave = os.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", STATUS_ROWS, STATUS_COLS, 0, 0))
+        os.set_blocking(master, False)
+    except OSError:
+        os.close(master)
+        os.close(slave)
+        raise
+    return master, slave
+
+
+def _touch_via_status(claude_cli: str, env: Dict[str, str], refresh_dir: str,
+                      now: float) -> str:
+    """claude の対話画面を 1 回だけ開いて /status を送る。戻り値は _TOUCH_*。
+
+    子は _status_child で追跡し、最後に process.stop_group でグループごと止める
+    (止まったと確かめられなければ子をゾンビのまま追跡し続ける)。
+    """
+    global _cooldown_until
+    try:
+        cwd = _prepare_status_dir(refresh_dir)
+    except OSError:
+        log.warning("claude CLI を起動できなかった")
+        return _TOUCH_FAILED
+    try:
+        master, slave = _open_status_pty()
+    except OSError:
+        log.warning("PTY を使えないため /status を送れない")
+        return _TOUCH_FAILED
+    proc = None
+    try:
+        try:
+            proc = process.start(
+                subprocess.Popen,
+                [claude_cli, "--setting-sources", "project", "--strict-mcp-config"],
+                stdin=slave, stdout=slave, stderr=slave, cwd=cwd,
+                env=dict(env, TERM="xterm-256color", DISABLE_AUTOUPDATER="1"),
+            )
+        except OSError:
+            log.warning("claude CLI を起動できなかった")
+            return _TOUCH_FAILED
+        finally:
+            os.close(slave)
+        enabled = _track(proc, status=True)  # start_new_session なので pgid = pid
+        _cooldown_until = now + CLI_REFRESH_COOLDOWN
+        if not enabled:  # 起動したあいだに off になった: 操作せず finally で止める
+            log.info("トークン更新が off になったため claude CLI をすぐ止める")
+            return _TOUCH_FAILED
+        return _drive_status(_PtySession(master, proc))
+    finally:
+        os.close(master)  # 先に閉じる (未読の出力が残ると終了できないことがある)
+        # 親が自分で終了していても、同じグループに残った孫は止める
+        if proc is not None and not _stop_status_child():
+            log.warning("claude CLI の停止を確認できないため追跡を続ける")
+
+
+# ------------------------------------------------- refresh
+
+def _run_exec(claude_cli: str, env: Dict[str, str], project_dir: str, now: float) -> bool:
+    """`claude -p` を 1 回実行する。exit 0 なら True。
+
+    終了は process.wait_exit で待ち、最後に process.stop_group で残った孫ごと止める
+    (proc.wait / poll は呼ばない。回収は process の関数がグループの空を確かめて
+    から行うので、off の停止処理と並んでも回収済みの pid へ signal を送らない)。
+    停止を確認できない子は _child に残す。起動したあいだに off になっていたら
+    待たずにすぐ止める。
+    """
+    global _cooldown_until
+    try:
+        proc = process.start(subprocess.Popen,
+            [claude_cli, "-p", "ok", "--model", "haiku", "--max-turns", "1",
+             "--no-session-persistence", "--setting-sources", "project",
+             "--strict-mcp-config", "--disable-slash-commands"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, cwd=project_dir,
+            env=env,
+        )
+    except OSError:
+        log.warning("claude CLI を起動できなかった")  # 起動失敗はクールダウンに入れない
+        return False
+    enabled = _track(proc, status=False)
+    _cooldown_until = now + CLI_REFRESH_COOLDOWN
+    if not enabled:  # 起動したあいだに off になった: 待たずに止める
+        if not _stop_exec_child():
+            log.warning("claude CLI の停止を確認できないため追跡を続ける")
+        return False
+    returncode = process.wait_exit(proc, CLI_REFRESH_TIMEOUT)
+    # 終わっていても同じグループに残った孫は止める。確認できない子は _child に残す
+    # (atexit / off / 次回起動前の再試行で止める)
+    stopped = _stop_exec_child()
+    if returncode is None:
+        if stopped:
+            log.warning("claude CLI が %s 秒で終わらないため強制終了した", CLI_REFRESH_TIMEOUT)
+        else:
+            log.warning("claude CLI が %s 秒で終わらない。強制終了を確認できないため追跡を続ける",
+                        CLI_REFRESH_TIMEOUT)
+        return False
+    if not stopped:
+        log.warning("claude CLI の停止を確認できないため追跡を続ける")
+    if returncode != 0:
+        log.warning("claude CLI によるトークン更新に失敗した (exit %s)", returncode)
+        return False
+    return True
+
+
+def _mark_refreshed() -> bool:
+    global _soon_retries
+    _soon_retries = 0
+    log.info("claude CLI を実行して OAuth トークンを更新した")
+    return True
+
+
+def _confirm_refreshed(before: Optional[datetime], now: float) -> bool:
+    """キーチェーンを読み直し、expiresAt が起動前より進んでいれば True。"""
+    global _cooldown_until, _soon_retries
+    after = _current_expiry()
+    if after is None or (before is not None and after <= before):
+        # 正常終了でも更新されていない: 期限が切れたあとすぐ再試行できるよう 5 分だけ空ける
+        # (続くようなら CLI_RETRY_SOON_MAX 回で 30 分に戻す)
+        if _soon_retries < CLI_RETRY_SOON_MAX:
+            _soon_retries += 1
+            _cooldown_until = now + CLI_RETRY_SOON
+        log.warning("claude CLI は終了したがキーチェーンのトークンは更新されなかった")
+        return False
+    return _mark_refreshed()
+
+
+def _refresh_via_cli() -> bool:
+    """(ブロッキング本体) claude CLI を起動し、CLI 自身にトークンを更新させる。
+
+    "cli" は /status だけ (`claude -p` は使わない)、"exec" は `claude -p`。
+    成功 = timeout せず正常に終わり、キーチェーンを読み直した expiresAt が起動前より
+    進んでいる。クールダウンは「起動できたとき」だけ記録する (見つからない・起動失敗は
+    記録しない。ただし「見つからない」警告は 30 分に 1 回)。30 分のところ、正常終了でも
+    expiresAt が進まなかったときだけ 5 分にする (CLI は期限前にはまだ更新しないので、
+    期限切れ後すぐ再試行できるように)。ただし 5 分の再試行が続くときは
+    CLI_RETRY_SOON_MAX 回で 30 分に戻す (ログインが必要な状態で取得のたびに CLI を
+    起動し続けない)。成功したら回数を数え直す。
+    """
+    global _last_not_found
     now = time.monotonic()
     if not _stop_previous_child():  # 前回止められなかった子と並走させない
         return False
@@ -223,7 +721,7 @@ def _refresh_via_cli() -> bool:
             log.warning("claude CLI が見つからないためトークンを自動更新できない")
             _last_not_found = now
         return False
-    if _refresh_mode != "cli":  # 待っているあいだに off / 未設定になった
+    if _refresh_mode not in _REFRESH_ENABLED:  # 待っているあいだに off / 未設定になった
         return False
     bindir = os.path.dirname(claude_cli)
     if bindir and bindir not in env["PATH"].split(os.pathsep):
@@ -235,47 +733,16 @@ def _refresh_via_cli() -> bool:
         log.warning("claude CLI を起動できなかった")  # 起動失敗はクールダウンに入れない
         return False
     try:
-        try:
-            proc = process.start(subprocess.Popen,
-                [claude_cli, "-p", "ok", "--model", "haiku", "--max-turns", "1",
-                 "--no-session-persistence", "--setting-sources", "project",
-                 "--strict-mcp-config", "--disable-slash-commands"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, cwd=project_dir,
-                env=env,
-            )
-        except OSError:
-            log.warning("claude CLI を起動できなかった")  # 起動失敗はクールダウンに入れない
+        if _refresh_mode == "exec":  # 枠を使う方法は明示されたときだけ
+            return (_run_exec(claude_cli, env, project_dir, now)
+                    and _confirm_refreshed(before, now))
+        if _refresh_mode != "cli":
             return False
-        _child = proc
-        _cooldown_until = now + CLI_REFRESH_COOLDOWN
-        try:
-            returncode = proc.wait(timeout=CLI_REFRESH_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            if _kill_process_group(proc):
-                _child = None
-                log.warning("claude CLI が %s 秒で終わらないため強制終了した", CLI_REFRESH_TIMEOUT)
-            else:
-                # 終了を確認できない子は _child に残す (atexit / off / 次回起動前の再試行で止める)
-                log.warning("claude CLI が %s 秒で終わらない。強制終了を確認できないため追跡を続ける",
-                            CLI_REFRESH_TIMEOUT)
-            return False
-        _child = None
-        if returncode != 0:
-            log.warning("claude CLI によるトークン更新に失敗した (exit %s)", returncode)
-            return False
-        after = _current_expiry()
-        if after is None or (before is not None and after <= before):
-            # exit 0 でも更新されていない: 期限が切れたあとすぐ再試行できるよう 5 分だけ空ける
-            # (続くようなら CLI_RETRY_SOON_MAX 回で 30 分に戻す)
-            if _soon_retries < CLI_RETRY_SOON_MAX:
-                _soon_retries += 1
-                _cooldown_until = now + CLI_RETRY_SOON
-            log.warning("claude CLI は終了したがキーチェーンのトークンは更新されなかった")
-            return False
-        _soon_retries = 0
-        log.info("claude CLI を実行して OAuth トークンを更新した")
-        return True
+        outcome = _touch_via_status(claude_cli, env, project_dir, now)
+        if outcome == _TOUCH_BLOCKED:
+            after = _current_expiry()
+            return bool(before and after and after > before) and _mark_refreshed()
+        return outcome == _TOUCH_OK and _confirm_refreshed(before, now)
     finally:
         rmtree(project_dir, ignore_errors=True)
 
@@ -292,14 +759,14 @@ def _wait_for_refresh_gap(min_gap: float) -> None:
 
 def _refresh_worker() -> None:
     """更新スレッドの本体。fetch をブロックしないよう別スレッドで動く。"""
-    if _refresh_mode != "cli":
+    if _refresh_mode not in _REFRESH_ENABLED:
         return
     try:
         ok = _refresh_via_cli()
     except Exception as exc:  # スレッドの外へ出さない。メッセージは型名だけ (秘密を含みうるため)
         log.warning("claude CLI によるトークン更新でエラー (%s)", type(exc).__name__)
         return
-    if not ok or _refresh_mode != "cli":  # 子が終わったあとに off になっていたら黙る
+    if not ok or _refresh_mode not in _REFRESH_ENABLED:  # 子が終わったあとに off になっていたら黙る
         return
     try:
         from .. import refresh as refresh_mod  # 循環 import を避けるため関数内で
@@ -313,7 +780,7 @@ def _refresh_worker() -> None:
 def _spawn_refresh_thread() -> bool:
     """トークン更新を daemon スレッドで開始する。既に走っていれば何もしない。"""
     global _refresh_thread, _refresh_started_at
-    if _refresh_mode != "cli":
+    if _refresh_mode not in _REFRESH_ENABLED:
         return False
     with _refresh_lock:
         thread = _refresh_thread
@@ -349,10 +816,72 @@ def detect() -> Detection:
 
 # --------------------------------------------------------------- parser
 
+_FLAT_WEEKLY_WINDOWS = (
+    ("seven_day_opus", "weekly_opus", "Opus"),
+    ("seven_day_sonnet", "weekly_sonnet", "Sonnet"),
+)
+# seven_day のキー自体が無い応答だけ、代わりに週の枠 (weekly) として読む欄
+# (別の窓は作らない。seven_day があれば値が null や壊れていても使わない)
+_WEEKLY_FALLBACK = "seven_day_oauth_apps"
+_ROUTINE_KEYS = ("seven_day_routines", "seven_day_claude_routines", "claude_routines",
+                 "routines", "routine", "seven_day_cowork", "cowork")
+_WEEK = timedelta(days=7)
+_MAX_GRANT_RECORDS = 200
+_MAX_RESET_CREDITS = 50
+
+
 def _clean_display_name(value: Any) -> str:
     """表示名から制御文字・書式文字など Unicode の C カテゴリを除く。"""
     return "".join(ch for ch in str(value)
                    if not unicodedata.category(ch).startswith("C")).strip()
+
+
+def _optional_nonnegative_number(value: Any) -> Optional[float]:
+    try:
+        number = finite_number(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if number >= 0 else None
+
+
+def _optional_date(value: Any) -> Optional[datetime]:
+    try:
+        return _parse_iso(value)
+    except OverflowError:  # ISO offset can move a boundary date outside datetime's UTC range.
+        return None
+
+
+def _flat_weekly_window(entry: Any, key: str, name: str) -> Optional[Window]:
+    if not isinstance(entry, dict):
+        return None
+    used = _optional_nonnegative_number(entry.get("utilization"))
+    if used is None:
+        return None
+    return Window("claude", key, t("providers.claude.weekly_scoped", model=name),
+                  used, _optional_date(entry.get("resets_at")), _WEEK)
+
+
+def _scoped_weekly_windows(limits: Any) -> List[Window]:
+    if not isinstance(limits, list):
+        return []
+    windows: List[Window] = []
+    for limit in limits:
+        if not isinstance(limit, dict) or limit.get("kind") != "weekly_scoped":
+            continue
+        scope = limit.get("scope")
+        model = scope.get("model") if isinstance(scope, dict) else None
+        name = model.get("display_name") if isinstance(model, dict) else None
+        used = limit.get("percent")
+        if not isinstance(name, str) or used is None:
+            continue
+        name = _clean_display_name(name)
+        if name:
+            windows.append(Window(
+                "claude", "weekly_" + name.lower(),
+                t("providers.claude.weekly_scoped", model=name),
+                finite_number(used), _parse_iso(limit.get("resets_at")), _WEEK,
+            ))
+    return windows
 
 
 def parse_claude(data: Dict[str, Any], now: Optional[datetime] = None,
@@ -361,7 +890,7 @@ def parse_claude(data: Dict[str, Any], now: Optional[datetime] = None,
     windows: List[Window] = []
     for entry, key, label, length in (
         (data.get("five_hour"), "5h", t("providers.window.five_hours"), timedelta(hours=5)),
-        (data.get("seven_day"), "weekly", t("providers.window.weekly"), timedelta(days=7)),
+        (data.get("seven_day"), "weekly", t("providers.window.weekly"), _WEEK),
     ):
         if not isinstance(entry, dict) or entry.get("utilization") is None:
             continue
@@ -369,24 +898,104 @@ def parse_claude(data: Dict[str, Any], now: Optional[datetime] = None,
             "claude", key, label, finite_number(entry["utilization"]),
             _parse_iso(entry.get("resets_at")), length,
         ))
-    for limit in data.get("limits") or []:
-        if not isinstance(limit, dict) or limit.get("kind") != "weekly_scoped":
-            continue  # also skips null entries
-        scope = limit.get("scope") or {}
-        name = (scope.get("model") or {}).get("display_name")
-        used = limit.get("percent")
-        if not name or used is None:
-            continue
-        name = _clean_display_name(name)
-        if not name:
-            continue
-        windows.append(Window(
-            "claude", "weekly_" + name.lower(),
-            t("providers.claude.weekly_scoped", model=name),
-            finite_number(used), _parse_iso(limit.get("resets_at")), timedelta(days=7),
-        ))
+    if "seven_day" not in data:
+        entry = data.get(_WEEKLY_FALLBACK)
+        used = (_optional_nonnegative_number(entry.get("utilization"))
+                if isinstance(entry, dict) else None)
+        if used is not None:
+            windows.append(Window("claude", "weekly", t("providers.window.weekly"), used,
+                                  _optional_date(entry.get("resets_at")), _WEEK))
+    scoped = _scoped_weekly_windows(data.get("limits"))
+    windows.extend(scoped)
+    scoped_keys = {window.key for window in scoped}
+    for field, key, model in _FLAT_WEEKLY_WINDOWS:
+        if key not in scoped_keys:
+            window = _flat_weekly_window(data.get(field), key, model)
+            if window is not None:
+                windows.append(window)
+    if "weekly_routines" not in scoped_keys:
+        for field in _ROUTINE_KEYS:
+            window = _flat_weekly_window(data.get(field), "weekly_routines", "Routines")
+            if window is not None:
+                windows.append(window)
+                break
     suffix = str(subscription_type or "").strip().capitalize()
     return ("Claude " + suffix).strip(), windows
+
+
+def _parse_reset_credits(entry: Any, now: datetime) -> List[ResetCredit]:
+    if not isinstance(entry, dict) or entry.get("eligible") is not True:
+        return []
+    grants = entry.get("grants")
+    if not isinstance(grants, list) or len(grants) > _MAX_GRANT_RECORDS:
+        return []
+    credits: List[ResetCredit] = []
+    for grant in grants:
+        if not isinstance(grant, dict) or grant.get("paused") is not False:
+            continue
+        count = grant.get("resets_left")
+        total = grant.get("resets_total")
+        if type(count) is not int or count <= 0:
+            continue
+        if total is not None and (type(total) is not int or total < count):
+            continue
+        start, end = grant.get("starts_at"), grant.get("ends_at")
+        starts_at, ends_at = _optional_date(start), _optional_date(end)
+        if start is not None and (starts_at is None or starts_at > now):
+            continue
+        if end is not None and (ends_at is None or ends_at <= now):
+            continue
+        if count > _MAX_RESET_CREDITS - len(credits):
+            return []
+        credits.extend(ResetCredit(t("providers.reset_credit"), starts_at, ends_at)
+                       for _ in range(count))
+    far = datetime.max.replace(tzinfo=timezone.utc)
+    credits.sort(key=lambda credit: credit.expires_at or far)
+    return credits
+
+
+def _extra_usage_balance(entry: Any) -> Optional[Balance]:
+    if not isinstance(entry, dict) or entry.get("is_enabled") is not True:
+        return None
+    used = _optional_nonnegative_number(entry.get("used_credits"))
+    if used is None:
+        return None
+    currency = entry.get("currency")
+    if currency is not None and not isinstance(currency, str):
+        return None
+    currency = (currency or "").strip() or "USD"
+    if not re.fullmatch(r"[A-Za-z]{3}", currency):
+        return None
+    # The OAuth API reports extra usage in minor currency units.
+    return Balance(currency.upper(), used / 100, t("providers.monthly_usage"))
+
+
+def _cloud_credits_balance(entry: Any, now: datetime) -> Optional[Balance]:
+    if not isinstance(entry, dict):
+        return None
+    expires = entry.get("resets_at")
+    if expires is not None:
+        expires_at = _optional_date(expires)
+        if expires_at is None or expires_at <= now:
+            return None
+    reason = entry.get("locked_reason")
+    if reason is not None and (not isinstance(reason, str) or reason.strip()):
+        return None
+    limit = _optional_nonnegative_number(entry.get("limit_dollars"))
+    if limit is None or limit <= 0:
+        return None
+    raw_used, raw_remaining = entry.get("used_dollars"), entry.get("remaining_dollars")
+    used = _optional_nonnegative_number(raw_used)
+    remaining = _optional_nonnegative_number(raw_remaining)
+    if raw_used is not None and (used is None or used > limit):
+        return None
+    if raw_remaining is not None and (remaining is None or remaining > limit):
+        return None
+    if remaining is None:
+        if used is None:
+            return None
+        remaining = limit - used
+    return Balance("USD", remaining, "Cloud credits")
 
 
 # ---------------------------------------------------------------- fetch
@@ -398,12 +1007,19 @@ def _get_usage(token: str, subscription: Optional[str], now: datetime) -> Provid
         "User-Agent": USER_AGENT,
     })
     name, windows = parse_claude(data, now, subscription)
-    return ProviderUsage("claude", name, windows, None, now)
+    observed_at = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    balances = [_extra_usage_balance(data.get("extra_usage")),
+                _cloud_credits_balance(data.get("iguana_necktie"), observed_at)]
+    return ProviderUsage(
+        "claude", name, windows, fetched_at=now,
+        reset_credits=_parse_reset_credits(data.get("cedar_ember"), observed_at),
+        balances=[balance for balance in balances if balance is not None],
+    )
 
 
 def fetch(now: datetime) -> ProviderUsage:
     token, subscription = read_claude_credentials()
-    if _refresh_mode == "cli" and _expires_soon(_known_expiry(), now):
+    if _refresh_mode in _REFRESH_ENABLED and _expires_soon(_known_expiry(), now):
         # 期限切れ間近: バックグラウンドで更新を開始し、今あるトークンでそのまま取得
         _spawn_refresh_thread()
     try:
@@ -411,7 +1027,7 @@ def fetch(now: datetime) -> ProviderUsage:
     except urllib.error.HTTPError as exc:
         if exc.code not in (401, 403):
             raise
-        if _refresh_mode != "cli":  # "off" と未設定 (run 以外) は CLI を起動しない
+        if _refresh_mode not in _REFRESH_ENABLED:  # "off" と未設定 (run 以外) は CLI を起動しない
             raise CredentialError(t("providers.token_expired_run_claude")) from None
         _spawn_refresh_thread()  # 更新はバックグラウンドで。成功したら取り直される
         raise CredentialError(t("providers.token_expired_refreshing")) from None

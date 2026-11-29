@@ -458,6 +458,52 @@ def test_default_workers_exclude_routing_only_windows():
     assert result.worker("opencode").verdict != "stop"
 
 
+def test_claude_routines_window_is_display_only():
+    # Routines の週枠はカードに出すが、既定ワーカー・"claude:*" には入れない
+    # (使い切っても Claude Code は止まらないので stop / reserve の材料にしない)
+    data = status(
+        win("claude:5h", "claude", "spare", 60.0),
+        win("claude:weekly", "claude", "spare", 70.0),
+        win("claude:weekly_routines", "claude", "exhausted", 0.0),
+    )
+    assert gate.default_workers(data)["claude"] == ["claude:5h", "claude:weekly"]
+    for routing in (cfg(), cfg(workers={"claude": ["claude:*"]})):
+        claude = evaluate(data, routing, {}, NOW).worker("claude")
+        assert claude.windows == ["claude:5h", "claude:weekly"]
+        assert claude.verdict not in ("stop", "reserve")
+    # 名指ししたときだけ、ほかの窓と同じく判定に使う
+    named = evaluate(data, cfg(workers={"claude": ["claude:weekly", "claude:weekly_routines"]}),
+                     {}, NOW).worker("claude")
+    assert named.windows == ["claude:weekly", "claude:weekly_routines"]
+    assert named.verdict == "stop"
+
+
+@pytest.mark.parametrize("model_status, remaining, verdict", [
+    ("exhausted", 0.0, "stop"), ("over", 95.0, "reserve"),
+])
+def test_claude_model_weekly_windows_still_route(model_status, remaining, verdict):
+    # Opus / Sonnet / scoped weekly は使い切ると止まるので、既定でも "claude:*" でも判定に残す
+    data = status(
+        win("claude:weekly", "claude", "spare", 70.0),
+        win("claude:weekly_opus", "claude", model_status, remaining),
+        win("claude:weekly_routines", "claude", "spare", 90.0),
+    )
+    assert gate.default_workers(data)["claude"] == ["claude:weekly", "claude:weekly_opus"]
+    for routing in (cfg(), cfg(workers={"claude": ["claude:*"]})):
+        claude = evaluate(data, routing, {}, NOW).worker("claude")
+        assert claude.windows == ["claude:weekly", "claude:weekly_opus"]
+        assert claude.verdict == verdict
+
+
+def test_vanished_window_ignores_unnamed_display_only_sibling():
+    # 5h が消えても、名指ししていない表示専用の Routines が残っているだけなら missing にしない
+    data = status(win("claude:weekly", "claude", "spare", 70.0),
+                  win("claude:weekly_routines", "claude", "spare", 90.0))
+    claude = evaluate(data, cfg(workers={"claude": ["claude:5h", "claude:weekly"]}),
+                      {}, NOW).worker("claude")
+    assert claude.reason != "missing" and claude.windows == ["claude:weekly"]
+
+
 def test_default_workers_tolerate_unhashable_window_id():
     # 壊れた status.json で id が list になっていても、既定ワーカーに入れず
     # evaluate まで落ちない

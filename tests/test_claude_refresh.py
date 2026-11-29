@@ -1,4 +1,5 @@
-"""Claude のトークン自動更新 (providers.claude.token_refresh = "cli" / "off") のテスト。
+"""Claude のトークン自動更新 (providers.claude.token_refresh = "exec" / "off") と
+モード共通の制御のテスト。"cli" の /status は test_claude_status_touch.py。
 
 subprocess.Popen・キーチェーン読み出し (_read_keychain_payload)・http_get_json・
 shutil.which をすべてモックし、実際の claude / security / ネットワークには
@@ -95,14 +96,20 @@ class FakeClock:
 
 
 class RunningProc:
-    """起動中の子プロセスの置き換え (_kill_running_child のテスト用)。"""
+    """起動中の子プロセスの置き換え (_kill_running_child のテスト用)。
+
+    停止と回収は process.stop_group だけが行うので、poll / wait は呼ばれない。
+    """
 
     def __init__(self, alive=True):
         self.pid = 999
         self.alive = alive
 
     def poll(self):
-        return None if self.alive else 0
+        pytest.fail("poll は呼ばない (回収は stop_group だけ)")
+
+    def wait(self, timeout=None):
+        pytest.fail("wait は呼ばない (回収は stop_group だけ)")
 
 
 @pytest.fixture(autouse=True)
@@ -127,10 +134,10 @@ def _reset_state(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def run_cli_mode(_reset_state):
-    """ほとんどのテストは run ループ相当 ("cli" モード) で行う。
+def run_exec_mode(_reset_state):
+    """ほとんどのテストは run ループ相当で、`claude -p` を使う "exec" モードで行う。
     未設定 (None) の挙動は、テスト側で明示的に None に戻して確かめる。"""
-    claude.set_token_refresh("cli")
+    claude.set_token_refresh("exec")
 
 
 @pytest.fixture(autouse=True)
@@ -191,28 +198,53 @@ class FakeKeychain:
 class FakeProc:
     """Popen の戻り値。script = {"exit": rc} か {"timeout": True}。
 
-    timeout の子は killpg 後の wait では終わる (実機の SIGKILL 相当)。
-    {"timeout": True, "killable": False} は killpg 後も wait がタイムアウトし続け、
-    poll は生きているあいだ None を返す (終了を確認できない子)。
+    終了は process.wait_exit (回収しない待ち) で見て、停止と回収は
+    process.stop_group だけが行う (どちらも fake_process fixture が差し替える)。
+    {"timeout": True} は wait_exit が時間切れ (None) になり、stop_group で止まる
+    (実機の SIGKILL 相当)。{"timeout": True, "killable": False} は stop_group でも
+    停止を確認できない子。proc.wait / poll を呼んだらテストを失敗にする。
     """
 
     def __init__(self, script):
         self.pid = 42424
         self.script = script
-        self.returncode = script.get("exit", 0)
-        self.waits = []
-        self.alive = bool(script.get("timeout"))
+        self.returncode = None  # 回収 (stop_group) するまで None
+        self.waits = []         # wait_exit に渡された上限 (秒)
+        self.alive = True
 
     def wait(self, timeout=None):
-        self.waits.append(timeout)
-        if self.script.get("timeout") and (
-                not self.script.get("killable", True) or len(self.waits) == 1):
-            raise subprocess.TimeoutExpired(cmd="claude", timeout=timeout)
-        self.alive = False
-        return self.returncode
+        pytest.fail("proc.wait は呼ばない (回収は stop_group だけ)")
 
     def poll(self):
-        return None if self.alive else self.returncode
+        pytest.fail("proc.poll は呼ばない (回収は stop_group だけ)")
+
+
+@pytest.fixture(autouse=True)
+def fake_process(monkeypatch):
+    """exec の子の終了待ち (wait_exit) と停止 (stop_group) を FakeProc で吸収する。
+
+    実カーネルのプロセスグループには触れない。stop_group に渡された子を返す。
+    """
+    stopped = []
+
+    def wait_exit(proc, timeout):
+        proc.waits.append(timeout)
+        if proc.script.get("timeout"):
+            return None
+        return proc.script.get("exit", 0)
+
+    def stop_group(proc, **kw):
+        stopped.append(proc)
+        if not proc.script.get("killable", True):
+            return False
+        proc.alive = False
+        proc.returncode = -signal.SIGKILL if proc.script.get("timeout") \
+            else proc.script.get("exit", 0)
+        return True
+
+    monkeypatch.setattr(claude.process, "wait_exit", wait_exit)
+    monkeypatch.setattr(claude.process, "stop_group", stop_group)
+    return stopped
 
 
 class FakeCli:
@@ -330,11 +362,11 @@ def test_off_401_message_english(monkeypatch, clock, sync_refresh):
         i18n.set_language("ja")
 
 
-# ------------------------------------------------------------------- cli のとき
+# ------------------------------------------------------------------ exec のとき
 
 def test_fetch_near_expiry_starts_refresh_without_blocking(
         monkeypatch, clock, sync_refresh, requested_refresh):
-    """cli では期限切れ間近で更新を開始し、今あるトークンでそのまま取得する。"""
+    """更新が有効なら期限切れ間近で更新を開始し、今あるトークンでそのまま取得する。"""
     events = []
     FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60),
                                creds("tok-old", expires_in=60),
@@ -356,7 +388,7 @@ def test_fetch_near_expiry_starts_refresh_without_blocking(
 
 def test_fetch_401_starts_refresh_and_reports_auto_refresh(
         monkeypatch, clock, sync_refresh, requested_refresh):
-    """cli では 401/403 で更新を開始し「トークン期限切れ（自動更新中）」を上げる。"""
+    """更新が有効なら 401/403 で更新を開始し「トークン期限切れ（自動更新中）」を上げる。"""
     events = []
     FakeKeychain(monkeypatch, [creds("tok-old"),
                                creds("tok-old"),
@@ -469,36 +501,121 @@ def test_popen_failure_does_not_start_cooldown(monkeypatch, clock):
     assert len(cli.popens) == 2
 
 
-def test_timeout_kills_process_group(monkeypatch, clock):
-    """タイムアウトしたらプロセスグループを SIGKILL してから待つ。"""
+def test_timeout_stops_process_group(monkeypatch, clock, fake_process):
+    """タイムアウトしたら、回収せずに待った子をグループごと stop_group で止める。"""
     FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60)])
     cli = FakeCli(monkeypatch, launches=({"timeout": True},))
-    killed = []
-    monkeypatch.setattr(claude.os, "getpgid", lambda pid: pid + 1)
-    monkeypatch.setattr(claude.os, "killpg",
-                        lambda pgid, sig: killed.append((pgid, sig)))
 
     assert claude._refresh_via_cli() is False
-    assert killed == [(42424 + 1, signal.SIGKILL)]  # proc.pid のグループを kill
-    assert cli.procs[0].waits == [120.0, 5.0]      # timeout 付き待ち → kill 後の始末待ち (上限 5 秒)
-    assert claude._child is None                    # 終了を確認できたので手放す
+    assert cli.procs[0].waits == [120.0]        # 回収しない待ち (上限 120 秒)
+    assert fake_process == [cli.procs[0]]       # 孫ごと止めて回収する
+    assert claude._child is None                # 停止を確認できたので手放す
     assert claude._cooldown_until == 1000.0 + claude.CLI_REFRESH_COOLDOWN  # 30 分
 
 
-def test_timeout_keeps_child_when_kill_group_cannot_confirm(monkeypatch, clock):
-    """killpg 後も終了を確認できない子は _child に残す。
+def test_normal_exit_also_stops_leftover_descendants(monkeypatch, clock, fake_process):
+    """正常に終わっても、同じグループに残った孫は stop_group で止めてから回収する。"""
+    FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60),
+                               creds("tok-new", expires_in=3600)])
+    cli = FakeCli(monkeypatch, launches=({"exit": 0},))
+
+    assert claude._refresh_via_cli() is True
+    assert fake_process == [cli.procs[0]]
+    assert claude._child is None and cli.procs[0].returncode == 0
+
+
+def test_timeout_keeps_child_when_stop_group_cannot_confirm(monkeypatch, clock):
+    """停止を確認できない子は _child に残す。
 
     atexit / set_token_refresh("off") の停止処理でもう一度止められるようにする。
     """
     FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60)])
     cli = FakeCli(monkeypatch, launches=({"timeout": True, "killable": False},))
-    monkeypatch.setattr(claude.os, "getpgid", lambda pid: pid + 1)
-    monkeypatch.setattr(claude.os, "killpg", lambda pgid, sig: None)
 
     assert claude._refresh_via_cli() is False
     assert claude._child is cli.procs[0]        # 止められないので手放さない
-    assert cli.procs[0].waits == [120.0, 5.0]   # kill 後の回収もタイムアウト
+    assert cli.procs[0].returncode is None      # 回収もしない (pgid を守ったまま)
     assert claude._cooldown_until == 1000.0 + claude.CLI_REFRESH_COOLDOWN
+
+
+def test_off_during_exec_wait_leaves_reaping_to_stop_group(monkeypatch, clock, fake_process):
+    """更新スレッドが終了を待つあいだに off で止められても、回収は stop_group だけ。
+
+    更新スレッドは回収済みの終了コードを読むだけで、回収済みの pid へ signal を
+    送らない (旧 kill_group の getpgid / killpg は使わない)。
+    """
+    FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60)])
+    cli = FakeCli(monkeypatch, launches=({"timeout": True},))
+
+    def wait_exit(proc, timeout):
+        claude.set_token_refresh("off")   # 別スレッドの off 相当 (待っている最中)
+        assert claude._child is None       # off 側の stop_group が止めて回収した
+        return proc.returncode             # 回収済みの終了コードを読むだけ
+
+    monkeypatch.setattr(claude.process, "wait_exit", wait_exit)
+    monkeypatch.setattr(claude.os, "killpg",
+                        lambda *a: pytest.fail("stop_group 以外から signal を送らない"))
+
+    assert claude._refresh_via_cli() is False
+    assert fake_process == [cli.procs[0]]       # 止めたのは off 側の 1 回だけ
+    assert cli.procs[0].returncode == -signal.SIGKILL
+    assert not hasattr(claude, "_kill_process_group")
+
+
+@pytest.mark.parametrize("killable", [True, False])
+def test_off_between_launch_and_tracking_stops_new_child_at_once(
+        monkeypatch, clock, fake_process, killable):
+    """Popen から _child 登録までのあいだに off になっても、子を残さずすぐ止める。
+
+    登録と off の判断は同じロックで直列になる。off の停止処理から見えなかった子は、
+    登録時に off を見た更新スレッドが終了を待たずに止める。止められなければ追跡に
+    残し、atexit / 次回起動前に止め直す。
+    """
+    FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60)])
+    cli = FakeCli(monkeypatch, launches=({"timeout": True, "killable": killable},))
+    real_popen = cli._popen
+
+    def popen_then_off(argv, **kwargs):
+        proc = real_popen(argv, **kwargs)
+        claude.set_token_refresh("off")   # 別スレッドの off が登録の前に割り込んだ
+        assert claude._child is None      # off の停止処理からはまだ見えない
+        return proc
+
+    monkeypatch.setattr(claude.subprocess, "Popen", popen_then_off)
+
+    assert claude._refresh_via_cli() is False
+    [proc] = cli.procs
+    assert proc.waits == []               # 120 秒の終了待ちはしない
+    assert fake_process == [proc]         # その場で止めた
+    assert claude._child is (None if killable else proc)
+
+
+def test_off_switch_is_serialized_with_tracking_and_stops_outside_lock(monkeypatch):
+    """off への切り替えは子の登録と同じロックで直列にし、止めるのはロックの外。"""
+    import time as real_time
+
+    child = RunningProc(alive=True)
+    lock_free = []
+
+    def stop_group(proc, **kw):
+        free = claude._child_lock.acquire(blocking=False)  # 止めるあいだロックは空いている
+        if free:
+            claude._child_lock.release()
+        lock_free.append(free)
+        return True
+
+    monkeypatch.setattr(claude.process, "stop_group", stop_group)
+    with claude._child_lock:              # 更新スレッドが登録している最中
+        thread = threading.Thread(target=claude.set_token_refresh, args=("off",))
+        thread.start()
+        real_time.sleep(0.1)
+        assert claude._refresh_mode == "exec"  # 登録が終わるまで切り替わらない
+        claude._child = child             # _track と同じく、ロックの中で登録した
+    thread.join(5)
+    assert not thread.is_alive()
+    assert claude._refresh_mode == "off"
+    assert lock_free == [True]            # 先に登録された子は off 側が止めた
+    assert claude._child is None
 
 
 def test_next_refresh_skips_launch_while_previous_child_alive(
@@ -506,8 +623,6 @@ def test_next_refresh_skips_launch_while_previous_child_alive(
     """前回止められなかった子が生きているあいだは、次の claude を起動しない。"""
     FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60)])
     cli = FakeCli(monkeypatch, launches=({"timeout": True, "killable": False},))
-    monkeypatch.setattr(claude.os, "getpgid", lambda pid: pid + 1)
-    monkeypatch.setattr(claude.os, "killpg", lambda pgid, sig: None)
 
     assert claude._refresh_via_cli() is False   # 1 回目: タイムアウトして止められない
     assert len(cli.popens) == 1
@@ -520,29 +635,29 @@ def test_next_refresh_skips_launch_while_previous_child_alive(
     assert any("見送る" in record.getMessage() for record in caplog.records)
 
 
-def test_off_retries_kill_until_child_is_gone(monkeypatch, clock):
+def test_off_retries_stop_until_child_is_gone(monkeypatch, clock):
     """off の停止処理は、止められなかった子を次の機会にもう一度止める。"""
-    killed = []
+    stopped = []
     child = RunningProc(alive=True)
 
-    def failing_kill(proc):
-        killed.append(proc)
+    def failing_stop(proc, **kw):
+        stopped.append(proc)
         return False
 
-    monkeypatch.setattr(claude, "_kill_process_group", failing_kill)
+    monkeypatch.setattr(claude.process, "stop_group", failing_stop)
     claude._child = child
     claude.set_token_refresh("off")
-    assert killed == [child]
+    assert stopped == [child]
     assert claude._child is child  # 止められなければ追跡を続ける
 
-    def successful_kill(proc):
-        killed.append(proc)
+    def successful_stop(proc, **kw):
+        stopped.append(proc)
         proc.alive = False
         return True
 
-    monkeypatch.setattr(claude, "_kill_process_group", successful_kill)
+    monkeypatch.setattr(claude.process, "stop_group", successful_stop)
     claude._kill_running_child()  # atexit 相当
-    assert killed == [child, child]
+    assert stopped == [child, child]
     assert claude._child is None  # 終了を確認できたので手放す
 
 
@@ -694,41 +809,49 @@ def test_atexit_register_is_executed_on_import():
 
 
 def test_kill_running_child_via_atexit_handler(monkeypatch, clock):
-    """atexit で登録したのと同じ _kill_running_child が、生きた子を killpg する。"""
-    killed = []
+    """atexit で登録したのと同じ _kill_running_child が、子をグループごと止める。"""
+    stopped = []
 
-    def fake_kill(proc):
-        killed.append(proc)
-        proc.alive = False  # SIGKILL したことにする
+    def fake_stop(proc, **kw):
+        stopped.append(proc)
+        proc.alive = False  # SIGKILL して回収したことにする
+        return True
 
-    monkeypatch.setattr(claude, "_kill_process_group", fake_kill)
+    monkeypatch.setattr(claude.process, "stop_group", fake_stop)
     child = RunningProc(alive=True)
     claude._child = child
 
     claude._kill_running_child()
-    assert killed == [child]
+    assert stopped == [child]
+    assert claude._child is None
     claude._kill_running_child()  # 終わったあとの 2 回目は何もしない
-    assert killed == [child]
+    assert stopped == [child]
 
 
 def test_set_token_refresh_off_kills_running_child(monkeypatch, clock):
-    killed = []
-    monkeypatch.setattr(claude, "_kill_process_group", lambda proc: killed.append(proc))
+    stopped = []
+    monkeypatch.setattr(claude.process, "stop_group",
+                        lambda proc, **kw: stopped.append(proc) or True)
     child = RunningProc(alive=True)
     claude._child = child
 
     claude.set_token_refresh("off")
 
-    assert killed == [child]
+    assert stopped == [child]
+    assert claude._child is None
 
 
-def test_set_token_refresh_off_ignores_finished_child(monkeypatch, clock):
-    killed = []
-    monkeypatch.setattr(claude, "_kill_process_group", lambda proc: killed.append(proc))
-    claude._child = RunningProc(alive=False)
+def test_set_token_refresh_off_confirms_finished_child_group(monkeypatch, clock):
+    """代表が終わっていても poll で回収せず、残った孫が居ないことを stop_group で確かめる。"""
+    stopped = []
+    monkeypatch.setattr(claude.process, "stop_group",
+                        lambda proc, **kw: stopped.append(proc) or True)
+    child = RunningProc(alive=False)
+    claude._child = child
 
     claude.set_token_refresh("off")
-    assert killed == []
+    assert stopped == [child]
+    assert claude._child is None
 
 
 def test_worker_does_not_request_refresh_when_mode_turned_off(

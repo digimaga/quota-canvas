@@ -1274,6 +1274,30 @@ def test_token_refresh_off_roundtrip_per_provider(tmp_path, provider):
     assert config_to_dict(config_from_dict(parsed)) == d
 
 
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_token_refresh_exec_roundtrip_only_for_model_cli_providers(tmp_path, provider):
+    p = write_cfg(tmp_path, """
+        [providers.%s]
+        token_refresh = "exec"
+        """ % provider)
+    cfg = load_config(p)
+    assert getattr(cfg.providers, provider + "_token_refresh") == "exec"
+    parsed = tomllib.loads(format_toml(cfg))
+    assert parsed["providers"][provider]["token_refresh"] == "exec"
+    assert config_to_dict(config_from_dict(parsed)) == config_to_dict(cfg)
+
+
+@pytest.mark.parametrize("provider", ["grok", "gemini"])
+def test_token_refresh_exec_is_rejected_where_it_has_no_meaning(tmp_path, provider):
+    p = write_cfg(tmp_path, """
+        [providers.%s]
+        token_refresh = "exec"
+        """ % provider)
+    with pytest.raises(ConfigError) as ei:
+        load_config(p)
+    assert "providers.%s.token_refresh" % provider in str(ei.value)
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex", "grok", "gemini"])
 def test_token_refresh_rejects_unknown_value(tmp_path, provider):
     p = write_cfg(tmp_path, """

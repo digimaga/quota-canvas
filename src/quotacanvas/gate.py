@@ -31,6 +31,14 @@ from .models import ROUTING_ONLY_WINDOWS
 from .platform_support.paths import data_dir
 from .i18n import t
 
+# 表示専用の窓: カードと履歴には残すが、振り分けの既定 ("<provider>" の既定・
+# "<provider>:*") にも「今使う先」(recommend) にも入れない。Claude の Routines は
+# コーディング用の枠ではなく、使い切っても Claude Code は止まらないため。
+# [routing.workers] で id を名指ししたときだけ、ほかの窓と同じく判定に使う。
+DISPLAY_ONLY_WINDOWS = frozenset({"claude:weekly_routines"})
+# 名指ししたときだけ判定に入れる窓 (判定専用と表示専用)
+_NAMED_ONLY_WINDOWS = ROUTING_ONLY_WINDOWS | DISPLAY_ONLY_WINDOWS
+
 if TYPE_CHECKING:  # 循環 import を避ける (実行時は duck typing)
     from .config import Routing
 
@@ -661,8 +669,9 @@ def _judge_raw(entry: dict, floor_percent: float, floor_hours: float, now: datet
 def _match_windows(patterns: List[str], windows: List[dict]) -> List[dict]:
     """ワーカーの窓指定 (id 完全一致 or 末尾 * の前方一致) に合う独立窓だけ返す。
     part_of 付きの内訳窓はどの指定でも判定に入れない。判定専用の窓
-    (ROUTING_ONLY_WINDOWS。devin:free など) は id を名指ししたときだけ入れ、
-    "devin:*" のような前方一致では拾わない (有料の Lightning を無料枠の制限で止めない)。"""
+    (ROUTING_ONLY_WINDOWS。devin:free など) と表示専用の窓 (DISPLAY_ONLY_WINDOWS。
+    claude:weekly_routines) は id を名指ししたときだけ入れ、"devin:*" のような
+    前方一致では拾わない (有料の Lightning を無料枠の制限で止めない)。"""
     out: List[dict] = []
     for w in windows:
         if w.get("part_of"):
@@ -674,7 +683,7 @@ def _match_windows(patterns: List[str], windows: List[dict]) -> List[dict]:
             if not isinstance(p, str) or not p:
                 continue
             if p.endswith("*"):
-                if wid.startswith(p[:-1]) and wid not in ROUTING_ONLY_WINDOWS:
+                if wid.startswith(p[:-1]) and wid not in _NAMED_ONLY_WINDOWS:
                     out.append(w)
                     break
             elif wid == p:
@@ -692,7 +701,7 @@ def _pattern_provider(pattern: object) -> Optional[str]:
 
 def _vanished_ok_providers(matched: List[dict], windows: List[dict]) -> Set[str]:
     """名指しの窓が欠けても残りで判定してよい provider。API の窓が 1 つ以上一致し、
-    その provider の独立窓 (内訳・判定専用を除く) がすべて一致しているもの。"""
+    その provider の独立窓 (内訳・判定専用・表示専用を除く) がすべて一致しているもの。"""
     def wid(w: dict) -> Optional[str]:
         value = w.get("id")
         return value if isinstance(value, str) else None
@@ -705,7 +714,7 @@ def _vanished_ok_providers(matched: List[dict], windows: List[dict]) -> Set[str]
             continue
         if all(wid(o) in matched_ids for o in windows
                if o.get("provider") == provider and not o.get("part_of")
-               and wid(o) not in ROUTING_ONLY_WINDOWS):
+               and wid(o) not in _NAMED_ONLY_WINDOWS):
             out.add(provider)
     return out
 
@@ -836,9 +845,9 @@ def off_providers(routing_cfg: "Routing", off: Optional[Set[str]]) -> Set[str]:
 def default_workers(status: Optional[dict]) -> Dict[str, List[str]]:
     """[routing.workers] 未指定の既定: 取得できている provider ごとに、その
     provider 名で「その provider の独立窓 (part_of なし) すべて」。
-    判定専用の窓 (ROUTING_ONLY_WINDOWS。devin:free など) は、"<provider>:*"
-    が拾わないのと同じ理由で既定にも入れない ([routing.workers] で id を
-    名指ししたときだけ使う)。名前は status.json 由来の生の文字列なので、
+    判定専用の窓 (ROUTING_ONLY_WINDOWS。devin:free など) と表示専用の窓
+    (DISPLAY_ONLY_WINDOWS) は、"<provider>:*" が拾わないのと同じ理由で既定にも
+    入れない ([routing.workers] で id を名指ししたときだけ使う)。名前は status.json 由来の生の文字列なので、
     安全な形のものだけ採用する。"""
     windows = status_windows(status)
     present: List[str] = []
@@ -855,7 +864,7 @@ def default_workers(status: Optional[dict]) -> Dict[str, List[str]]:
         p: [w["id"] for w in windows
             if w.get("provider") == p and not w.get("part_of")
             and isinstance(w.get("id"), str)
-            and w["id"] not in ROUTING_ONLY_WINDOWS]
+            and w["id"] not in _NAMED_ONLY_WINDOWS]
         for p in ordered
     }
 
@@ -935,7 +944,7 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
             specs[provider] = [w["id"] for w in windows
                                if w.get("provider") == provider and not w.get("part_of")
                                and isinstance(w.get("id"), str)
-                               and w["id"] not in ROUTING_ONLY_WINDOWS]
+                               and w["id"] not in _NAMED_ONLY_WINDOWS]
     off = set(off or set())
     for name in sorted(off):
         if safe_worker_name(name) and name not in NON_ROUTING_PROVIDERS:

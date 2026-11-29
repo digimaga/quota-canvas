@@ -21,6 +21,9 @@
   もの) は候補に入れない (ranking にも載せない)
 - exclude に入っているサービス (振り分けで「監視のみ」にしたもの) も候補に
   入れない。使わないと決めたサービスを「〜を使う」に出さないため
+- 判定専用の窓 (devin:free など) と表示専用の窓 (gate.DISPLAY_ONLY_WINDOWS。
+  claude:weekly_routines) は材料にしない。Opus / Sonnet などモデル別の週枠は
+  使い切ると止まるので材料に残す
 
 文言は locales/<ja|en>/recommend.toml。時刻の書式は render のものを流用する。
 """
@@ -33,6 +36,7 @@ from typing import AbstractSet, Any, Dict, List, Optional, Sequence
 
 from .i18n import t
 from .config import sleep_for, wants_bedtime  # pacing.sleep → provider ごとの適用判定
+from .gate import DISPLAY_ONLY_WINDOWS
 from .models import ROUTING_ONLY_WINDOWS, Pace, PaceStatus, ProviderUsage, Window
 from .pacing import compute_pace
 from .providers import REGISTRY
@@ -143,9 +147,10 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
         provider = REGISTRY.get(usage.provider)
         if provider is not None and not provider.recommendable:
             continue  # コーディングに使えないサービスは「〜を使う」に出さない
-        # 判定専用の窓 (devin:free など) は「今使う先」の材料にしない
+        # 判定専用の窓 (devin:free など) と表示専用の窓 (Routines) は材料にしない
         windows = [w for w in usage.windows
-                   if w.part_of is None and w.id not in ROUTING_ONLY_WINDOWS]
+                   if w.part_of is None and w.id not in ROUTING_ONLY_WINDOWS
+                   and w.id not in DISPLAY_ONLY_WINDOWS]
         if not windows:
             continue
         paces = {w.id: compute_pace(w, history.samples(w.id), now,

@@ -109,6 +109,7 @@ class Sleep:
 SIZES = ("large", "small")  # layout.panels[].size の値
 
 TOKEN_REFRESH_MODES = ("cli", "off")  # providers.<p>.token_refresh の値
+EXEC_TOKEN_REFRESH_PROVIDERS = ("claude", "codex")  # 明示指定時だけモデル呼び出し型の "exec" を残す provider
 TOKEN_REFRESH_PROVIDERS = ("claude", "codex", "grok", "gemini")  # token_refresh キーを持てる provider
 
 
@@ -250,8 +251,8 @@ class Providers:
     muse: bool = True
     opendesign: bool = True
     commandcode: bool = True
-    claude_token_refresh: str = "cli"  # "cli" = 期限切れ時に `claude -p` で更新 / "off" = しない
-    codex_token_refresh: str = "cli"   # "cli" = 401/403 時に `codex exec` で更新 / "off" = しない
+    claude_token_refresh: str = "cli"  # "cli" = 期限切れ時に CLI の /status で更新 / "exec" = `claude -p` / "off" = しない
+    codex_token_refresh: str = "cli"   # "cli" = 401/403 時に app-server で更新 / "exec" = `codex exec` / "off" = しない
     grok_token_refresh: str = "cli"    # "cli" = 期限切れ時に `grok models` で更新 / "off" = しない
     gemini_token_refresh: str = "cli"  # (互換) 受け付けるが使わない。トークンの更新は agy 自身が行う
     windows: Dict[str, List[str]] = field(default_factory=dict)  # provider → 窓 key 一覧。空 = 全部
@@ -485,7 +486,7 @@ def _build(data: Dict[str, Any], path: Path,
                 elif sub == "token_refresh":
                     if key in TOKEN_REFRESH_PROVIDERS:
                         setattr(cfg.providers, key + "_token_refresh", _token_refresh(
-                            sub_value, sub_key + ".token_refresh", path))
+                            sub_value, sub_key + ".token_refresh", path, key))
                     else:
                         _unknown(path, "%s.%s" % (sub_key, sub))
                 elif sub == "windows":
@@ -940,8 +941,9 @@ def _gauge(value: Any, key: str, path: Path) -> str:
     return _choice(value, key, path, GAUGES)
 
 
-def _token_refresh(value: Any, key: str, path: Path) -> str:
-    return _choice(value, key, path, TOKEN_REFRESH_MODES)
+def _token_refresh(value: Any, key: str, path: Path, provider: str) -> str:
+    modes = TOKEN_REFRESH_MODES + (("exec",) if provider in EXEC_TOKEN_REFRESH_PROVIDERS else ())
+    return _choice(value, key, path, modes)
 
 
 def _separator(value: Any, key: str, path: Path) -> str:
@@ -1200,16 +1202,17 @@ def format_toml(cfg: Config) -> str:
         if name == "claude":
             lines += [
                 "# OAuth トークンが期限切れのときの更新方法:",
-                '#   "cli" = `claude -p` を軽く 1 回実行して Claude Code CLI 自身に更新させる'
-                "（30 分に 1 回まで）",
+                '#   "cli" = Claude Code CLI の /status を開いて更新させる（モデルは呼ばない。'
+                "使えない環境だけ従来方式に切替）",
+                '#   "exec" = `claude -p` を軽く 1 回実行する（利用枠をわずかに使う）',
                 '#   "off" = 自動更新しない（401/403 は「claude を一度起動してください」のエラーに）',
                 'token_refresh = "%s"' % cfg.providers.claude_token_refresh,
             ]
         elif name == "codex":
             lines += [
                 "# OAuth トークンが期限切れのときの更新方法:",
-                '#   "cli" = `codex exec` を最小のプロンプトで 1 回実行して Codex CLI 自身に'
-                "更新させる（30 分に 1 回まで）",
+                '#   "cli" = Codex app-server のアカウント読み取りで更新させる（モデルは呼ばない）',
+                '#   "exec" = `codex exec` を最小のプロンプトで 1 回実行する（利用枠をわずかに使う）',
                 '#   "off" = 自動更新しない（401/403 は従来どおり HTTP エラーのまま）',
                 'token_refresh = "%s"' % cfg.providers.codex_token_refresh,
             ]

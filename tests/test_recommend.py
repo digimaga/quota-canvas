@@ -383,3 +383,27 @@ def test_exclude_skips_monitor_only_provider(tmp_path):
 def test_exclude_everything_recommends_nothing(tmp_path):
     glm = _usage("glm", "GLM", [_win("glm", "5h", 2.0, timedelta(hours=5), timedelta(hours=5), "5時間")])
     assert recommend([glm], History(tmp_path / "history.jsonl"), NOW, exclude={"glm"}) is None
+
+
+# ------------------------------------------------- 表示専用の窓 (Routines)
+
+def test_claude_routines_window_is_not_recommend_material(tmp_path):
+    # Routines の週枠は使い切っていても「今使う先」の判断に入れない (表示専用)。
+    # 代表窓 (最もリセットが遠い窓) にもならない
+    claude = _usage("claude", "Claude Max", [
+        _win("claude", "weekly", 30.0, timedelta(days=4), timedelta(days=7), "週間"),
+        _win("claude", "weekly_routines", 100.0, timedelta(days=6), timedelta(days=7),
+             "Routines"),
+    ])
+    rec = _rec([claude], tmp_path)
+    assert rec is not None and rec.provider == "claude"
+    assert rec.window_id == "claude:weekly"
+
+
+def test_claude_opus_weekly_window_stays_recommend_material(tmp_path):
+    # Opus など モデル別の週枠は使い切ると止まるので、尽きていれば Claude を推奨しない
+    claude = _usage("claude", "Claude Max", [
+        _win("claude", "weekly", 30.0, timedelta(days=4), timedelta(days=7), "週間"),
+        _win("claude", "weekly_opus", 97.0, timedelta(days=4), timedelta(days=7), "Opus"),
+    ])
+    assert _rec([claude], tmp_path) is None
