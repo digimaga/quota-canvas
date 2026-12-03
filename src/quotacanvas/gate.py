@@ -448,7 +448,7 @@ class WorkerResult:
     stale: bool = False
     provider: str = ""                  # リセット権表示用の provider 名 (一意でないとき "")
     local: Optional[Dict[str, int]] = None  # local 枠のとき {running, waiting, capacity}
-    slack: Optional[int] = None         # 余り (残り % − リセットまでの時間 %)。通常は最小、OpenCode base 適用時は代表窓
+    slack: Optional[int] = None         # 余り (残り % − リセットまでの時間 %)。通常は最小、base quota 適用時は代表窓
     slack_window: Optional[float] = None  # その余りの窓の長さ (秒)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -882,7 +882,7 @@ def _judge_all(entries: List[dict], floor_percent: float, floor_hours: float, no
                burst_holds: Dict[str, str], previous_burst_resets: dict,
                burst_resets: Dict[str, str]) -> List[Tuple[dict, str, str]]:
     """全窓を判定して holds / spare_holds / burst_holds の状態更新をし、
-    (窓, verdict, reason) のリストを返す。代表窓の選び直し (OpenCode の base 判定)
+    (窓, verdict, reason) のリストを返す。代表窓の選び直し (base quota の例外)
     で判定を再計算しなくて済むように、判定結果をまとめて返す。"""
     judged: List[Tuple[dict, str, str]] = []
     for entry in entries:
@@ -923,59 +923,78 @@ def _pick_worst(judged: List[Tuple[dict, str, str]]) -> Optional[Tuple[dict, str
     return min(judged, key=lambda item: _worst_rank(item[0], item[1]))
 
 
-# OpenCode Go は 5 時間・週間・30 日月の 3 つの制限窓がある。30 日枠が実質の
-# 月間上限 (base quota) で、5 時間と週間は短期のレート制限。アカウントごとに
-# 30 日枠と短期窓が揃っているときは、stop していない短期窓を worst 比較から外す
-# (pace over・burst・端数だけでは 30 日枠に余裕があれば reserve にしない)。
-# stop した短期窓・opencode:free・ほかの provider の窓は比較に残す。
-OPENCODE_BASE_KEY = "30d"
-OPENCODE_SHORT_KEYS = frozenset(("5h", "weekly"))
+# 一部の provider は月間クレジットのプールと短期のレート制限を別の窓で持つ
+# (OpenCode Go / Command Code Go の 5 時間・週間・30 日月)。プールの窓 (30 日) を
+# 実質の上限 (base quota)、短期窓をその消費速度の上限として扱う: アカウントごとに
+# base と短期窓が揃っているときは、stop していない短期窓を worst 比較から外す
+# (pace over・burst・端数だけでは base に余裕があれば reserve にしない)。
+# stop した短期窓・判定専用の窓 (opencode:free など)・ほかの provider の窓は
+# 比較に残す。provider 名 → (base の窓 key, 短期窓の key の集合)。
+BASE_QUOTA_WINDOWS: Dict[str, Tuple[str, frozenset]] = {
+    "opencode": ("30d", frozenset(("5h", "weekly"))),
+    "commandcode": ("30d", frozenset(("5h", "weekly"))),
+}
 
 
-def _opencode_provider(provider: Any) -> bool:
-    """OpenCode Go の既定アカウント・追加アカウントの provider ID なら True。"""
-    if provider == "opencode":
-        return True
+def _base_quota_provider(provider: Any) -> Optional[str]:
+    """base quota の例外を持つ provider なら、その canonical 名を返す。
+
+    既定アカウント ("opencode") も追加アカウント ("opencode@work") も同じ
+    canonical 名を返す。アカウントの区別は呼び出し側が provider ID で行う
+    (既定アカウントと追加アカウントで base を共有しない)。"""
     if not isinstance(provider, str):
-        return False
+        return None
+    if provider in BASE_QUOTA_WINDOWS:
+        return provider
     account = account_identity(provider)
-    return account is not None and account[0] == "opencode"
+    if account is not None and account[0] in BASE_QUOTA_WINDOWS:
+        return account[0]
+    return None
 
 
-def _opencode_base_candidates(
+def _base_quota_candidates(
         judged: List[Tuple[dict, str, str]]) -> Optional[List[Tuple[dict, str, str]]]:
-    """OpenCode Go の base 判定に使う候補窓のリスト。
+    """base quota の例外を適用した候補窓のリスト (適用しないなら None)。
 
-    アカウント (`opencode` / `opencode@work` など) ごとに 30 日枠と短期窓
-    (5 時間 / 週間) の両方があるときだけ、そのアカウントの stop していない
-    短期窓を worst 比較から外したリストを返す。30 日枠または短期窓が無い
-    アカウントだけなら None (従来の worst-of)。base 判定を適用しても、stop
-    した短期窓・判定専用の free 窓・ほかの provider の窓は候補に残る。"""
+    provider のアカウント (`opencode` / `opencode@work` / `commandcode@work` など)
+    ごとに base の窓と短期窓の両方が判定対象にあるときだけ、そのアカウントの
+    stop していない短期窓を worst 比較から外したリストを返す。base または短期窓が
+    無いアカウントだけなら None (従来の worst-of)。例外を適用しても、stop した
+    短期窓・判定専用の free 窓・ほかの provider の窓は候補に残る。"""
     bases: Set[str] = set()
     shorts: Set[str] = set()
+    canonical: Dict[str, str] = {}  # provider ID (アカウント) → canonical 名
     for entry, _verdict, _reason in judged:
         provider, key = entry.get("provider"), entry.get("key")
-        if not _opencode_provider(provider) or not isinstance(key, str):
+        base = _base_quota_provider(provider)
+        if base is None or not isinstance(key, str):
             continue
-        if key == OPENCODE_BASE_KEY:
+        canonical[provider] = base
+        base_key, short_keys = BASE_QUOTA_WINDOWS[base]
+        if key == base_key:
             bases.add(provider)
-        elif key in OPENCODE_SHORT_KEYS:
+        elif key in short_keys:
             shorts.add(provider)
     rebased = bases & shorts
     if not rebased:
         return None
-    return [item for item in judged
-            if not (item[0].get("provider") in rebased
-                    and item[0].get("key") in OPENCODE_SHORT_KEYS
-                    and item[1] != "stop")]
+
+    def excluded(entry: dict, verdict: str) -> bool:
+        provider = entry.get("provider")
+        key = entry.get("key")
+        if verdict == "stop" or provider not in rebased or not isinstance(key, str):
+            return False
+        return key in BASE_QUOTA_WINDOWS[canonical[provider]][1]
+
+    return [item for item in judged if not excluded(item[0], item[1])]
 
 
 def _pick_worker(judged: List[Tuple[dict, str, str]], entries: List[dict],
                  now: datetime) -> Tuple[Optional[Tuple[dict, str, str]],
                                          Tuple[Optional[int], Optional[float]]]:
-    """代表窓と余りを選ぶ。OpenCode Go の base 判定が効くときは余りも代表窓だけにし、
+    """代表窓と余りを選ぶ。base quota の例外が効くときは余りも代表窓だけにし、
     判定専用窓が代表のときは合成された長さで誤った余りを出さない。"""
-    candidates = _opencode_base_candidates(judged)
+    candidates = _base_quota_candidates(judged)
     picked = _pick_worst(candidates if candidates is not None else judged)
     if picked is None:
         return None, (None, None)

@@ -149,8 +149,8 @@ argv = []
 # ワーカー名 → 窓 ID のリスト。並び順 = line 表示順。"claude:*" のように末尾に
 # "*" を付けると接頭一致。内訳窓（part_of）は判定しない。
 # 省略時の既定は「取得できた provider ごとに独立窓すべてを 1 ワーカーにまとめ、
-# その中で最も悪い窓の判定を採用」。OpenCode Go だけは 30 日枠を base quota とし、
-# stop していない 5 時間・週間の短期窓を比較から外す。たとえば gemini は Argon の枠
+# その中で最も悪い窓の判定を採用」。OpenCode Go と Command Code Go は 30 日枠を
+# base quota とし、stop していない 5 時間・週間の短期窓を比較から外す。たとえば gemini は Argon の枠
 # （gemini:argon）や Antigravity 経由の Claude の枠（gemini:claude / gemini:claude_5h）
 # もすべて gemini ワーカーに含まれる。分けたいときは [routing.workers] で明示する。
 # [routing.workers]
