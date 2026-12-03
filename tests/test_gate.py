@@ -259,6 +259,236 @@ def test_stop_outranks_reserve_in_worst_pick():
     assert result.workers[0].verdict == "stop"
 
 
+# --- OpenCode Go は 30 日枠を base quota にする -----------------------------------
+
+
+def opencode_win(wid, pace, remaining, *, resets_h, length_h, exhausts=None, provider="opencode"):
+    entry = win(wid, provider, pace, remaining, resets=NOW + timedelta(hours=resets_h),
+                exhausts=exhausts)
+    entry["length"] = int(length_h * 3600)
+    return entry
+
+
+OPENCODE_30D = dict(resets_h=6 * 24, length_h=30 * 24)
+
+
+def test_opencode_weekly_over_does_not_reserve_when_30d_is_spare():
+    # 週間枠が pace over でも、30 日枠 (base quota) に余裕があれば reserve にしない
+    data = status(
+        opencode_win("opencode:5h", "spare", 70.0, resets_h=2, length_h=5),
+        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("boost", "spare")  # 30 日枠の既存 _judge の結果
+    assert w.remaining == 62.0
+    assert w.windows == ["opencode:5h", "opencode:weekly", "opencode:30d"]
+    # 余りも 30 日枠基準 (週間の負の余りに引っ張られない)
+    assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
+    # 状態保持は全窓で続ける (代表でない週間の reserve hold も作る)
+    assert "opencode:weekly" in result.holds
+    assert "opencode:30d" in result.spare_holds
+
+
+def test_opencode_burst_on_weekly_alone_does_not_reserve():
+    # burst (直近の勢いで尽きる) だけでは 30 日枠を上書きしない
+    data = status(
+        opencode_win("opencode:weekly", "spare", 50.0, resets_h=3 * 24, length_h=7 * 24,
+                     exhausts=None),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+    )
+    data["windows"][0]["burst_exhausts_at"] = \
+        (NOW + timedelta(hours=2)).isoformat(timespec="seconds")
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("boost", "spare")
+    assert w.remaining == 62.0
+
+
+def test_opencode_exhausted_short_window_stops():
+    # 短期窓が使い切ったら stop (30 日枠に余裕があっても)
+    data = status(
+        opencode_win("opencode:5h", "exhausted", 0.0, resets_h=2, length_h=5),
+        opencode_win("opencode:weekly", "spare", 40.0, resets_h=2 * 24, length_h=7 * 24),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("stop", "exhausted")
+    assert w.remaining == 0.0
+    # 代表が短期窓になったので余りもその窓のもの
+    assert (w.slack, w.slack_window) == (-40, 5 * 3600)
+
+
+def test_opencode_short_below_floor_overrides_30d():
+    # 短期窓の下限割れ (リセットが floor_hours 以上先) も stop で上書きする
+    data = status(
+        opencode_win("opencode:weekly", "spare", 4.0, resets_h=2 * 24, length_h=7 * 24),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("stop", "below_floor")
+    assert w.remaining == 4.0
+    assert w.slack_window == 7 * 24 * 3600
+
+
+def test_opencode_without_30d_keeps_worst_of():
+    # 30 日枠が無ければ従来どおり worst-of (weekly の over が reserve になる)
+    data = status(
+        opencode_win("opencode:5h", "spare", 70.0, resets_h=2, length_h=5),
+        opencode_win("opencode:weekly", "over", 85.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("reserve", "over")
+    assert w.remaining == 85.0
+
+
+def test_opencode_30d_only_keeps_worst_of():
+    # 30 日枠だけの明示指定は従来どおり (短期窓が無いので base 判定は出ない)
+    data = status(
+        opencode_win("opencode:weekly", "over", 85.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:30d"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("boost", "spare")
+    assert w.remaining == 62.0 and w.windows == ["opencode:30d"]
+
+
+def test_opencode_base_does_not_hide_other_provider_stop():
+    # 混合ワーカーでは、OpenCode の base 判定が他 provider の stop を隠さない
+    claude = win("claude:5h", "claude", "exhausted", 0.0)
+    claude["length"] = 5 * 3600
+    data = status(
+        opencode_win("opencode:5h", "spare", 70.0, resets_h=2, length_h=5),
+        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        claude,
+    )
+    result = evaluate(data, cfg(workers={"mixed": ["opencode:*", "claude:5h"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("stop", "exhausted")
+    assert w.remaining == 0.0
+
+
+def test_opencode_base_does_not_hide_named_free_window_stop():
+    # 名指しした判定専用窓 opencode:free は従来どおり stop を効かせる
+    free = opencode_win("opencode:free", "exhausted", 0.0, resets_h=2, length_h=5)
+    data = status(
+        opencode_win("opencode:5h", "spare", 70.0, resets_h=2, length_h=5),
+        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        free,
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*", "opencode:free"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("stop", "exhausted")
+    assert w.remaining == 0.0
+    # 判定専用窓が代表でも、合成された長さから誤った余りを出さない
+    assert (w.slack, w.slack_window) == (None, None)
+    assert "余り" not in format_line(result, NOW, "ja")
+
+
+def test_opencode_extra_account_uses_its_own_30d_base():
+    # 追加アカウント (opencode@work) でも、同じアカウントの 30 日枠を base にする
+    data = status(
+        opencode_win("opencode@work:5h", "spare", 70.0, resets_h=2, length_h=5,
+                     provider="opencode@work"),
+        opencode_win("opencode@work:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1), provider="opencode@work"),
+        opencode_win("opencode@work:30d", "spare", 62.0, provider="opencode@work", **OPENCODE_30D),
+    )
+    result = evaluate(data, cfg(workers={"opencode-work": ["opencode@work:*"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("boost", "spare")
+    assert w.remaining == 62.0
+    assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
+
+
+def test_opencode_base_applies_to_monitor_only_worker_display():
+    # 監視のみでも表示する代表窓・余りは通常の routing 判定とそろえる
+    data = status(
+        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW,
+                      off={"opencode"})
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("stop", "disabled")
+    assert w.remaining == 62.0
+    assert w.status == "spare"
+    assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
+
+
+def test_opencode_base_applies_to_default_worker():
+    # [routing.workers] を書かない既定ワーカーでも同じ例外を適用する
+    data = status(
+        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+    )
+    result = evaluate(data, cfg(), {}, NOW)
+    w = next(worker for worker in result.workers if worker.name == "opencode")
+    assert (w.verdict, w.reason) == ("boost", "spare")
+    assert w.remaining == 62.0
+
+
+def test_opencode_base_does_not_hide_other_provider_reserve():
+    # 混合ワーカーでは、OpenCode の base 判定が他 provider の reserve も隠さない
+    claude = win("claude:weekly", "claude", "over", 85.0,
+                 resets=NOW + timedelta(days=2), exhausts=NOW + timedelta(days=1))
+    claude["length"] = 7 * 24 * 3600
+    data = status(
+        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        claude,
+    )
+    result = evaluate(data, cfg(workers={"mixed": ["opencode:*", "claude:weekly"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("reserve", "over")
+    assert w.remaining == 85.0
+
+
+def test_opencode_accounts_are_not_combined_for_base_exception():
+    # 既定アカウントの 30 日枠を、追加アカウントの短期窓の base に使わない
+    data = status(
+        opencode_win("opencode:5h", "spare", 70.0, resets_h=2, length_h=5),
+        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        opencode_win("opencode@work:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1), provider="opencode@work"),
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*", "opencode@work:*"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("reserve", "over")
+    assert w.remaining == 10.0
+
+
+def test_opencode_base_slack_missing_is_not_filled_from_short_window():
+    # 代表の 30 日枠で余りを計算できないときは、短期窓の余りを代わりに出さない
+    base = opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D)
+    del base["length"]
+    data = status(
+        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1)),
+        base,
+    )
+    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    w = result.workers[0]
+    assert (w.verdict, w.reason) == ("boost", "spare")
+    assert (w.slack, w.slack_window) == (None, None)
+    assert "余り" not in format_line(result, NOW, "ja")
+
+
 # --- 内訳窓 (part_of) はどの指定でも判定に入れない -------------------------------
 
 

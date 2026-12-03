@@ -440,7 +440,7 @@ class WorkerResult:
                                      # no_agent (Gemini など AI 利用不可) / disabled (監視のみ) /
                                      # free / full / queued / unreachable (local 枠)
     windows: List[str] = field(default_factory=list)  # 判定に使った窓 id
-    remaining: Optional[float] = None   # 代表 (一番悪い) 窓の残り %
+    remaining: Optional[float] = None   # 代表窓の残り %
     status: Optional[str] = None        # 代表窓のペース判定
     resets_at: Optional[str] = None     # 代表窓のリセット時刻 (ISO8601)
     exhausts_at: Optional[str] = None   # 代表窓の枯渇見込み時刻 (ISO8601, over のとき)
@@ -448,7 +448,7 @@ class WorkerResult:
     stale: bool = False
     provider: str = ""                  # リセット権表示用の provider 名 (一意でないとき "")
     local: Optional[Dict[str, int]] = None  # local 枠のとき {running, waiting, capacity}
-    slack: Optional[int] = None         # 一番小さい余り (残り % − リセットまでの時間 %)
+    slack: Optional[int] = None         # 余り (残り % − リセットまでの時間 %)。通常は最小、OpenCode base 適用時は代表窓
     slack_window: Optional[float] = None  # その余りの窓の長さ (秒)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -875,14 +875,16 @@ def default_workers(status: Optional[dict]) -> Dict[str, List[str]]:
     }
 
 
-def _worst(entries: List[dict], floor_percent: float, floor_hours: float, now: datetime, previous_holds: dict,
-           margin_minutes: Optional[float], holds: Dict[str, str],
-           long_margin_minutes: float, previous_spare_holds: dict,
-           spare_holds: Dict[str, str], previous_burst_holds: dict,
-           burst_holds: Dict[str, str], previous_burst_resets: dict,
-           burst_resets: Dict[str, str]) -> Optional[Tuple[dict, str, str]]:
-    """代表窓 = 一番悪い判定の窓 (stop < reserve < go < boost、同順なら残量が少ない方)。"""
-    best: Optional[Tuple[Tuple[int, float], dict, str, str]] = None
+def _judge_all(entries: List[dict], floor_percent: float, floor_hours: float, now: datetime,
+               previous_holds: dict, margin_minutes: Optional[float], holds: Dict[str, str],
+               long_margin_minutes: float, previous_spare_holds: dict,
+               spare_holds: Dict[str, str], previous_burst_holds: dict,
+               burst_holds: Dict[str, str], previous_burst_resets: dict,
+               burst_resets: Dict[str, str]) -> List[Tuple[dict, str, str]]:
+    """全窓を判定して holds / spare_holds / burst_holds の状態更新をし、
+    (窓, verdict, reason) のリストを返す。代表窓の選び直し (OpenCode の base 判定)
+    で判定を再計算しなくて済むように、判定結果をまとめて返す。"""
+    judged: List[Tuple[dict, str, str]] = []
     for entry in entries:
         verdict, reason = _judge(entry, floor_percent, floor_hours, now, previous_holds, margin_minutes,
                                  long_margin_minutes, previous_spare_holds,
@@ -904,13 +906,86 @@ def _worst(entries: List[dict], floor_percent: float, floor_hours: float, now: d
             else:
                 burst_holds.pop(wid, None)
                 burst_resets.pop(wid, None)
-        rem = norm_remaining(entry.get("remaining"))
-        rank = (VERDICT_RANK[verdict], rem if rem is not None else float("inf"))
-        if best is None or rank < best[0]:
-            best = (rank, entry, verdict, reason)
-    if best is None:
+        judged.append((entry, verdict, reason))
+    return judged
+
+
+def _worst_rank(entry: dict, verdict: str) -> Tuple[int, float]:
+    """worst 選びの順位 (verdict の悪い順、同順なら残量が少ない方が悪い)。"""
+    rem = norm_remaining(entry.get("remaining"))
+    return (VERDICT_RANK[verdict], rem if rem is not None else float("inf"))
+
+
+def _pick_worst(judged: List[Tuple[dict, str, str]]) -> Optional[Tuple[dict, str, str]]:
+    """代表窓 = 一番悪い判定の窓 (stop < reserve < go < boost、同順なら残量が少ない方)。"""
+    if not judged:
         return None
-    return best[1], best[2], best[3]
+    return min(judged, key=lambda item: _worst_rank(item[0], item[1]))
+
+
+# OpenCode Go は 5 時間・週間・30 日月の 3 つの制限窓がある。30 日枠が実質の
+# 月間上限 (base quota) で、5 時間と週間は短期のレート制限。アカウントごとに
+# 30 日枠と短期窓が揃っているときは、stop していない短期窓を worst 比較から外す
+# (pace over・burst・端数だけでは 30 日枠に余裕があれば reserve にしない)。
+# stop した短期窓・opencode:free・ほかの provider の窓は比較に残す。
+OPENCODE_BASE_KEY = "30d"
+OPENCODE_SHORT_KEYS = frozenset(("5h", "weekly"))
+
+
+def _opencode_provider(provider: Any) -> bool:
+    """OpenCode Go の既定アカウント・追加アカウントの provider ID なら True。"""
+    if provider == "opencode":
+        return True
+    if not isinstance(provider, str):
+        return False
+    account = account_identity(provider)
+    return account is not None and account[0] == "opencode"
+
+
+def _opencode_base_candidates(
+        judged: List[Tuple[dict, str, str]]) -> Optional[List[Tuple[dict, str, str]]]:
+    """OpenCode Go の base 判定に使う候補窓のリスト。
+
+    アカウント (`opencode` / `opencode@work` など) ごとに 30 日枠と短期窓
+    (5 時間 / 週間) の両方があるときだけ、そのアカウントの stop していない
+    短期窓を worst 比較から外したリストを返す。30 日枠または短期窓が無い
+    アカウントだけなら None (従来の worst-of)。base 判定を適用しても、stop
+    した短期窓・判定専用の free 窓・ほかの provider の窓は候補に残る。"""
+    bases: Set[str] = set()
+    shorts: Set[str] = set()
+    for entry, _verdict, _reason in judged:
+        provider, key = entry.get("provider"), entry.get("key")
+        if not _opencode_provider(provider) or not isinstance(key, str):
+            continue
+        if key == OPENCODE_BASE_KEY:
+            bases.add(provider)
+        elif key in OPENCODE_SHORT_KEYS:
+            shorts.add(provider)
+    rebased = bases & shorts
+    if not rebased:
+        return None
+    return [item for item in judged
+            if not (item[0].get("provider") in rebased
+                    and item[0].get("key") in OPENCODE_SHORT_KEYS
+                    and item[1] != "stop")]
+
+
+def _pick_worker(judged: List[Tuple[dict, str, str]], entries: List[dict],
+                 now: datetime) -> Tuple[Optional[Tuple[dict, str, str]],
+                                         Tuple[Optional[int], Optional[float]]]:
+    """代表窓と余りを選ぶ。OpenCode Go の base 判定が効くときは余りも代表窓だけにし、
+    判定専用窓が代表のときは合成された長さで誤った余りを出さない。"""
+    candidates = _opencode_base_candidates(judged)
+    picked = _pick_worst(candidates if candidates is not None else judged)
+    if picked is None:
+        return None, (None, None)
+    entry = picked[0]
+    if candidates is not None:
+        if entry.get("id") in ROUTING_ONLY_WINDOWS:
+            return picked, (None, None)
+        got_slack = window_slack(entry, now)
+        return picked, (got_slack if got_slack is not None else (None, None))
+    return picked, pick_slack(entries, now)
 
 
 def evaluate(status: Optional[dict], routing_cfg: "Routing",
@@ -1014,15 +1089,15 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
             # 未指定の窓は表示だけに使い、通常の hold に影響させない。
             display_holds = (dict(holds) if not matched or providers & errors
                              or any(_is_stale_window(w, stale_min, now) for w in data_windows) else holds)
-            picked = _worst(display_windows, floor, floor_hours, now, previous_holds,
-                            margin_minutes, display_holds, long_margin_minutes, previous_spare_holds,
-                            dict(spare_holds) if display_holds is not holds else spare_holds,
-                            previous_burst_holds,
-                            dict(burst_holds) if display_holds is not holds else burst_holds,
-                            previous_burst_resets,
-                            dict(burst_resets) if display_holds is not holds else burst_resets)
+            judged = _judge_all(display_windows, floor, floor_hours, now, previous_holds,
+                                margin_minutes, display_holds, long_margin_minutes, previous_spare_holds,
+                                dict(spare_holds) if display_holds is not holds else spare_holds,
+                                previous_burst_holds,
+                                dict(burst_holds) if display_holds is not holds else burst_holds,
+                                previous_burst_resets,
+                                dict(burst_resets) if display_holds is not holds else burst_resets)
+            picked, (slack, slack_window) = _pick_worker(judged, display_windows, now)
             entry = picked[0] if picked else {}
-            slack, slack_window = pick_slack(display_windows, now)
             workers.append(WorkerResult(
                 name=name, verdict="stop", reason="disabled",
                 windows=[w["id"] for w in display_windows if isinstance(w.get("id"), str)],
@@ -1066,13 +1141,13 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
             workers.append(WorkerResult(name=name, verdict="unknown", reason="missing",
                                         provider=_one_provider(providers)))
             continue
-        picked = _worst(matched, floor, floor_hours, now, previous_holds, margin_minutes, holds,
-                        long_margin_minutes, previous_spare_holds, spare_holds,
-                        previous_burst_holds, burst_holds,
-                        previous_burst_resets, burst_resets)
+        judged = _judge_all(matched, floor, floor_hours, now, previous_holds, margin_minutes, holds,
+                            long_margin_minutes, previous_spare_holds, spare_holds,
+                            previous_burst_holds, burst_holds,
+                            previous_burst_resets, burst_resets)
+        picked, (slack, slack_window) = _pick_worker(judged, matched, now)
         assert picked is not None
         entry, verdict, reason = picked
-        slack, slack_window = pick_slack(matched, now)
         until = burn.get(name)
         # local 枠だけのワーカーは「使い切りモードで reserve/stop を boost に格上げ」
         # の対象外 (ローカルサーバーに残量の概念が無く、待ち・満杯は実測なので)。

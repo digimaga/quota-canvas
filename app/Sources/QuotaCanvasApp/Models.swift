@@ -296,7 +296,7 @@ struct RoutingWorkerStatus: Decodable, Identifiable {
     var verdict: String?      // stop | reserve | go | boost | unknown
     var reason: String?       // exhausted / below_floor / over / tight / on_track / spare /
                               // fresh / burn / disabled / stale / missing / missing_status / error / broken
-    var remaining: Double?    // 代表（一番悪い）窓の残り %
+    var remaining: Double?    // 代表窓の残り %
     var resetsAtRaw: String?
     var burnUntilRaw: String? // 使い切りモードの期限（有効なときだけ）
     var stale: Bool?

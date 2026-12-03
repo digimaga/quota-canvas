@@ -261,6 +261,18 @@ The app finds the CLI at the path stored in its settings (default
   weekly windows (`gemini:argon`, plus any other `gemini-<model>-wtu-weekly` bucket) and Antigravity-Claude (`gemini:claude`, `gemini:claude_5h`) windows;
   split it with an explicit `[routing.workers]` (e.g.
   `gemini = ["gemini:weekly", "gemini:5h"]` / `argon = ["gemini:argon"]`).
+  OpenCode Go is the exception: its 30-day window (`opencode:30d`) is the base quota and its
+  5-hour / weekly windows are short-term rate limits. For each OpenCode Go account, including
+  extra accounts, when the matched windows include both that account's 30-day window and a
+  short-term window, short-term windows whose own judgment is not `stop` are left out of the
+  worst-of comparison. The representative window (`remaining` / `status` / `resets_at` /
+  `exhausts_at`) is then normally the 30-day window, while a `stop` short-term window still
+  competes and normally wins; pace over, burst or rounding alone does not override the base
+  window. Other matched windows, such as an explicitly named `opencode:free` or another
+  provider in a mixed worker, stay in the comparison. Without a 30-day window and a
+  short-term window for the same account, the worst-of applies unchanged. In the text `line`,
+  the slack shown for the worker then follows the representative window and is omitted if it
+  cannot be calculated there, instead of using the smallest slack across windows.
   Never blocks anything by itself — an `unknown` verdict must not stop the app or the
   session from starting (fail-open). The engine itself never acts on `routing`; it is
   information only. Mode state is stored in the platform data directory.
