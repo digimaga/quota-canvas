@@ -11,7 +11,7 @@ Embedded in the desktop like wallpaper — your icons stay on top, and windows c
 ## Features
 
 - Embed the panel on the desktop: choose a display, one of eight positions, width, opacity, and whether it appears in front of or behind desktop icons.
-- View recommendations, quota cards, and Codex reset credits in the menu bar.
+- View recommendations, quota cards, and reset credits (Codex, and GLM Reset Cards) in the menu bar.
 - Receive notifications about quota status, expired sign-in for configured credentials, and long windows projected to leave quota unused before reset.
 - See usage pace, projected exhaustion, and history.
 - Show an incident from the official status page (Claude, OpenAI/Codex, Gemini) as a small mark beside the service name — informational only, so routing and recommendations never change because of it.
@@ -25,7 +25,7 @@ Embedded in the desktop like wallpaper — your icons stay on top, and windows c
 | --- | --- | --- |
 | Claude | 5-hour, weekly, and model-specific weekly quota windows | Logged-in Claude Code credentials in Keychain |
 | Codex | Quota windows and reset credits | Logged-in Codex CLI credentials |
-| GLM | Token and credit quota windows, the MCP time limit, and remaining credits | API key in Keychain or `ZAI_API_KEY` |
+| GLM | Token and credit quota windows, the MCP time limit, remaining credits, and Reset Cards | API key in Keychain or `ZAI_API_KEY` |
 | Grok | Quota window and product breakdown | Logged-in Grok CLI credentials |
 | Gemini | Antigravity weekly and 5-hour windows, including the separate Argon weekly window (and any other per-model weekly window the plan returns) and Claude / GPT | Antigravity CLI (`agy`) login |
 | OpenRouter | API key quota window or usage / remaining limit, and account credits when available | API key in Keychain or `OPENROUTER_API_KEY` |
@@ -194,7 +194,7 @@ does not combine quotas, select keys automatically, or inject keys into workers.
 - The English display labels the spare state `Spare` and the tight state `Maxing out`.
 - On each reset, the final usage is saved in `periods.jsonl` (the latest 20 per window) and the next period's card shows the previous remaining amount.
 - Once a window's reset time has passed, it is treated as reset — 0% used, with the next reset estimated from the window length — for both display and routing verdicts, even while the service API still returns pre-reset values.
-- The header and `pick` recommend a service to use now. The score is the amount projected to expire unused × window length ÷ time until reset. Services that are over pace, below 5% remaining, failing to fetch, or waiting for reset are excluded, and Muse (a chat service, not for coding) is never recommended; the score is halved when a window shorter than a day has less than 20% remaining and multiplied by 1.5 for a Codex reset credit expiring within 24 hours. If `status.json` is absent or more than 20 minutes old, `pick` fetches usage once without sending anything to the screen.
+- The header and `pick` recommend a service to use now. The score is the amount projected to expire unused × window length ÷ time until reset. Services that are over pace, below 5% remaining, failing to fetch, or waiting for reset are excluded, and Muse (a chat service, not for coding) is never recommended; the score is halved when a window shorter than a day has less than 20% remaining and multiplied by 1.5 for a reset credit (Codex or GLM) expiring within 24 hours. If `status.json` is absent or more than 20 minutes old, `pick` fetches usage once without sending anything to the screen.
 
 ### External event hooks (advanced)
 
@@ -419,6 +419,12 @@ fi
 This example also prevents startup on other nonzero exits, such as an invalid name. `unknown` exits 0, so it continues. Putting `check` in SessionStart alone does not make exit code 3 block Claude Code startup.
 
 In an agent instruction file such as `CLAUDE.md` or `AGENTS.md`, you can write: “Prefer `boost` workers, do not use `stop` workers, and prefer another worker over `reserve` when possible.” This is an instruction to the agent; use `check` in the launcher to block a `stop` worker.
+
+Optional integrations for other launchers live in `integrations/` (their READMEs are in Japanese):
+
+- [Orca agent gate](integrations/orca/README.md): checks the verdict and an optional concurrency limit before Orca starts an agent CLI.
+- [OpenCode quota guard](integrations/opencode/README.md): re-checks the selected provider's worker on every request in OpenCode, including OpenDesign Go key injection.
+- [Pi DeepSeek lease gate](integrations/pi/README.md): takes a ds-gate lease before Pi sends a request to a local DeepSeek server.
 
 ## Development
 
