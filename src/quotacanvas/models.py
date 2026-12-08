@@ -152,6 +152,8 @@ class Pace:
     # per day elapsed so far (today included). None where history doesn't cover that day.
     burst_rate_per_day: Optional[float] = None   # last-2h rate, only when clearly faster than rate_per_day
     burst_exhausts_at: Optional[datetime] = None  # when 100% is reached at the burst rate, if before the reset
+    # (OpenCode Go / Command Code Go の短期窓カードは、30 日枠基準の表示に寄せたとき
+    #  通常ペースで尽きる時刻もここに移す: cli._rebase_short_pace)
     previous_used: Optional[float] = None         # final used % of the previous period (filled by cli)
     # advice = "bedtime" のときだけ載る: 次に寝る時刻 (リセットのほうが先なら None、
     # 睡眠中は None = 従来どおりリセット基準の表示)。表示側の締切「寝るまで」用。

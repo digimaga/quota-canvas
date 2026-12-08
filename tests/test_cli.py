@@ -812,3 +812,71 @@ def test_config_init_finds_example_in_cwd(monkeypatch, tmp_path):
     rc = cli.main(["--config", str(target), "config", "--init"])
     assert rc == 0
     assert target.read_text(encoding="utf-8") == example_text
+
+
+# ------------------------------- build_cards: 30 日枠が base の provider の短期窓
+
+def _base_quota_usage(provider: str, used_30d: float):
+    week = timedelta(days=7)
+    month = timedelta(days=30)
+    weekly = Window(provider, "weekly", "週間", 8.1,
+                    NOW + week - timedelta(hours=4), week)
+    monthly = Window(provider, "30d", "30日", used_30d,
+                     NOW + timedelta(days=8, hours=19), month)
+    return ProviderUsage(provider, "Command Code GOAT", [weekly, monthly], None, NOW)
+
+
+def _card_of(cards, key):
+    return next(p for _, p in cards if p is not None and p.window.key == key)
+
+
+def test_build_cards_short_window_follows_spare_30d(tmp_path):
+    """リセット直後の週間枠だけが速くても、30 日枠に余裕があればペース超過にしない。"""
+    from quotacanvas.history import History
+    from quotacanvas.models import PaceStatus
+
+    usage = _base_quota_usage("commandcode", 61.9)
+    cards = cli.build_cards([usage], History(tmp_path / "history.jsonl"), NOW)
+    weekly = _card_of(cards, "weekly")
+    assert _card_of(cards, "30d").status is PaceStatus.SPARE
+    assert weekly.status is PaceStatus.SPARE
+    assert weekly.exhausts_at is None
+    assert weekly.burst_exhausts_at is not None  # 「このペースだと〜に尽きる見込み」は残す
+    # gate の材料 (status.json windows) は変えない
+    raw = dict((p.window.key, p) for _, p in cli.all_window_paces(
+        [usage], History(tmp_path / "history.jsonl"), NOW))
+    assert raw["weekly"].status is PaceStatus.OVER
+
+
+def test_build_cards_short_window_stays_over_when_30d_over(tmp_path):
+    from quotacanvas.history import History
+    from quotacanvas.models import PaceStatus
+
+    usage = _base_quota_usage("opencode", 95.0)
+    cards = cli.build_cards([usage], History(tmp_path / "history.jsonl"), NOW)
+    assert _card_of(cards, "30d").status is PaceStatus.OVER
+    assert _card_of(cards, "weekly").status is PaceStatus.OVER
+
+
+def test_build_cards_other_provider_weekly_over_unchanged(tmp_path):
+    from quotacanvas.history import History
+    from quotacanvas.models import PaceStatus
+
+    usage = _base_quota_usage("claude", 61.9)
+    cards = cli.build_cards([usage], History(tmp_path / "history.jsonl"), NOW)
+    assert _card_of(cards, "weekly").status is PaceStatus.OVER
+
+
+def test_build_cards_short_window_below_floor_stays_over(tmp_path):
+    """残りが floor 未満 (gate が stop にする) の短期窓は 30 日枠に寄せない。"""
+    from quotacanvas.history import History
+    from quotacanvas.models import PaceStatus
+
+    week = timedelta(days=7)
+    weekly = Window("opencode", "weekly", "週間", 96.0, NOW + timedelta(days=2), week)
+    monthly = Window("opencode", "30d", "30日", 61.9,
+                     NOW + timedelta(days=8, hours=19), timedelta(days=30))
+    usage = ProviderUsage("opencode", "OpenCode Go", [weekly, monthly], None, NOW)
+    cards = cli.build_cards([usage], History(tmp_path / "history.jsonl"), NOW)
+    assert _card_of(cards, "30d").status is PaceStatus.SPARE
+    assert _card_of(cards, "weekly").status is PaceStatus.OVER

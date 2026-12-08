@@ -32,7 +32,7 @@ from .atomic import atomic_write
 from .history import History, _parse_iso
 from .hooks import HookRunner
 from .lastgood import LastGood
-from .models import ROUTING_ONLY_WINDOWS, Pace, ProviderUsage
+from .models import ROUTING_ONLY_WINDOWS, Pace, PaceStatus, ProviderUsage
 from .notifications import is_auto_refresh_message
 from . import refresh as refresh_mod
 from .refresh import REFRESH_MIN_GAP, request_refresh, wait_for_wakeup
@@ -203,11 +203,45 @@ def _window_pace(window, usage: ProviderUsage, history: History, now: datetime,
     return pace
 
 
+_BASE_OK = (PaceStatus.SPARE, PaceStatus.ON_TRACK, PaceStatus.TIGHT)
+
+
+def _rebase_short_pace(pace: Pace, usage: ProviderUsage, base_pace,
+                       floor_percent: float = 5.0) -> Pace:
+    """月間プールが実質の上限の provider (gate.BASE_QUOTA_WINDOWS: OpenCode Go /
+    Command Code Go) の短期窓 (5 時間・週間) のカードを、振り分け判定と同じく
+    30 日枠基準で見せる。短期窓だけのペース超過で、30 日枠が超過していない
+    (余裕あり・適正) なら「ペース超過」にせず 30 日枠の状態を出し、尽きる時刻は
+    「このペースだと〜に尽きる見込み」(burst_exhausts_at) に移す。
+    使い切り (exhausted)・残りが floor_percent 未満 (gate が stop にする床割れ)・
+    30 日枠自体の超過・不明はそのまま。表示専用で、
+    status.json の windows (gate の材料) は変えない。"""
+    if pace.status is not PaceStatus.OVER or 100.0 - pace.window.used_percent < floor_percent:
+        return pace
+    canonical = gate._base_quota_provider(usage.provider)
+    if canonical is None:
+        return pace
+    base_key, short_keys = gate.BASE_QUOTA_WINDOWS[canonical]
+    window = pace.window
+    if window.part_of is not None or window.key not in short_keys:
+        return pace
+    base = next((w for w in usage.windows
+                 if w.part_of is None and w.key == base_key), None)
+    if base is None:
+        return pace
+    base_status = base_pace(base).status
+    if base_status not in _BASE_OK:
+        return pace
+    candidates = [at for at in (pace.exhausts_at, pace.burst_exhausts_at) if at is not None]
+    return replace(pace, status=base_status, exhausts_at=None,
+                   burst_exhausts_at=min(candidates) if candidates else None)
+
+
 def build_cards(usages: List[ProviderUsage], history: History, now: datetime,
                 order: Optional[List[str]] = None,
                 early_tolerance: float = 10.0, end_tolerance: float = 2.0,
                 provider_windows: Optional[Dict[str, Set[str]]] = None,
-                sleep: Optional[Sleep] = None) -> List[Card]:
+                sleep: Optional[Sleep] = None, floor_percent: float = 5.0) -> List[Card]:
     """`order` (config display.windows / --only) があれば、その窓 ID の順番どおりに
     並べ、無い窓は出さない。無ければ長い窓を先に（大きいカード）、次に provider 順。
     `provider_windows` (config providers.<p>.windows) があれば、各サービスその窓
@@ -215,6 +249,8 @@ def build_cards(usages: List[ProviderUsage], history: History, now: datetime,
     `sleep` (config pacing.sleep) があれば、skip に入っていないサービスの
     ペース判定を「起きている時間」で行う。advice = "bedtime" なら、寝る時刻が
     締切のときに備えて Pace.bedtime_at も載せる。
+    `floor_percent` (config routing.floor_percent) は 30 日枠基準の表示に寄せない
+    短期窓の残りの下限 (_rebase_short_pace)。
     内訳窓 (part_of 付き) は自分の key/id ではなく「親窓が残るかどうか」で
     残り、並び順も親窓の直後に合わせる。"""
     pos = {wid: i for i, wid in enumerate(order)} if order else None
@@ -251,6 +287,10 @@ def build_cards(usages: List[ProviderUsage], history: History, now: datetime,
             if pos is not None and sort_w.id not in pos:
                 continue
             pace = _window_pace(w, u, history, now, early_tolerance, end_tolerance, sleep)
+            pace = _rebase_short_pace(
+                pace, u, lambda b: _window_pace(b, u, history, now, early_tolerance,
+                                                end_tolerance, sleep),
+                floor_percent)
             after = 0 if parent is None else 1  # 内訳は親の直後
             if pos is not None:
                 key = (0, pos[sort_w.id], after)
@@ -2129,7 +2169,8 @@ def main(argv=None) -> int:
                             early_tolerance=cfg.pacing.early_tolerance, end_tolerance=cfg.pacing.end_tolerance,
                             provider_windows={name: cfg.providers.windows_for(name)
                                               for name in cfg.providers.windows},
-                            sleep=cfg.pacing.sleep)
+                            sleep=cfg.pacing.sleep,
+                            floor_percent=cfg.routing.floor_percent)
         rec = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                         end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
                         exclude=_monitor_providers(cfg))
@@ -2322,7 +2363,8 @@ def main(argv=None) -> int:
                                 early_tolerance=cfg.pacing.early_tolerance, end_tolerance=cfg.pacing.end_tolerance,
                                 provider_windows={name: cfg.providers.windows_for(name)
                                                   for name in cfg.providers.windows},
-                                sleep=cfg.pacing.sleep)
+                                sleep=cfg.pacing.sleep,
+                                floor_percent=cfg.routing.floor_percent)
             # status.json の "windows" (表示フィルタ前の全窓) 用。判定材料なので
             # [routing].enabled に関係なく毎周回作る (compute_pace は純粋計算だけ)。
             windows_all = all_window_paces(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
