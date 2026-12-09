@@ -323,4 +323,4 @@
 "ログイン状態はアプリ専用の WebKit 領域に、取得した利用枠はデータフォルダの muse-usage.json に保存されます。アプリが 5 分ごとに更新し、「削除」で両方を消します。" = "The login stays in the app-private WebKit store; parsed usage is saved as muse-usage.json in the data folder and refreshed by the app every 5 minutes. \"Delete\" removes both.";
 "上限到達・クレジットで継続（有料）" = "Limit reached; continuing on credits (paid)";
 "Codex の上限到達後もクレジットを使う（有料）" = "Keep using credits after the Codex limit is reached (paid)";
-"オンにすると、Codex の利用枠が 0% でもクレジット残高があれば stop にせず go にします。" = "When on, Codex workers stay go instead of stop while the plan limit is at 0% if a credit balance remains.";
+"オンにすると、Codex の利用枠が 0% でもクレジット残高があれば stop にせず go にします。" = "When on, Codex workers stay go instead of stop while a credit balance remains, even after the plan limit is used up.";

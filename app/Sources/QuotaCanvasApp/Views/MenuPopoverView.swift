@@ -9,6 +9,9 @@ struct MenuPopoverView: View {
     @Environment(\.openSettings) private var openSettings
 
     @State private var pauseBusy = false
+    /// config の routing.use_credits に "codex" があるか。nil = まだ読めていない。
+    @State private var codexCredits: Bool?
+    @State private var creditsBusy = false
     @State private var alertMessage: String?
     /// 詳細表示（今までの複数行カード）。既定は簡易表示（カード 1 行）。
     @AppStorage("menuDetailedCards") private var detailedCards = false
@@ -30,7 +33,10 @@ struct MenuPopoverView: View {
         .padding(12)
         .frame(width: 360)
         .background(PopoverScreenReader(visibleHeight: $screenVisibleHeight))
-        .task { await statusStore.refresh() }
+        .task {
+            await statusStore.refresh()
+            codexCredits = try? await EngineClient().getConfig().routingUsesCodexCredits
+        }
         .alert("エラー", isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
@@ -65,6 +71,52 @@ struct MenuPopoverView: View {
             .toggleStyle(.switch)
             .controlSize(.mini)
             Spacer()
+        }
+        codexCreditsToggle
+    }
+
+    /// Codex の上限到達後もクレジット（有料）で使い続けるか（routing.use_credits）。
+    /// Codex のカードか残高があるときだけ出す。設定画面の振り分けタブと同じ設定。
+    @ViewBuilder
+    private var codexCreditsToggle: some View {
+        let hasCodex = (statusStore.status?.cards ?? []).contains { $0.provider == "codex" }
+            || (statusStore.status?.balances ?? []).contains { $0.provider == "codex" }
+        if hasCodex, let enabled = codexCredits {
+            HStack {
+                Toggle(isOn: Binding(get: { enabled }, set: { value in
+                    // 保存中の連打は受け付けない（同期で印を立ててから非同期に保存する）
+                    guard !creditsBusy else { return }
+                    creditsBusy = true
+                    let previous = codexCredits
+                    codexCredits = value
+                    Task { await setCodexCredits(value, previous: previous) }
+                })) {
+                    Label("Codex の上限到達後もクレジットを使う（有料）", systemImage: "creditcard")
+                        .font(.caption)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(creditsBusy)
+                Spacer()
+            }
+        }
+    }
+
+    /// 呼び出し側で creditsBusy を立て、表示を value にしてから呼ぶ。
+    private func setCodexCredits(_ value: Bool, previous: Bool?) async {
+        defer { creditsBusy = false }
+        do {
+            let client = EngineClient()
+            let saved = try await client.updateConfig { $0.routingUsesCodexCredits = value }
+            codexCredits = saved.routingUsesCodexCredits
+            // 判定と表示をすぐ作り直させる。失敗してもエンジンは config の変更を
+            // 自動で読み直すので、保存済みの設定は戻さない
+            try? await client.refresh()
+            EngineClient.scheduleArtifactReload()
+            await statusStore.refresh()
+        } catch {
+            codexCredits = previous
+            alertMessage = error.localizedDescription
         }
     }
 
