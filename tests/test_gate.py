@@ -1078,6 +1078,45 @@ def test_use_credits_requires_all_providers_in_worker():
     assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
 
 
+# --- 表示用 credit_providers (カードのバッジ判定) --------------------------------
+
+def _bal(provider="codex", amount=100, currency="credits", label=None,
+         stale_error=None):
+    item = {"provider": provider, "name": provider, "currency": currency,
+            "amount": amount}
+    if label is not None:
+        item["label"] = label
+    if stale_error is not None:
+        item["stale_error"] = stale_error
+    return item
+
+
+def test_credit_providers_returns_providers_with_credit_balance():
+    balances = [_bal("codex", 500), _bal("glm", 10)]
+    assert gate.credit_providers(["codex", "glm"], balances) == frozenset({"codex", "glm"})
+
+
+def test_credit_providers_requires_provider_in_use_credits():
+    assert gate.credit_providers(["glm"], [_bal("codex", 500)]) == frozenset()
+
+
+@pytest.mark.parametrize("balance", [
+    _bal("codex", 0),
+    _bal("codex", 500, label="残り枠"),
+    _bal("codex", 500, currency="USD"),
+    _bal("codex", 500, stale_error="HTTP 429"),
+    _bal("codex", float("nan")),
+])
+def test_credit_providers_rejects_unusable_balances(balance):
+    assert gate.credit_providers(["codex"], [balance]) == frozenset()
+
+
+def test_credit_providers_tolerates_broken_input():
+    assert gate.credit_providers(None, None) == frozenset()
+    assert gate.credit_providers(["codex"], [None, "x", {}]) == frozenset()
+    assert gate.credit_providers(["codex"], "broken") == frozenset()
+
+
 # --- line の文字列 (ja は quota-gate と同じ形) ------------------------------------
 
 

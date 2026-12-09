@@ -16,7 +16,8 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 from .atomic import atomic_write as _atomic_write
 from .platform_support.paths import data_dir
 from .config import Config
-from .gate import evaluate, format_line, format_model_lines, off_providers
+from .gate import (credit_providers, evaluate, format_line, format_model_lines,
+                   off_providers)
 from .i18n import t
 from .models import Pace, PaceStatus, ProviderUsage
 from .providers import local as local_provider
@@ -53,10 +54,14 @@ def _finite_percent(value: Any) -> Optional[float]:
 
 
 def _card(pu: ProviderUsage, pace: Optional[Pace], now: datetime,
-          monitor_only: bool = False) -> Optional[Dict[str, Any]]:
+          monitor_only: bool = False,
+          credit_in_use: bool = False) -> Optional[Dict[str, Any]]:
     """カード 1 枚ぶんの dict。取得失敗 (pace=None) は None を返し errors に入れる。
     monitor_only (振り分けで監視のみ) なら status_label を「監視のみ」にし、
-    "monitor_only": true を足す (status は実際の状態のまま)。"""
+    "monitor_only": true を足す (status は実際の状態のまま)。
+    credit_in_use (use_credits の provider でクレジット残高あり) かつ上限到達
+    (EXHAUSTED) なら status_label を「クレジット使用」にし、advice もクレジット版、
+    "credit_in_use": true を足す (status は EXHAUSTED のまま)。監視のみが優先。"""
     if pace is None:
         return None
     win = pace.window
@@ -67,6 +72,8 @@ def _card(pu: ProviderUsage, pace: Optional[Pace], now: datetime,
         logging.getLogger(__name__).warning(
             "status: %s の使用率が非有限のためカードから除外します", win.id)
         return None
+    credits = (bool(credit_in_use) and not monitor_only
+               and pace.status is PaceStatus.EXHAUSTED)
     item = {
         "id": win.id,
         "provider": pu.provider,
@@ -76,12 +83,15 @@ def _card(pu: ProviderUsage, pace: Optional[Pace], now: datetime,
         "remaining": remaining,
         "status": pace.status.value,
         "status_label": t(_STATUS_LABEL[pace.status]),
-        "advice": advice_text(pace, False, now),
+        "advice": advice_text(pace, False, now, on_credits=credits),
         "resets_at": _iso(win.resets_at),
     }
     if monitor_only:
         item["status_label"] = t("render.badge.monitor_only")
         item["monitor_only"] = True  # アプリはこのとき状態色でなく専用色で描く
+    elif credits:
+        item["status_label"] = t("render.badge.credits")
+        item["credit_in_use"] = True  # アプリは go 相当の色で描く
     if win.reset_estimated:
         item["reset_estimated"] = True  # リセット済みとみなした窓。resets_at は推定値
     if pu.fetched_at is not None:
@@ -273,6 +283,31 @@ def _provider_fetches(usages: Sequence[ProviderUsage]) -> Dict[str, dict]:
         }
     return out
 
+
+def _balance_dicts(usages: Sequence[ProviderUsage]) -> List[Dict[str, Any]]:
+    """status.json の "balances" (gate.credit_providers が読む形) を作る。"""
+    return [dict(provider=u.provider, name=u.name, currency=b.currency,
+                 amount=b.amount, label=b.label, text=b.text,
+                 fetched_at=_iso(u.fetched_at),
+                 stale_error=u.stale_error)
+            for u in usages for b in u.balances
+            if _finite(b.amount)]
+
+
+def credit_in_use(cfg: Config, usages: Sequence[ProviderUsage]) -> frozenset:
+    """[routing] use_credits に入っていて、クレジット残高がある provider 名。
+
+    status.json の balances と同じ形に直して gate.credit_providers に渡す。
+    routing.enabled に関係なく設定があれば効かせる (表示だけの判定)。
+    判定の失敗で表示を落とさない (空集合を返す)。
+    """
+    try:
+        return credit_providers(getattr(cfg.routing, "use_credits", None),
+                                _balance_dicts(usages))
+    except Exception:  # noqa: BLE001 - 表示ヒントなので失敗しても描画は続ける
+        return frozenset()
+
+
 #: status.json の service_status に載せる状態 (service_status.STATES と同じ)。
 _SERVICE_STATES = frozenset({"operational", "degraded", "outage", "unknown"})
 
@@ -333,13 +368,15 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
     """
     # routing 無効でも、自動で監視のみの provider (Muse) は off=None で拾える
     monitor = off_providers(cfg.routing, off if cfg.routing.enabled else None)
+    credits = credit_in_use(cfg, usages)
     card_items = []
     for pu, pace in cards:
         if pace is not None and pace.window.part_of is not None:
             # 内訳窓 (part_of 付き) は親カードの一部なので、メニューバー
             # アプリが別カードとして表示しないよう cards から除く
             continue
-        item = _card(pu, pace, now, monitor_only=pu.provider in monitor)
+        item = _card(pu, pace, now, monitor_only=pu.provider in monitor,
+                     credit_in_use=pu.provider in credits)
         if item is not None:
             card_items.append(item)
     # ローカル LLM サーバー (providers.local) の並列枠も窓と同じ形で載せる
@@ -358,12 +395,7 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
             if pace is not None
             for item in (_window_item(pu, pace),) if item is not None
         ] + local_items,
-        "balances": [dict(provider=u.provider, name=u.name, currency=b.currency,
-                          amount=b.amount, label=b.label, text=b.text,
-                          fetched_at=_iso(u.fetched_at),
-                          stale_error=u.stale_error)
-                     for u in usages for b in u.balances
-                     if _finite(b.amount)],
+        "balances": _balance_dicts(usages),
         "errors": [
             {"provider": u.provider, "name": u.name, "error": u.error}
             for u in usages if u.error

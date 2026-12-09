@@ -10,11 +10,11 @@ import pytest
 from PIL import Image
 
 from quotacanvas.config import load_config
-from quotacanvas.models import PaceStatus, ProviderUsage, ResetCredit, Window
+from quotacanvas.models import Balance, Pace, PaceStatus, ProviderUsage, ResetCredit, Window
 from quotacanvas.pacing import compute_pace
 from quotacanvas.render import advice_text
 from quotacanvas.recommend import Recommendation
-from quotacanvas.status import build_status, write_frame, write_status
+from quotacanvas.status import _card, build_status, write_frame, write_status
 
 NOW = datetime(2026, 10, 24, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -519,6 +519,87 @@ def test_build_status_marks_muse_monitor_only_automatically(tmp_path):
     claude = next(c for c in cards if c["provider"] == "claude")
     assert muse["monitor_only"] is True and muse["status_label"] == "監視のみ"
     assert "monitor_only" not in claude
+
+
+def _exhausted_pace(win):
+    return Pace(window=win, status=PaceStatus.EXHAUSTED, elapsed_fraction=1.0,
+                ideal_used_percent=100.0, rate_per_day=None,
+                projected_end_percent=None, exhausts_at=None,
+                sustainable_per_day=None, adjust_percent=None)
+
+
+def test_card_marks_credit_in_use_for_exhausted_with_balance(tmp_path):
+    # use_credits の provider にクレジット残高があると、上限到達でも
+    # status_label を「クレジット使用」にし、advice もクレジット版にする。
+    win = _win("codex", "weekly", 100.0)
+    pu = ProviderUsage("codex", "Codex Pro", [win], None, NOW,
+                       balances=[Balance("credits", 500)])
+    pace = _exhausted_pace(win)
+    card = _card(pu, pace, NOW, credit_in_use=True)
+    assert card["status"] == "exhausted"  # status は実際の状態のまま
+    assert card["status_label"] == "クレジット使用"
+    assert card["credit_in_use"] is True
+    assert card["advice"] == advice_text(pace, False, NOW, on_credits=True)
+
+
+def test_card_monitor_only_wins_over_credit_in_use(tmp_path):
+    win = _win("codex", "weekly", 100.0)
+    pu = ProviderUsage("codex", "Codex Pro", [win], None, NOW,
+                       balances=[Balance("credits", 500)])
+    card = _card(pu, _exhausted_pace(win), NOW,
+                 monitor_only=True, credit_in_use=True)
+    assert card["status_label"] == "監視のみ"
+    assert "credit_in_use" not in card
+
+
+def test_card_ignores_credit_in_use_when_not_exhausted(tmp_path):
+    win = _win("codex", "weekly", 5.0)
+    pu = ProviderUsage("codex", "Codex Pro", [win], None, NOW,
+                       balances=[Balance("credits", 500)])
+    card = _card(pu, _pace(win), NOW, credit_in_use=True)
+    assert "credit_in_use" not in card
+    assert card["status_label"] != "クレジット使用"
+
+
+def test_advice_text_on_credits_replaces_exhausted_sentence():
+    win = _win("codex", "weekly", 100.0)
+    pace = _exhausted_pace(win)
+    text = advice_text(pace, False, NOW, on_credits=True)
+    assert "クレジット使用中" in text and "リセットまで" in text
+    assert advice_text(pace, False, NOW) == advice_text(
+        pace, False, NOW, on_credits=False)
+    no_reset = Window("codex", "weekly", "週間", 100.0, None, timedelta(days=7))
+    assert advice_text(_exhausted_pace(no_reset), False, NOW,
+                       on_credits=True) == "クレジット使用中"
+
+
+def test_build_status_marks_credit_in_use_card(tmp_path):
+    cfg = _cfg(tmp_path, '[routing]\nuse_credits = ["codex"]\n')
+    win = _win("codex", "weekly", 100.0)
+    pu = ProviderUsage("codex", "Codex Pro", [win], None, NOW,
+                       balances=[Balance("credits", 500)])
+    card = build_status(cfg, [(pu, _exhausted_pace(win))], [pu], NOW)["cards"][0]
+    assert card["status"] == "exhausted"
+    assert card["status_label"] == "クレジット使用"
+    assert card["credit_in_use"] is True
+
+
+@pytest.mark.parametrize("text,balance,stale", [
+    ('', Balance("credits", 500), None),  # use_credits が空
+    ('[routing]\nuse_credits = ["codex"]\n', Balance("credits", 0), None),
+    ('[routing]\nuse_credits = ["codex"]\n',
+     Balance("credits", 500, label="残り枠"), None),
+    ('[routing]\nuse_credits = ["codex"]\n', Balance("credits", 500), "HTTP 429"),
+])
+def test_build_status_keeps_limit_hit_without_credit_in_use(tmp_path, text, balance, stale):
+    cfg = _cfg(tmp_path, text)
+    win = _win("codex", "weekly", 100.0)
+    pu = ProviderUsage("codex", "Codex Pro", [win], None, NOW,
+                       stale_error=stale, balances=[balance])
+    card = build_status(cfg, [(pu, _exhausted_pace(win))], [pu], NOW)["cards"][0]
+    assert card["status"] == "exhausted"
+    assert card["status_label"] == "上限到達"
+    assert "credit_in_use" not in card
 
 
 def test_build_status_ignores_off_when_routing_disabled(tmp_path):

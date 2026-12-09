@@ -39,7 +39,8 @@ from .refresh import REFRESH_MIN_GAP, request_refresh, wait_for_wakeup
 from .pacing import compute_pace
 from .recommend import recommend
 from .render import default_separator, render, render_error
-from .status import STATUS_PATH, build_status, write_frame, write_status
+from .status import (STATUS_PATH, build_status, credit_in_use, write_frame,
+                     write_status)
 
 log = logging.getLogger("quotacanvas")
 
@@ -751,6 +752,17 @@ def _monitor_providers(cfg: Config) -> frozenset:
         return frozenset()
 
 
+def _credit_in_use(cfg: Config, cards) -> frozenset:
+    """[routing] use_credits の provider のうち、クレジット残高があるもの。
+    routing.enabled に関係なく設定があれば効かせる。失敗しても表示は変えない
+    (_monitor_providers と同じ扱い)。"""
+    try:
+        return credit_in_use(cfg, [pu for pu, _pace in cards])
+    except Exception as exc:  # routing の失敗で表示・常駐は落とさない
+        log.warning("routing: %s", exc)
+        return frozenset()
+
+
 def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
                   recommendation: Optional[str] = None, offset=(0, 0), scale=1.0,
                   service_status: Optional[List[Dict[str, Any]]] = None):
@@ -768,6 +780,7 @@ def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
                   separator=cfg.display.separator or default_separator(),
                   week_start=cfg.display.week_start, scale=scale,
                   monitor_only=_monitor_providers(cfg),
+                  credit_in_use=_credit_in_use(cfg, cards),
                   service_status=service_status)
 
 

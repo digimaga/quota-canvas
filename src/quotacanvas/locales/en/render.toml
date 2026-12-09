@@ -40,6 +40,7 @@ spare = "Spare"
 fresh = "Just reset"
 unknown = "Pending"
 monitor_only = "Monitor only"  # 振り分けで監視のみ。状態語の代わりに出す
+credits = "On credits"  # 上限到達でもクレジット残高で使い続けられる
 
 [badge_short]
 # sub-row status (short). "Just reset" is shown as "Spare" on sub rows
@@ -50,6 +51,7 @@ on_track = "OK"
 spare = "Spare"
 fresh = "Spare"
 unknown = "N/A"
+credits = "Credits"  # 上限到達でもクレジットで使い続けている
 
 [word]
 remaining = "left"
@@ -128,6 +130,8 @@ blocked_by = "{label} limit · resets in {span}"
 [advice]
 no_data = "No data · measuring"
 exhausted_reset = "Limit hit · resets in {span}"
+credits_reset = "Using credits · resets in {span}"
+credits = "Using credits"
 fresh = "The window is open"
 fresh_compact = "Window open"
 burst = "At this pace, gone by {dt}"

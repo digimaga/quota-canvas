@@ -155,6 +155,11 @@ The app finds the CLI at the path stored in its settings (default
   Such providers are also left out of `recommendation` (not even in `ranking`), because
   the user decided not to use them.
 
+- `credit_in_use` on a card — optional (omitted = false); `true` when the provider is
+  listed in `[routing] use_credits` and has a usable credit balance, so an exhausted
+  window keeps working on credits. `status` stays `exhausted`, but `status_label` is
+  「クレジット使用」 and the app/panel draw it in the `tight`/`on_track` purple.
+
 - `status: "fresh"` — right after a reset with barely any usage yet (the old engine
   reported `unknown` here). Meaning: the window is open; the color matches `spare`.
 

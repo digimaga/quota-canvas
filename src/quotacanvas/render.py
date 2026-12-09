@@ -303,6 +303,7 @@ class _S(object):
         self.percent_colors = True  # % の数字を状態色にするか (render が設定)
         self.sep = None  # 文の区切り。None なら文言の " · " のまま (render が設定)
         self.monitor_only = frozenset()  # 監視のみの provider (render が設定)
+        self.credit_in_use = frozenset()  # クレジット残高で使える provider (render が設定)
         self.service_status = {}  # 公式 status 源の状態 {provider: state} (render が設定)
         self.service_status_stale = frozenset()  # 前回値のままの provider (render が設定)
         self.ox = int(offset[0])
@@ -662,7 +663,20 @@ def _prev_line(mp, gauge):
     return t("render.card.prev_left", pct=_num(100.0 - prev))
 
 
-def _sub_note(mp, subs, now=None):
+def _sub_state(s, pace):
+    # type: (_S, Pace) -> Tuple[PaceStatus, str]
+    """サブ行・2 本目のバーの (色に使う状態, 短い文言)。上限到達でも
+    クレジット残高で使える provider (credit_in_use、監視のみ以外) は
+    go 相当の色と「クレ」にする。"""
+    sst = _sub_status(pace.status)
+    provider = pace.window.provider
+    if (sst is PaceStatus.EXHAUSTED and provider in s.credit_in_use
+            and provider not in s.monitor_only):
+        return PaceStatus.TIGHT, t("render.badge_short.credits")
+    return sst, _badge_short(sst)
+
+
+def _sub_note(mp, subs, now=None, on_credits=False):
     # type: (Pace, Sequence[dict], Optional[datetime]) -> Optional[str]
     """F2 後半: 同じサービスの独立サブ窓 (5時間など) が主窓より先に尽きる
     ときの注記 ("5時間枠が 15:30 に尽きる見込み")。複数あるときは最も早く
@@ -675,6 +689,8 @@ def _sub_note(mp, subs, now=None):
         sw = sp.window
         if sw.provider != win.provider or sw.part_of is not None:
             continue
+        if on_credits and sp.status is PaceStatus.EXHAUSTED:
+            continue  # クレジットで使い続けている上限到達は注記しない
         critical = sp.status in (PaceStatus.OVER, PaceStatus.EXHAUSTED)
         earlier = (sp.exhausts_at is not None
                    and (mp.exhausts_at is None or sp.exhausts_at < mp.exhausts_at))
@@ -792,10 +808,13 @@ def _short_left_advice(head, pct, left_in, bedtime_in):
     return t(key, head=head, pct=pct, span=_fmt_span(left_in))
 
 
-def advice_text(pace, compact=False, now=None):
-    # type: (Pace, bool, Optional[datetime]) -> str
+def advice_text(pace, compact=False, now=None, on_credits=False):
+    # type: (Pace, bool, Optional[datetime], bool) -> str
     """One-line advice for a card. All wording lives here: compact=False is
-    the big-card sentence, compact=True the short small-card one."""
+    the big-card sentence, compact=True the short small-card one.
+    on_credits: 上限到達でもクレジット残高で使い続けられる provider のとき
+    (card 描画が credit_in_use のカードでだけ True にする)。文言を
+    「クレジット使用中 · リセットまで あと …」に置き換える。"""
     if now is None:
         now = datetime.now().astimezone()
     st = pace.status
@@ -812,6 +831,10 @@ def advice_text(pace, compact=False, now=None):
     if st is PaceStatus.UNKNOWN:
         return t("render.advice.no_data")
     if st is PaceStatus.EXHAUSTED:
+        if on_credits:
+            if reset_in is not None:
+                return t("render.advice.credits_reset", span=_fmt_span(reset_in))
+            return t("render.advice.credits")
         if reset_in is not None:
             return t("render.advice.exhausted_reset", span=_fmt_span(reset_in))
         return _badge(st)
@@ -1784,9 +1807,14 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
         badge_status = blocked.status      # 止めている窓の状態 (EXHAUSTED)
     badge_color = _STATUS_COLOR[badge_status]
     monitor = win.provider in s.monitor_only
+    on_credits = (not monitor and win.provider in s.credit_in_use
+                  and badge_status is PaceStatus.EXHAUSTED)
     if monitor:
         badge_color = MONITOR
         color = MONITOR  # ゲージの予測ハッチも状態色にしない
+    elif on_credits:
+        # 上限到達でもクレジット残高で使える: バッジと左の帯を go 相当の紫にする
+        badge_color = _STATUS_COLOR[PaceStatus.TIGHT]
 
     s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=badge_color,
@@ -1804,6 +1832,8 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
         badge = _badge(blocked.status)
     elif monitor:
         badge = t("render.badge.monitor_only")
+    elif on_credits:
+        badge = t("render.badge.credits")
     else:
         badge = _badge(badge_status)
     bf = F("w6", 17)
@@ -1977,7 +2007,7 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
                           + s.textlength(t("render.word.used"), font=wf2))
         else:
             num = _window_pct(sw, gauge)
-            txt = _badge_short(_sub_status(sub["pace"].status))
+            txt = _sub_state(s, sub["pace"])[1]
             row_lx = max(row_lx, s.textlength(label, font=lf))
             row_nw = max(row_nw, s.textlength(num, font=nf2))
             row_bw = max(row_bw, s.textlength(txt, font=F("w6", 15)))
@@ -2014,13 +2044,12 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
             s.text((nx, cy), num, font=nf2, fill=TEXT, anchor="lm")
             s.text((tx1, cy), word, font=wf2, fill=TEXT_DIM, anchor="rm")
             continue
-        sst = _sub_status(sp.status)
+        sst, txt = _sub_state(s, sp)
         scol = _STATUS_COLOR[sst]
         lf = _fit_font(s, label, "w6", 16, cw * 0.24, min_size=10)
         s.text((tx0, cy), label, font=lf, fill=TEXT, anchor="lm")
         lx = tx0 + row_lx + 12
         num = _window_pct(sw, gauge)
-        txt = _badge_short(sst)
         nx1 = tx1 - row_bw - 12                   # 数値の右端 (行をまたいで揃える)
         gx1 = nx1 - row_nw - 12
         if gx1 - lx >= 50:
@@ -2040,10 +2069,12 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
 
     # -- 5. advice (bottom row) ----------------------------------------------
     adv_pace = blocked if blocked is not None else mp
-    adv = advice_text(adv_pace, narrow, now)
+    adv = advice_text(adv_pace, narrow, now, on_credits=on_credits)
     # 止められているときは止めている窓が注記の役割を果たすので _sub_note は出さない
-    note = None if blocked is not None else _sub_note(mp, subs, now)  # F2: 先に尽きるサブ窓に触れる
-    color = MONITOR if monitor else advice_color(adv_pace)  # burst の警告が出るときは spare / on_track でも黄 (バッジ・帯は status 色)
+    note = None if blocked is not None else _sub_note(
+        mp, subs, now, on_credits=not monitor and win.provider in s.credit_in_use)  # F2: 先に尽きるサブ窓に触れる
+    color = (MONITOR if monitor else _STATUS_COLOR[PaceStatus.TIGHT] if on_credits
+             else advice_color(adv_pace))  # burst の警告が出るときは spare / on_track でも黄 (バッジ・帯は status 色)
     if note:
         joined = "%s · %s" % (adv, note)
         if s.textlength(joined, F("w6", 22)) <= cw * 1.2:
@@ -2152,9 +2183,14 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
     color = _STATUS_COLOR[bp.status]
     gauge_color = _STATUS_COLOR[mp.status]
     monitor = win.provider in s.monitor_only
+    on_credits = (not monitor and win.provider in s.credit_in_use
+                  and bp.status is PaceStatus.EXHAUSTED)
     if monitor:
         color = MONITOR
         gauge_color = MONITOR  # ゲージの予測ハッチも状態色にしない
+    elif on_credits:
+        # 上限到達でもクレジット残高で使える: バッジと左の帯を go 相当の紫にする
+        color = _STATUS_COLOR[PaceStatus.TIGHT]
 
     s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=color,
@@ -2170,6 +2206,8 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
         badge = _badge(blocked.status)
     elif monitor:
         badge = t("render.badge.monitor_only")
+    elif on_credits:
+        badge = t("render.badge.credits")
     else:
         badge = _badge(bp.status)
     bf = F("w6", 13)
@@ -2264,13 +2302,15 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
 
     # -- 4. reset countdown + reset credits + compact advice ------------------
     credits = list(getattr(main_item[0], "reset_credits", None) or [])
-    adv = advice_text(bp, True, now)
+    adv = advice_text(bp, True, now, on_credits=on_credits)
+    adv_fill = (MONITOR if monitor else _STATUS_COLOR[PaceStatus.TIGHT] if on_credits
+                  else advice_color(bp))
     af, adv_shown = _fit_text(s, adv, "w6", 15, cw, min_size=10)
 
     if dual:
         # リセット表示は % の右に出した。下はアドバイス行だけ (リセット権の
         # 行は縦が足りず省略)。
-        s.text((tx0, y1 - 8), adv_shown, font=af, fill=MONITOR if monitor else advice_color(bp),
+        s.text((tx0, y1 - 8), adv_shown, font=af, fill=adv_fill,
                anchor="ls")
         return
 
@@ -2308,7 +2348,7 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
     # 遮断時は bp=止めている窓なのでアドバイスの色もそちらに合わせる
     # (dual 側と同じ。遮断でないとき bp は mp か second で従来どおり)。
     s.text((tx0, y1 - 8), adv_shown, font=af,
-           fill=MONITOR if monitor else advice_color(bp), anchor="ls")
+           fill=adv_fill, anchor="ls")
 def _draw_second_bar(s, xs, cy, second, theme, gauge):
     # type: (_S, Tuple[float, float], float, tuple, tuple, str) -> None
     """小パネルの 2 本目のバー 1 行: 窓ラベル + ゲージ + 数値。second は
@@ -2317,7 +2357,7 @@ def _draw_second_bar(s, xs, cy, second, theme, gauge):
     tx0, tx1 = xs
     sp = second[2]
     sw = sp.window
-    sst = _sub_status(sp.status)
+    sst = _sub_state(s, sp)[0]
     scol = _STATUS_COLOR[sst]
     label = sw.label or sw.key
     lf = _fit_font(s, label, "w6", 15, (tx1 - tx0) * 0.3, min_size=10)
@@ -2555,8 +2595,8 @@ def _service_states(value):
 def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
            layout=None, recommendation=None, percent_colors=True,
            separator=None, scale=1.0, week_start="sunday", monitor_only=None,
-           service_status=None):
-    # type: (Sequence[Tuple[ProviderUsage, Optional[Pace]]], datetime, Tuple[int, int], str, Optional[dict], Optional[Sequence[PanelSpec]], Optional[str], bool, Optional[str], float, str, Optional[Sequence[str]], Optional[object]) -> Image.Image
+           service_status=None, credit_in_use=None):
+    # type: (Sequence[Tuple[ProviderUsage, Optional[Pace]]], datetime, Tuple[int, int], str, Optional[dict], Optional[Sequence[PanelSpec]], Optional[str], bool, Optional[str], float, str, Optional[Sequence[str]], Optional[object], Optional[Sequence[str]]) -> Image.Image
     """Render the 1920x462 canvas. `cards` are (provider, pace) pairs in
     display order; pace=None marks a provider whose fetch failed.
     gauge: "remaining" (fill = what is left, default) or "used"
@@ -2578,6 +2618,9 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
     {provider: state})。degraded / outage の provider のカードには、サービス名
     の横に小さな障害印を添える (unknown / operational は印なし。カードは増やさない)。
     stale=True の provider は前回値のままなので、印を淡くして古さを示す。
+    credit_in_use: [routing] use_credits に入っていてクレジット残高がある
+    provider 名。そのカードが上限到達 (EXHAUSTED) のときはバッジを
+    「クレジット使用」にし、バッジと左の帯を go 相当の紫にする (監視のみが優先)。
     group_columns() で
     最大 MAX_COLUMNS 列に組み立て、全列を等分幅で描く。large 列は大パネル 1 枚、
     small 列は上下 2 段の小パネル。main="" や解決できない id の small 段は
@@ -2592,6 +2635,7 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
     s.percent_colors = percent_colors
     s.sep = separator
     s.monitor_only = frozenset(monitor_only or ())
+    s.credit_in_use = frozenset(credit_in_use or ())
     s.service_status, s.service_status_stale = _service_states(service_status)
     _draw_header(s, now, recommendation)
     cols = _layout_columns(cards,

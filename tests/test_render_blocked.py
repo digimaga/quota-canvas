@@ -16,8 +16,8 @@ from PIL import ImageDraw
 
 from quotacanvas.models import Pace, PaceStatus, ProviderUsage, Window
 from quotacanvas.pacing import compute_pace
-from quotacanvas.render import (BG, PanelSpec, RED, TRACK, WHITE, _blocked_by,
-                                _blocked_line, _brand_color, _mix,
+from quotacanvas.render import (BG, PanelSpec, PURPLE, RED, TRACK, WHITE,
+                                _blocked_by, _blocked_line, _brand_color, _mix,
                                 _pool, render)
 
 NOW = datetime(2026, 10, 24, 9, 0, 0, tzinfo=timezone.utc)
@@ -487,6 +487,56 @@ def test_blocked_panel_badge_and_advice(size, extra, text_calls):
     assert "上限到達" in texts                       # バッジ
     assert any("上限到達" in t and "リセットまで" in t and "3日" in t
                for t in texts), size                 # 遮断元の助言
+
+
+# -------------------------------------------- クレジット使用 (credit_in_use) --
+
+@pytest.mark.parametrize("size", ["large", "small"])
+def test_exhausted_credit_in_use_shows_credits_badge(size, text_calls, shapes):
+    """use_credits で残高のある provider は、上限到達のカードを
+    「クレジット使用」にし、バッジと左の帯を go 相当の紫にする。"""
+    render(_cards(), NOW.astimezone(),
+           layout=[PanelSpec("claude:weekly", size=size)],
+           credit_in_use=["claude"])
+    texts = _texts(text_calls)
+    assert "クレジット使用" in texts
+    assert "上限到達" not in texts
+    assert any("クレジット使用中" in t and "リセットまで" in t for t in texts), size
+    rrects, _rects = shapes
+    assert PURPLE in [fill for _box, fill in rrects], size
+
+
+@pytest.mark.parametrize("size", ["large", "small"])
+def test_exhausted_without_credit_in_use_keeps_limit_hit(size, text_calls):
+    render(_cards(), NOW.astimezone(),
+           layout=[PanelSpec("claude:weekly", size=size)])
+    texts = _texts(text_calls)
+    assert "上限到達" in texts
+    assert "クレジット使用" not in texts
+
+
+@pytest.mark.parametrize("credit, short", [(["claude"], "クレ"), (None, "上限")])
+def test_exhausted_sub_row_follows_credit_in_use(credit, short, text_calls):
+    """大カードのサブ行 (5 時間枠が上限到達) も、クレジットで使えるなら
+    「上限」ではなく「クレ」にし、「枠はすでに上限」の注記も出さない。"""
+    render(_cards(weekly_used=50.0, five_used=100.0), NOW.astimezone(),
+           layout=[PanelSpec("claude:weekly", subs=["claude:5h"])],
+           credit_in_use=credit)
+    texts = _texts(text_calls)
+    assert short in texts
+    assert ("上限" in texts) is (credit is None)
+    assert any("すでに上限" in t for t in texts) is (credit is None)
+
+
+@pytest.mark.parametrize("size", ["large", "small"])
+def test_monitor_only_wins_over_credit_in_use(size, text_calls):
+    """監視のみの provider は credit_in_use でも今の動作のまま (監視のみ優先)。"""
+    render(_cards(), NOW.astimezone(),
+           layout=[PanelSpec("claude:weekly", size=size)],
+           monitor_only=["claude"], credit_in_use=["claude"])
+    texts = _texts(text_calls)
+    assert "監視のみ" in texts
+    assert "クレジット使用" not in texts
 
 
 # ------------------------------------------------------------ ゲージ形状 --

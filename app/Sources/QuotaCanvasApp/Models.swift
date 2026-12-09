@@ -116,6 +116,9 @@ struct StatusCard: Decodable {
     var statusLabel: String?
     /// 振り分けで「監視のみ」にしたサービスのカードなら true。無ければ nil（= false）。
     var monitorOnly: Bool?
+    /// 上限到達でもクレジット残高で使い続けられるサービスのカードなら true。
+    /// 無ければ nil（= false）。状態は exhausted のまま、色だけ go 相当にする。
+    var creditInUse: Bool?
     var advice: String?
     var resetsAtRaw: String?
     /// 実際に残量データを取得した時刻。再描画では変わらない。
@@ -133,6 +136,7 @@ struct StatusCard: Decodable {
         case id, provider, name, label, used, remaining, status, advice
         case statusLabel = "status_label"
         case monitorOnly = "monitor_only"
+        case creditInUse = "credit_in_use"
         case resetsAtRaw = "resets_at"
         case fetchedAtRaw = "fetched_at"
         case staleError = "stale_error"
@@ -154,6 +158,7 @@ struct StatusCard: Decodable {
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         statusLabel = try? c.decodeIfPresent(String.self, forKey: .statusLabel)
         monitorOnly = try? c.decodeIfPresent(Bool.self, forKey: .monitorOnly)
+        creditInUse = try? c.decodeIfPresent(Bool.self, forKey: .creditInUse)
         advice = try? c.decodeIfPresent(String.self, forKey: .advice)
         resetsAtRaw = try? c.decodeIfPresent(String.self, forKey: .resetsAtRaw)
         fetchedAtRaw = try? c.decodeIfPresent(String.self, forKey: .fetchedAtRaw)
@@ -509,9 +514,12 @@ enum StatusColor {
     /// のどれとも違う、くすんだ鋼青（quota-canvas の render.MONITOR と同じ #6B88A8）。
     static let monitor = Color(red: 107 / 255, green: 136 / 255, blue: 168 / 255)
 
-    /// カードの表示色。監視のみなら状態に関係なく monitor、それ以外は status の色。
+    /// カードの表示色。監視のみなら状態に関係なく monitor。次に、上限到達でも
+    /// クレジットで使えるカード (credit_in_use) は go 相当の紫。それ以外は status の色。
     static func color(for card: StatusCard) -> Color {
-        card.monitorOnly == true ? monitor : color(for: card.status)
+        if card.monitorOnly == true { return monitor }
+        if card.creditInUse == true { return .purple }
+        return color(for: card.status)
     }
 
     static func color(for status: String?) -> Color {
