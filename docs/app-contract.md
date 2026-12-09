@@ -175,7 +175,7 @@ The app finds the CLI at the path stored in its settings (default
   of the same service is below 20%, ×1.5 when a Codex reset credit expires within 24
   hours.
 
-- `balances` — top-level array of `{provider, name, currency, amount, label, text, fetched_at, stale_error}`. Amounts are display-only and do not affect routing or pacing. `label` is the optional display prefix (for example, usage or remaining limit); when absent, display the localized "Balance" prefix; `text` (optional, may be absent in old files) is a free-form display string shown after the label instead of a currency amount (e.g. `追加のトークン 残り 70%` — use it when `currency` is not a real currency); `stale_error` marks last-good data after a fetch failure, and `fetched_at` is the original successful fetch time. Empty when no balances are available.
+- `balances` — top-level array of `{provider, name, currency, amount, label, text, fetched_at, stale_error}`. Amounts are display-only and do not affect pacing; they affect routing only through `routing.use_credits` (an unlabeled `currency: "credits"` entry with a positive amount lifts an exhausted worker to `go` / `credits`). `label` is the optional display prefix (for example, usage or remaining limit); when absent, display the localized "Balance" prefix; `text` (optional, may be absent in old files) is a free-form display string shown after the label instead of a currency amount (e.g. `追加のトークン 残り 70%` — use it when `currency` is not a real currency); `stale_error` marks last-good data after a fetch failure, and `fetched_at` is the original successful fetch time. Empty when no balances are available.
 
 - `service_status` — optional top-level; present while `[service_status] enabled = true`
   (the default) and at least one official status page has been read. One entry per
@@ -240,7 +240,9 @@ The app finds the CLI at the path stored in its settings (default
     providers whose terms disallow use from other AI agents (`gate.NO_AGENT_PROVIDERS`, currently Gemini) are always `stop` with `reason: "no_agent"`
     (the quota line shows「AI利用不可」) even with quota left, while their cards, mode settings and burn stay as they are;
   - `reserve` — usable but pace is over (`reason: "over"`); prefer another worker;
-  - `go` — normal use (`reason: "tight"` / `"on_track"` / `"over_near_reset"`);
+  - `go` — normal use (`reason: "tight"` / `"on_track"` / `"over_near_reset"`), or an
+    exhausted worker whose providers are all listed in `routing.use_credits` and still
+    have a positive paid credit balance (`reason: "credits"`, the quota line shows「クレジット使用」);
     `over_near_reset` means a window is projected to exhaust within its configured reset margin;
   - `boost` — plenty of headroom (`reason: "spare"` / `"fresh"`, or `"on_track"` for
     windows shorter than 24 hours), or lifted there by an
@@ -815,6 +817,7 @@ such as `glm-work = ["glm@work:*"]`.
 | `hooks.argv` | 文字列配列。`argv[0]` は実行ファイルの絶対パス | — (engine only; UI なし)。shell なし固定引数で起動する外部フック |
 | `routing.enabled` | bool（既定 `false`） | 振り分け: 「AI ワーカーの振り分け判定を使う」トグル。true で `routing line|check|hook` が判定を出し、status.json に `"routing"` が現れる |
 | `routing.floor_percent` | 0–100（既定 5） | 振り分け: 「止める下限（残り %）」Stepper。floor 適用中に残りがこれ未満のワーカーは stop |
+| `routing.use_credits` | provider 名の配列（既定 `[]`） | 振り分け: 「Codex の上限到達後もクレジットを使う（有料）」トグル（`"codex"` の有無）。上限到達でもクレジット残高があれば stop ではなく go（`reason: "credits"`） |
 | `routing.floor_hours` | number ≥ 0（既定 24） | 長い窓の floor を適用する残り時間の下限（時間）。0 なら常に適用 |
 | `pacing.early_tolerance` / `pacing.end_tolerance` | 0–100（既定 10 / 2、end ≤ early） | 予測使い残しの許容幅。旧 `tight` / `on_track` は読み込むが判定には使わない |
 | `history.retention_days` | 1–366（既定 35） | 使用率の履歴 (`history.jsonl`) を残す日数。長くすると週次・月次の傾向が見られる。短くすると次の整理で古い行が消え、延ばしても既存の履歴は書き換えない。`run` 中の変更は自動で読み直され、次の整理から新しい日数になる |

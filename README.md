@@ -258,6 +258,7 @@ enabled = true
 floor_percent = 5
 floor_hours = 24
 stale_minutes = 20
+# use_credits = ["codex"]          # keep using Codex credits after the quota is exhausted (paid; default empty)
 # short_over_margin_minutes = 30   # defaults to 10% of the window length
 # long_over_margin_minutes = 120  # long-window over grace before reset
 

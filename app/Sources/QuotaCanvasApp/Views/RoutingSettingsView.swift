@@ -16,11 +16,12 @@ struct RoutingSettingsView: View {
     @State private var routingOn = false
     @State private var floorPercent: Double = 5
     @State private var staleMinutes = 20
+    @State private var useCodexCredits = false
 
     /// [routing] の基本設定の項目。編集の世代と未着地の保存を項目ごとに追跡する。
     /// モデル台帳はモデル名ごとに追跡する（同時に別のモデルを切り替えても混ざらない）。
     enum RoutingField: Hashable {
-        case enabled, floor, stale
+        case enabled, floor, stale, credits
         case model(String)
     }
 
@@ -174,6 +175,13 @@ struct RoutingSettingsView: View {
                     Text("\(staleMinutes)").monospacedDigit().foregroundStyle(.secondary)
                 }
             }
+            Toggle("Codex の上限到達後もクレジットを使う（有料）", isOn: Binding(
+                get: { useCodexCredits }, set: { value in
+                    useCodexCredits = value
+                    saveRouting(.credits) { $0.routingUsesCodexCredits = value }
+                }))
+            Text("オンにすると、Codex の利用枠が 0% でもクレジット残高があれば stop にせず go にします。")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -314,6 +322,7 @@ struct RoutingSettingsView: View {
         case "spare": reason = String(localized: "余裕あり")
         case "fresh": reason = String(localized: "リセット直後")
         case "burn": reason = String(localized: "使い切りモード中")
+        case "credits": reason = String(localized: "上限到達・クレジットで継続（有料）")
         case "disabled": reason = String(localized: "監視のみ（振り分けで使わない）")
         case "no_agent": reason = String(localized: "AI利用不可")
         case "stale": reason = String(localized: "取得データが古い")
@@ -596,6 +605,7 @@ struct RoutingSettingsView: View {
             routingOn = fetched.routingEnabled
             floorPercent = fetched.routingFloorPercent
             staleMinutes = fetched.routingStaleMinutes
+            useCodexCredits = fetched.routingUsesCodexCredits
             savedWorkers = fetched.routingWorkers
             rows = savedWorkers.map {
                 WorkerRow(name: $0.name, windowsText: $0.windows.joined(separator: ","))
@@ -681,6 +691,9 @@ struct RoutingSettingsView: View {
         }
         if sync.shouldApplyReload(.stale, reloadGeneration: reloadGeneration) {
             staleMinutes = fetched.routingStaleMinutes
+        }
+        if sync.shouldApplyReload(.credits, reloadGeneration: reloadGeneration) {
+            useCodexCredits = fetched.routingUsesCodexCredits
         }
         // モデル台帳はモデル名ごとに世代を見る。読み直しより後の編集・未着地の
         // 保存があるモデルは表示のまま（成功すれば表示どおりになる）。

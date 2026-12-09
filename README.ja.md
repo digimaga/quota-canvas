@@ -256,6 +256,7 @@ enabled = true
 floor_percent = 5
 floor_hours = 24
 stale_minutes = 20
+# use_credits = ["codex"]          # 上限到達後もクレジット残高で使い続ける（有料。既定は空）
 # short_over_margin_minutes = 30   # 省略時は窓長の 10%
 # long_over_margin_minutes = 120  # 24 時間以上の窓でリセット前に許す超過の猶予
 

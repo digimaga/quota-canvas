@@ -252,6 +252,8 @@ class Routing:
     short_over_margin_minutes: Optional[float] = None
     floor_hours: float = 24.0   # 長い窓でリセットまでこれ以上なら floor を適用
     long_over_margin_minutes: float = 120.0
+    # 上限到達 (stop) でもクレジット残高があれば使い続ける provider 名 (有料。既定は空)
+    use_credits: List[str] = field(default_factory=list)
 
 
 HOOK_EVENTS = ("status", "reset", "burst", "credit")  # 外部フックに出せるイベント種別
@@ -631,6 +633,9 @@ def _build(data: Dict[str, Any], path: Path,
                                         name="routing.short_over_margin_minutes",
                                         range="> 0", value=value))
                 cfg.routing.short_over_margin_minutes = margin
+            elif key == "use_credits":
+                cfg.routing.use_credits = _credit_providers(
+                    value, "routing.use_credits", path)
             elif key == "workers":
                 workers_value = value
             elif key == "worker_order":
@@ -1078,6 +1083,19 @@ def _windows_list(value: Any, key: str, path: Path,
     return items
 
 
+def _credit_providers(value: Any, key: str, path: Path) -> List[str]:
+    """クレジット利用を許す provider 名の配列。重複は除く (順序は保つ)。"""
+    if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+        raise ConfigError(t("config.list_required", path=path, name=key,
+                            example='use_credits = ["codex"]'))
+    out: List[str] = []
+    for item in value:
+        provider = _choice(item.strip(), key, path, PROVIDERS)
+        if provider not in out:
+            out.append(provider)
+    return out
+
+
 def _choice(value: Any, key: str, path: Path, choices) -> str:
     if value not in choices:
         raise ConfigError(t("config.choice_required", path=path, name=key,
@@ -1346,6 +1364,8 @@ def format_toml(cfg: Config) -> str:
         "enabled = %s" % ("true" if cfg.routing.enabled else "false"),
         "# floor の適用中に残りがこの % 未満なら stop",
         "floor_percent = %r" % cfg.routing.floor_percent,
+        "# 上限到達でもクレジット残高があれば使い続ける provider（有料。既定は空 = 使わない）",
+        "use_credits = %s" % json.dumps(cfg.routing.use_credits, ensure_ascii=False),
         "# 24 時間以上または長さ不明の窓でリセットまでこの時間以上なら floor を適用",
         "# 0 なら全窓で常に適用。リセット時刻不明も適用",
         "floor_hours = %r" % cfg.routing.floor_hours,
@@ -1552,6 +1572,7 @@ def config_to_dict(cfg: Config) -> Dict[str, Any]:
             "stale_minutes": cfg.routing.stale_minutes,
             "short_over_margin_minutes": cfg.routing.short_over_margin_minutes,
             "long_over_margin_minutes": cfg.routing.long_over_margin_minutes,
+            "use_credits": list(cfg.routing.use_credits),
             # JSON のオブジェクトはキー順を保てない (アプリの JSONSerialization が
             # 並べ替える) ため、line の表示順は worker_order でも運ぶ
             "workers": {name: list(ids) for name, ids in cfg.routing.workers.items()},

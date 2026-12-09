@@ -72,7 +72,8 @@ SwiftPM で実行ファイルをビルドし、リソースと Info.plist を .a
   - 振り分け: AI ワーカー振り分け判定（config.toml の `[routing]`、既定オフ）。
     「AI ワーカーの振り分け判定を使う」トグル（`routing.enabled`）、
     「止める下限（残り %）」Stepper（`routing.floor_percent` 0-50）と
-    「古いとみなす（分）」Stepper（`routing.stale_minutes` 5-120）。
+    「古いとみなす（分）」Stepper（`routing.stale_minutes` 5-120）、
+    「Codex の上限到達後もクレジットを使う（有料）」トグル（`routing.use_credits` に `"codex"`）。
     「現在の判定」は status.json の `routing.workers` の一覧（判定ラベルは色付き:
     stop=赤 / reserve=黄 / go=紫 / boost=緑 / unknown=灰、残り %、理由の短い文）。
     表示中は 60 秒ごとに読み直し、判定時刻が 5 分より古いか不明なら警告する。

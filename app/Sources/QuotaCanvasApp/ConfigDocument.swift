@@ -225,6 +225,24 @@ struct ConfigDocument {
         set { var r = routing; r["stale_minutes"] = newValue; routing = r }
     }
 
+    /// Codex の利用枠が上限到達でも、クレジット残高があれば使い続けるか。
+    /// routing.use_credits の配列に "codex" があるかで表す（他の要素は保つ）。
+    var routingUsesCodexCredits: Bool {
+        get { (routing["use_credits"] as? [String] ?? []).contains("codex") }
+        set {
+            var r = routing
+            var providers = r["use_credits"] as? [String] ?? []
+            providers.removeAll { $0 == "codex" }
+            if newValue { providers.append("codex") }
+            if providers.isEmpty {
+                r.removeValue(forKey: "use_credits")
+            } else {
+                r["use_credits"] = providers
+            }
+            routing = r
+        }
+    }
+
     /// ワーカーの一覧（routing.workers）。
     /// 読み込み: エンジンは名前 → 窓 id 配列のオブジェクト + 表示順の `worker_order`
     /// で返す（JSONSerialization はオブジェクトのキー順を保てないため）。順番は

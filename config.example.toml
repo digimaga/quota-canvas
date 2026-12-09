@@ -137,6 +137,9 @@ argv = []
 # enabled = true
 # floor の適用中に残り % がこの値未満なら stop
 # floor_percent = 5
+# 上限到達（全窓を使い切った）でもクレジット残高があれば stop にせず使い続ける
+# provider（有料。既定は空 = 使わない。例: codex のクレジット）
+# use_credits = ["codex"]
 # 24 時間以上または長さ不明の窓で floor を適用するリセットまでの時間（時間）
 # 0 なら全窓で常に適用。リセット時刻不明も適用
 # floor_hours = 24

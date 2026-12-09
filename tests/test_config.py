@@ -1399,6 +1399,37 @@ def test_routing_workers_empty_name_raises():
         config_from_dict({"routing": {"workers": {"": ["glm:5h"]}}})
 
 
+# --- routing.use_credits (上限到達後もクレジット残高で使う provider) ---------------
+
+
+def test_use_credits_defaults_empty(tmp_path):
+    cfg = load_config(tmp_path / "none.toml")
+    assert cfg.routing.use_credits == []
+    assert config_to_dict(cfg)["routing"]["use_credits"] == []
+
+
+def test_use_credits_loads_and_dedupes(tmp_path):
+    cfg = load_config(write_cfg(tmp_path, '[routing]\nuse_credits = ["codex", "codex"]\n'))
+    assert cfg.routing.use_credits == ["codex"]
+
+
+def test_use_credits_roundtrip_through_json_and_toml(tmp_path):
+    cfg = config_from_dict({"routing": {"use_credits": ["codex"]}})
+    assert cfg.routing.use_credits == ["codex"]
+    assert config_to_dict(cfg)["routing"]["use_credits"] == ["codex"]
+    text = format_toml(cfg)
+    assert 'use_credits = ["codex"]' in text
+    parsed = tomllib.loads(text)
+    assert parsed["routing"]["use_credits"] == ["codex"]
+    assert load_config(write_cfg(tmp_path, text)).routing.use_credits == ["codex"]
+
+
+@pytest.mark.parametrize("value", [3, "codex", ["nope"], [5], [""]])
+def test_use_credits_invalid_raises(value):
+    with pytest.raises(ConfigError):
+        config_from_dict({"routing": {"use_credits": value}})
+
+
 # --- routing.workers の順番 (config --json の worker_order / --set-json の配列形式)
 
 def test_config_json_carries_worker_order():

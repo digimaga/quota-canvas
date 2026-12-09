@@ -67,13 +67,20 @@ def win(wid, provider, status, remaining, *, resets=NOW + timedelta(days=3),
     return entry
 
 
-def status(*windows, errors=None, credits=None, updated=NOW):
+def status(*windows, errors=None, credits=None, balances=None, updated=NOW):
     data = {"updated_at": updated.isoformat(timespec="seconds"), "windows": list(windows)}
     if errors is not None:
         data["errors"] = errors
     if credits is not None:
         data["reset_credits"] = credits
+    if balances is not None:
+        data["balances"] = balances
     return data
+
+
+def balance(provider="codex", amount=59115, currency="credits", stale_error=None):
+    return [{"provider": provider, "name": provider, "currency": currency,
+             "amount": amount, "stale_error": stale_error}]
 
 
 # --- 各 status → verdict (quota-gate の判定表) --------------------------------
@@ -998,6 +1005,79 @@ def test_reset_credits_counted_for_display_only():
     assert result.workers[0].verdict == "go"
 
 
+# --- クレジット残高での継続 ([routing] use_credits) -------------------------------
+
+
+def test_use_credits_makes_exhausted_codex_go():
+    data = status(win("codex:weekly", "codex", "exhausted", 0.0), balances=balance())
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]},
+                                use_credits=["codex"]), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("go", "credits")
+
+
+def test_use_credits_empty_keeps_exhausted_stop():
+    data = status(win("codex:weekly", "codex", "exhausted", 0.0), balances=balance())
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]}), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
+
+
+def test_use_credits_zero_balance_keeps_stop():
+    data = status(win("codex:weekly", "codex", "exhausted", 0.0), balances=balance(amount=0))
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]},
+                                use_credits=["codex"]), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
+
+
+def test_use_credits_ignores_labeled_limit_balance():
+    # 利用枠の残り分 (individual limit) は label 付きの credits。クレジット残高ではない
+    limit = balance(amount=70)[0] | {"label": "残り枠"}
+    data = status(win("codex:weekly", "codex", "exhausted", 0.0),
+                  balances=balance(amount=0) + [limit])
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]},
+                                use_credits=["codex"]), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
+
+
+def test_use_credits_ignores_stale_balance():
+    data = status(win("codex:weekly", "codex", "exhausted", 0.0),
+                  balances=balance(stale_error="HTTP 429"))
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]},
+                                use_credits=["codex"]), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
+
+
+def test_use_credits_does_not_lift_below_floor_with_quota_left():
+    # 残り 3% は下限未満の stop。クレジットがあっても今までどおり stop。
+    data = status(win("codex:weekly", "codex", "spare", 3.0), balances=balance())
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]},
+                                use_credits=["codex"]), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "below_floor")
+
+
+def test_use_credits_line_shows_paid_credits():
+    data = status(win("codex:weekly", "codex", "exhausted", 0.0), balances=balance())
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]},
+                                use_credits=["codex"]), {}, NOW)
+    assert "クレジット使用" in format_line(result, NOW, "ja")
+
+
+def test_use_credits_with_burn_becomes_boost():
+    data = status(win("codex:weekly", "codex", "exhausted", 0.0), balances=balance())
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]},
+                                use_credits=["codex"]),
+                      {"codex": NOW + timedelta(hours=1)}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("boost", "burn")
+
+
+def test_use_credits_requires_all_providers_in_worker():
+    # 複数 provider のワーカーは、全 provider が use_credits に無ければ格上げしない
+    data = status(win("codex:weekly", "codex", "exhausted", 0.0),
+                  win("glm:5h", "glm", "on_track", 50.0), balances=balance())
+    result = evaluate(data, cfg(workers={"mix": ["codex:weekly", "glm:5h"]},
+                                use_credits=["codex"]), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
+
+
 # --- line の文字列 (ja は quota-gate と同じ形) ------------------------------------
 
 
@@ -1417,6 +1497,7 @@ def test_routing_config_load_and_roundtrip(tmp_path):
     assert config_to_dict(config_from_dict(d)) == d
     assert d["routing"] == {"enabled": True, "floor_percent": 8.5, "floor_hours": 12.5, "stale_minutes": 15,
                             "short_over_margin_minutes": 12.5, "long_over_margin_minutes": 120.0,
+                            "use_credits": [],
                             "workers": {"glm": ["glm:5h", "glm:weekly"],
                                         "argon": ["gemini:argon"], "grok": ["grok:*"]},
                             # config --json は表示順も worker_order で返す (アプリ用)

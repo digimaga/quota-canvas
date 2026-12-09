@@ -436,7 +436,8 @@ class WorkerResult:
     name: str
     verdict: str                     # stop | reserve | go | boost | unknown
     reason: str                      # exhausted / below_floor / over / burst / tight / on_track /
-                                     # spare / fresh / unknown / burn / stale / missing / error /
+                                     # spare / fresh / unknown / burn / credits (有料クレジットで継続) /
+                                     # stale / missing / error /
                                      # no_agent (Gemini など AI 利用不可) / disabled (監視のみ) /
                                      # free / full / queued / unreachable (local 枠)
     windows: List[str] = field(default_factory=list)  # 判定に使った窓 id
@@ -766,6 +767,30 @@ def local_only_worker(patterns: List[str]) -> bool:
 
 def _one_provider(providers: Set[str]) -> str:
     return next(iter(providers)) if len(providers) == 1 else ""
+
+
+def _credit_balance(status: Optional[dict], provider: str) -> Optional[float]:
+    """status.json の balances にある、その provider の有効なクレジット残高。
+
+    currency == "credits"・label なし (プランの利用枠の残り分ではなく、本物の
+    クレジット残高)・有限数・amount > 0・stale_error が空のものだけ。
+    見つからなければ None。
+    """
+    balances = status.get("balances") if isinstance(status, dict) else None
+    if not isinstance(balances, list):
+        return None
+    for balance in balances:
+        if not isinstance(balance, dict) or balance.get("provider") != provider:
+            continue
+        # codex は利用枠の残り分 (individual limit) も currency="credits" で載せるが、
+        # そちらは label 付き。クレジット残高 (credits.balance) は label なし。
+        if (balance.get("currency") != "credits" or balance.get("label")
+                or balance.get("stale_error")):
+            continue
+        amount = norm_remaining(balance.get("amount"))
+        if amount is not None and amount > 0:
+            return amount
+    return None
 
 
 def _glob_providers(token: str) -> Set[str]:
@@ -1167,6 +1192,18 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
         picked, (slack, slack_window) = _pick_worker(judged, matched, now)
         assert picked is not None
         entry, verdict, reason = picked
+        # 上限到達 (全窓を使い切った) でも、その provider のクレジット残高があれば
+        # 使い続けられる。残り % が下限未満の stop (below_floor) は対象外。
+        use_credits = set(getattr(routing_cfg, "use_credits", None) or ())
+        remaining = norm_remaining(entry.get("remaining"))
+        if (verdict == "stop" and use_credits
+                and (reason == "exhausted" or (remaining is not None and remaining <= 0))
+                and providers and all(p in use_credits for p in providers)):
+            balance_provider = entry.get("provider")
+            if not isinstance(balance_provider, str) or balance_provider not in providers:
+                balance_provider = _one_provider(providers)
+            if _credit_balance(status, balance_provider) is not None:
+                verdict, reason = "go", "credits"
         until = burn.get(name)
         # local 枠だけのワーカーは「使い切りモードで reserve/stop を boost に格上げ」
         # の対象外 (ローカルサーバーに残量の概念が無く、待ち・満杯は実測なので)。
@@ -1367,6 +1404,8 @@ def format_worker_segments(result: RoutingResult, now: datetime, lang: Optional[
             text += "," + t("routing.gate.no_agent")
         if w.reason == "ahead_of_pace":
             text += "," + t("routing.gate.ahead_of_pace")
+        if w.reason == "credits":
+            text += "," + t("routing.gate.paid_credits")
         if w.status == "over" or w.reason in ("over_rounding", "burst"):
             key = ("routing.gate.burst" if w.reason == "burst"
                    else "routing.gate.over" if w.status == "over"
