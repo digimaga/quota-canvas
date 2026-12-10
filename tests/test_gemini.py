@@ -45,11 +45,12 @@ FRESH_ISO = "2026-10-25T21:15:00+09:00"  # NOW + 75分 (JST 21:15 = UTC 12:15)
 RESET_WEEKLY = datetime(2026, 11, 1, 8, 47, 7, tzinfo=timezone.utc)
 RESET_ARGON = datetime(2026, 11, 1, 8, 44, 4, tzinfo=timezone.utc)
 RESET_5H = datetime(2026, 10, 25, 13, 47, 7, tzinfo=timezone.utc)
-RESET_3P_WEEKLY = datetime(2026, 11, 1, 9, 31, 15, tzinfo=timezone.utc)
-RESET_3P_5H = datetime(2026, 10, 25, 14, 31, 15, tzinfo=timezone.utc)
 
-# agy /usage の command.data (2026-10-25 の実応答と同じ形・数値はダミー)。
-# バケットはグループ名でなく id で識別するので、グループ名・並びは壊れていてもよい。
+# agy /usage の command.data (2026-12-10 の Google AI Ultra 実応答と同じ形・
+# 数値はダミー)。グループは Gemini Models と Claude and GPT models のみで、
+# モデル別の gemini-<モデル名>-wtu-weekly バケットは返らない。3p-* の
+# reset_time は実測では null。バケットはグループ名でなく id で識別するので、
+# グループ名・並びは壊れていてもよい。
 USAGE_GROUPS = [
     {"name": "Gemini Models", "description": "...", "buckets": [
         {"id": "gemini-weekly", "name": "Weekly Limit Remaining",
@@ -61,20 +62,17 @@ USAGE_GROUPS = [
     ]},
     {"name": "Claude and GPT models", "buckets": [
         {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.97977,
-         "reset_time": "2026-11-01T09:31:15Z"},
+         "reset_time": None},
         {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.95955,
-         "reset_time": "2026-10-25T14:31:15Z"},
-    ]},
-    {"name": "Gemini 4 Argon", "buckets": [
-        {"id": "gemini-argon-wtu-weekly", "name": "Gemini 4 Argon Weekly Limit",
-         "window": "weekly", "remaining_fraction": 0.98351,
-         "reset_time": "2026-11-01T08:44:04Z"},
+         "reset_time": None},
     ]},
 ]
 
-# v1internal:loadCodeAssist (プラン名だけに使う)
-ASSIST = {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
-          "currentTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+# v1internal:loadCodeAssist (プラン名だけに使う)。paidTier (Ultra) と
+# currentTier (Antigravity) が違う実測の形で、paidTier が優先されることを
+# 確かめる。
+ASSIST = {"paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+          "currentTier": {"id": "free-tier", "name": "Antigravity"},
           "cloudaicompanionProject": "aicode-consumers"}
 
 
@@ -883,35 +881,31 @@ def test_agy_usage_oserror(monkeypatch, fake_agy):
 
 # ------------------------------------------------------------------ parser
 
-def test_parse_usage_five_windows():
+def test_parse_usage_four_windows():
+    """Ultra の現在の応答: Gemini 本体の週間・5時間と Claude / GPT の 2 窓。
+    モデル別バケットは返らず、3p-* の reset_time は null。"""
     windows = gemini.parse_usage({"groups": USAGE_GROUPS})
     assert [w.id for w in windows] == [
-        "gemini:weekly", "gemini:5h", "gemini:argon", "gemini:claude",
-        "gemini:claude_5h"]
-    weekly, five, argon, claude, claude5 = windows
+        "gemini:weekly", "gemini:5h", "gemini:claude", "gemini:claude_5h"]
+    weekly, five, claude, claude5 = windows
     # メイン窓: 他プロバイダと同じ「週間」
     assert (weekly.key, weekly.label) == ("weekly", "週間")
     assert weekly.used_percent == pytest.approx((1.0 - 0.99) * 100.0)
     assert weekly.resets_at == RESET_WEEKLY
     assert weekly.length == timedelta(days=7)
-    # Argon は固定ラベル
-    assert (argon.key, argon.label) == ("argon", "Argon")
-    assert argon.used_percent == pytest.approx((1.0 - 0.98351) * 100.0)
-    assert argon.resets_at == RESET_ARGON
-    assert argon.length == timedelta(days=7)
     assert (five.key, five.label) == ("5h", "5時間")
     assert five.used_percent == pytest.approx((1.0 - 0.9772) * 100.0)
     assert five.resets_at == RESET_5H
     assert five.length == timedelta(hours=5)
-    # 3p = Antigravity 経由の Claude / GPT。今までは Claude の 5h 相当だったが、
-    # 意味は週間 (claude) と 5 時間 (claude_5h) の 2 窓
+    # 3p = Antigravity 経由の Claude / GPT。意味は週間 (claude) と
+    # 5 時間 (claude_5h) の 2 窓。reset_time が null のときは None
     assert (claude.key, claude.label) == ("claude", "Claude")
     assert claude.used_percent == pytest.approx((1.0 - 0.97977) * 100.0)
-    assert claude.resets_at == RESET_3P_WEEKLY
+    assert claude.resets_at is None
     assert claude.length == timedelta(days=7)
     assert (claude5.key, claude5.label) == ("claude_5h", "Claude 5時間")
     assert claude5.used_percent == pytest.approx((1.0 - 0.95955) * 100.0)
-    assert claude5.resets_at == RESET_3P_5H
+    assert claude5.resets_at is None
     assert claude5.length == timedelta(hours=5)
     # どの窓も内訳ではない
     assert all(w.part_of is None for w in windows)
@@ -925,9 +919,11 @@ def _model_bucket(model, remaining, reset="2026-11-01T08:44:04Z"):
 
 
 def test_parse_usage_model_windows_carbon_hydrogen():
-    """Ultra で増えた Carbon / Hydrogen も、Argon と同じ形の id で窓になる。
-    並びは 週間・5時間・Argon・Carbon・Hydrogen・Claude…。"""
+    """現在の Ultra 応答にはモデル別バケットは無いが、同じ形の id が返れば
+    Argon と同じく窓になる (動的収集の仕様)。並びは 週間・5時間・Argon・
+    Carbon・Hydrogen・Claude…。"""
     groups = list(USAGE_GROUPS) + [
+        {"name": "Gemini 4 Argon", "buckets": [_model_bucket("argon", 0.98351)]},
         {"name": "Gemini 4 Hydrogen", "buckets": [_model_bucket("hydrogen", 0.6)]},
         {"name": "Gemini 4 Carbon", "buckets": [_model_bucket("carbon", 0.25)]},
     ]
@@ -945,9 +941,11 @@ def test_parse_usage_model_windows_carbon_hydrogen():
     assert all(w.part_of is None for w in windows)
 
 
-def test_parse_usage_pro_without_carbon():
-    """Pro は Carbon の枠が返らない。出ない窓は作らず Hydrogen だけ増える。"""
+def test_parse_usage_without_carbon():
+    """返らなかったモデル (Carbon) の窓は作らず、返った Argon / Hydrogen
+    だけ増える。"""
     groups = list(USAGE_GROUPS) + [
+        {"name": "Gemini 4 Argon", "buckets": [_model_bucket("argon", 0.98351)]},
         {"name": "Gemini 4 Hydrogen", "buckets": [_model_bucket("hydrogen", 0.9)]}]
     windows = gemini.parse_usage({"groups": groups})
     assert [w.id for w in windows] == [
@@ -988,8 +986,7 @@ def test_parse_usage_identifies_by_bucket_id():
                for i, g in enumerate(shuffled)]
     windows = gemini.parse_usage({"groups": renamed})
     assert [w.id for w in windows] == [
-        "gemini:weekly", "gemini:5h", "gemini:argon", "gemini:claude",
-        "gemini:claude_5h"]
+        "gemini:weekly", "gemini:5h", "gemini:claude", "gemini:claude_5h"]
 
 
 def test_parse_usage_ignores_unknown_and_broken_buckets():
@@ -1032,7 +1029,7 @@ def test_parse_usage_labels_english():
     try:
         windows = gemini.parse_usage({"groups": USAGE_GROUPS})
         assert [w.label for w in windows] == [
-            "Weekly", "5h", "Argon", "Claude", "Claude 5h"]
+            "Weekly", "5h", "Claude", "Claude 5h"]
     finally:
         i18n.set_language("ja")
 
@@ -1046,12 +1043,11 @@ def test_fetch_success(real_keychain, fake_agy, monkeypatch):
     usage = gemini.fetch(NOW)
 
     assert usage.provider == "gemini"
-    assert usage.name == "Gemini Google AI Pro"
+    assert usage.name == "Gemini Google AI Ultra"
     assert usage.error is None
     assert usage.fetched_at == NOW
     assert [w.id for w in usage.windows] == [
-        "gemini:weekly", "gemini:5h", "gemini:argon", "gemini:claude",
-        "gemini:claude_5h"]
+        "gemini:weekly", "gemini:5h", "gemini:claude", "gemini:claude_5h"]
     # agy は 1 回だけ (モデルは呼ばない)
     assert len(fake_agy.calls) == 1
     # プラン名の HTTP は loadCodeAssist 1 回だけ (fetchAvailableModels は廃止)
@@ -1062,12 +1058,24 @@ def test_fetch_success(real_keychain, fake_agy, monkeypatch):
     assert headers["User-Agent"] == gemini.API_USER_AGENT
 
 
+def test_plan_name_prefers_paid_tier(real_keychain, fake_agy, monkeypatch):
+    """paidTier と currentTier が違うときは paidTier を使う。
+
+    Ultra の実測では paidTier="Google AI Ultra"・currentTier="Antigravity"
+    (free-tier) が返る。currentTier 側の名前ではなく paidTier が出ること。
+    """
+    FakeKeychain(monkeypatch, [_raw(expiry=FRESH_ISO)])
+    FakeHttp(monkeypatch, [ASSIST])
+
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"
+
+
 def test_fetch_plan_unavailable_still_returns_windows(fake_agy):
     """キーチェーンが読めなくても (プラン名が取れなくても) 枠は失敗にしない。"""
     usage = gemini.fetch(NOW)  # conftest の autouse が _read_entry を塞いでいる
     assert usage.name == "Gemini"
     assert usage.error is None
-    assert len(usage.windows) == 5
+    assert len(usage.windows) == 4
 
 
 def test_fetch_plan_http_error_falls_back(real_keychain, fake_agy, monkeypatch):
@@ -1075,7 +1083,7 @@ def test_fetch_plan_http_error_falls_back(real_keychain, fake_agy, monkeypatch):
     FakeHttp(monkeypatch, [urllib.error.URLError("boom")])
     usage = gemini.fetch(NOW)
     assert usage.name == "Gemini"
-    assert usage.error is None and len(usage.windows) == 5
+    assert usage.error is None and len(usage.windows) == 4
 
 
 def test_fetch_plan_expired_token_falls_back(real_keychain, fake_agy, monkeypatch):
@@ -1133,12 +1141,12 @@ def test_plan_name_is_cached_for_6h(real_keychain, fake_agy, monkeypatch):
     http = FakeHttp(monkeypatch, [ASSIST])
     clock = FakeClock(monkeypatch)
 
-    assert gemini.fetch(NOW).name == "Gemini Google AI Pro"
-    assert gemini.fetch(NOW).name == "Gemini Google AI Pro"  # キャッシュで HTTP なし
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"  # キャッシュで HTTP なし
     assert len(http.calls) == 1
 
     clock.advance(gemini._PLAN_TTL + 1.0)
-    assert gemini.fetch(NOW).name == "Gemini Google AI Pro"  # 6 時間経過で取り直し
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"  # 6 時間経過で取り直し
     assert len(http.calls) == 2
 
 
@@ -1149,7 +1157,7 @@ def test_plan_name_failure_is_not_cached(real_keychain, fake_agy, monkeypatch):
     FakeClock(monkeypatch)
 
     assert gemini.fetch(NOW).name == "Gemini"
-    assert gemini.fetch(NOW).name == "Gemini Google AI Pro"
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"
     assert len(http.calls) == 2
 
 
@@ -1183,11 +1191,10 @@ def test_detect_all_reports_gemini(real_keychain, fake_agy, monkeypatch):
     entry = entries["gemini"]
     assert entry["detected"] is True
     assert entry["name"] == "Gemini (Antigravity)"
-    assert entry["plan"] == "Google AI Pro"
+    assert entry["plan"] == "Google AI Ultra"
     assert entry["windows"] == [
         {"key": "weekly", "label": "週間"},
         {"key": "5h", "label": "5時間"},
-        {"key": "argon", "label": "Argon"},
         {"key": "claude", "label": "Claude"},
         {"key": "claude_5h", "label": "Claude 5時間"},
     ]

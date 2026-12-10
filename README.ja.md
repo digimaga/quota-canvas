@@ -27,7 +27,7 @@ Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / OpenCode G
 | Codex | 利用枠とリセット権 | ログイン済み Codex CLI の認証情報 |
 | GLM | トークン・クレジットの利用枠、MCP の時間枠、残りクレジット、リセット権（Reset Card） | キーチェーンの API キーまたは `ZAI_API_KEY` |
 | Grok | 利用枠と製品別内訳 | ログイン済み Grok CLI の認証情報 |
-| Gemini | Antigravity の週間・5 時間枠（別枠の Argon 週間枠と、プランが返すモデル別の週間枠、Claude / GPT を含む） | Antigravity CLI（`agy`）のログイン |
+| Gemini | Antigravity の週間・5 時間枠（プランが返すモデル別の週間枠（例: Argon）と、Antigravity 経由の Claude / GPT を含む） | Antigravity CLI（`agy`）のログイン |
 | OpenRouter | API キーの利用枠または利用額 / 上限残額、取得できる場合はアカウントのクレジット残高 | キーチェーンの API キーまたは `OPENROUTER_API_KEY` |
 | DeepSeek | アカウント残高 | キーチェーンの API キーまたは `DEEPSEEK_API_KEY` |
 | Kimi | グローバル版 USD アカウント残高 | キーチェーンの Moonshot API キーまたは `MOONSHOT_API_KEY` |
@@ -168,7 +168,7 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 - Muse はメニューバーアプリが必須。エンジンから muse.ai の `fetchSubscriptionAction` への POST は 403 で拒否されるため、アプリが専用 WebKit セッション（設定 → サービス → Muse の「muse.ai にログイン」）で同じ fetch を 5 分ごとに実行し、応答を `quota-canvas muse-ingest` に渡して `muse-usage.json` に書く（本文・Cookie は残さない）。fetch はそのファイルを読むだけ。ファイル無し・`logged_out`・20 分超で取得失敗。Action ID は `quota-canvas muse-action-id` がページの preload / script src の chunk を優先し、8 本ずつ並列に読んで探す（キャッシュ。POST が 401・403・429 以外の 4xx（404・409 など）なら `--refresh` で 1 回取り直す）。429 は従来どおり失敗だが、同じバッチで先に取得済みの ID は捨てない。窓は `muse:weekly`（7 日）。追加トークンは残高行（`追加のトークン 残り NN%`、`currency` は `TOKENS`）。
 - OpenDesign は公式 CLI のログインを読む。環境変数 `VELA_CONTROL_KEY` が最優先（apiUrl は `VELA_API_URL` か既定の `https://amr-api.open-design.ai`）、次に `{AMR_HOME または ~/.amr}/config.json` の `controlKey`（プロファイルは `AMR_PROFILE`、無ければ `"prod"`、それも無ければ唯一のエントリ）。CLI は `npm install -g @powerformer/vela-cli` で入れて `vela login` する。apiUrl は https のみ受け付ける。取得できる窓は `opendesign:5h`（5 時間）と `opendesign:weekly`（7 日）。`wallet.balanceUsd` があれば残高（USD）として表示する。401/403 はログイン切れなので `vela login` でログインし直す。
 - Command Code はキーチェーン `quota-canvas/commandcode`（`set-key commandcode` で保存）を優先し、次に環境変数 `COMMANDCODE_API_KEY`、次に `cmd login` のログイン `~/.commandcode/auth.json` の `apiKey` を読む。公式 CLI の `/usage` と同じ非公式の `alpha` エンドポイント（`/alpha/billing/credits` と `/alpha/billing/subscriptions`。変わる可能性がある）を使う。取得できる窓は `commandcode:5h`・`commandcode:weekly`（ドル建てクレジットの上限。最初のリクエストで開くので、それまでリセット時刻は空）と `commandcode:30d`（プランの月間クレジットを課金期間で使い切るプールとして）。subscriptions が一時的に失敗したときは、同じ API キー・org ですでに読んだ購読が同じ請求期間の途中ならそれだけを使って月間の窓を保つ。401/403 や解約では前回の購読を使わない。追加購入・無料クレジットは USD の残高として出す。401/403 はログイン切れ（`cmd login` し直し）。
-- Gemini は Antigravity CLI の `agy -p "/usage" --output-format json --print-timeout 90s` から取得する。実行前に `agy --version` を確かめ、1.1.11 未満や版を読めないときは `/usage` を実行しない（古い版はスラッシュコマンドをモデルへのプロンプトに変えてしまうことがある）。実行時は `open` / `xdg-open` の一時的な失敗スタブを PATH の先頭に置き、ログイン切れでブラウザが開かないようにする。モデルを呼ばず枠を消費せず、トークンも agy が更新する。`providers.gemini.token_refresh` は旧設定との互換用で現在は使われない。窓は `gemini:weekly`、`gemini:5h`、`gemini:argon` とそのほかのモデル別の週間枠（`gemini-<モデル名>-wtu-weekly` の形のバケットは `gemini:<モデル名>` になり、プランに含まれ `agy` が返したものだけ窓になる）。Pro では Hydrogen は Gemini 3.8 Flash と共有の `gemini:weekly` / `gemini:5h` に含まれる（`/usage` のグループ一覧で確認）。Carbon が Ultra で別枠になるかは未確認、Antigravity 経由の Claude / GPT の `gemini:claude` と `gemini:claude_5h`。パネルに出るのは主枠＋サブ窓 3 行までなので、窓が多い（Ultra など）ときはレイアウト設定で表示する窓を選ぶ。プラン名はキーチェーン service `gemini` / account `antigravity` のトークンで取得できれば表示し、取れなければ「Gemini」とする。
+- Gemini は Antigravity CLI の `agy -p "/usage" --output-format json --print-timeout 90s` から取得する。実行前に `agy --version` を確かめ、1.1.11 未満や版を読めないときは `/usage` を実行しない（古い版はスラッシュコマンドをモデルへのプロンプトに変えてしまうことがある）。実行時は `open` / `xdg-open` の一時的な失敗スタブを PATH の先頭に置き、ログイン切れでブラウザが開かないようにする。モデルを呼ばず枠を消費せず、トークンも agy が更新する。`providers.gemini.token_refresh` は旧設定との互換用で現在は使われない。窓は `gemini:weekly`、`gemini:5h`、Antigravity 経由の Claude / GPT の `gemini:claude` と `gemini:claude_5h`、およびプランが返すモデル別の週間枠（`gemini-<モデル名>-wtu-weekly` の形のバケットは `gemini:<モデル名>` になり、`agy` が返したものだけ窓になる。たとえば Argon なら `gemini:argon`）。現在の Google AI Ultra の応答ではモデル別のバケットは返らず（2026-12-10 に確認）、上の窓だけが現れる。プランがモデル別のバケットを返せば、動的に窓として拾う。パネルに出るのは主枠＋サブ窓 3 行までなので、窓が多いときはレイアウト設定で表示する窓を選ぶ。プラン名はキーチェーン service `gemini` / account `antigravity` のトークンで取得できれば表示し、取れなければ「Gemini」とする。
 
 #### API キーを使う追加アカウント
 
@@ -263,10 +263,11 @@ stale_minutes = 20
 [routing.workers]
 claude = ["claude:*"]
 gemini = ["gemini:weekly", "gemini:5h"]
-argon = ["gemini:argon"]
+# agclaude = ["gemini:claude", "gemini:claude_5h"]  # Antigravity 経由の Claude / GPT
+# argon = ["gemini:argon"]                         # モデル別の窓。プランが返すときだけ
 ```
 
-各ワーカーは窓 ID のリストで定義し、末尾の `*` は前方一致。並び順は `routing line` の表示順。内訳窓（`part_of`）は判定しない。`[routing.workers]` を省略または空にすると、取得したプロバイダごとに独立窓をまとめて 1 ワーカーにする。既定の `gemini` には Argon と Antigravity 経由の Claude / GPT の窓も含まれるため、分けたい場合は明示する。各ワーカーは対象窓のうち最も厳しい判定を採用し、同順位なら残量の少ない窓を代表にする。
+各ワーカーは窓 ID のリストで定義し、末尾の `*` は前方一致。並び順は `routing line` の表示順。内訳窓（`part_of`）は判定しない。`[routing.workers]` を省略または空にすると、取得したプロバイダごとに独立窓をまとめて 1 ワーカーにする。既定の `gemini` には Antigravity 経由の Claude / GPT の窓と、プランが返すモデル別の窓（Argon など。返るときだけ現れる）も含まれるため、分けたい場合は明示する。各ワーカーは対象窓のうち最も厳しい判定を採用し、同順位なら残量の少ない窓を代表にする。
 
 ワーカー名は 1〜40 文字の英数字、`.`、`_`、`-` を使う。`config --json` は表示順を `routing.worker_order` にも出力する。`config --set-json` では `routing.workers` に `{"name": ..., "windows": [...]}` の配列も使え、配列の順序が優先される。オブジェクト形式では `worker_order` で順序を指定できる。
 

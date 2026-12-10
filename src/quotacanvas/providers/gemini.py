@@ -1,19 +1,23 @@
-"""Gemini: Antigravity CLI (agy) の /usage で Google AI Pro などの利用枠を取得する。
+"""Gemini: Antigravity CLI (agy) の /usage で Google AI Ultra などの利用枠を取得する。
 
 `agy -p "/usage" --output-format json` はモデルを呼ばず (トークン 0) 枠の残量を
 1 つの JSON で返す (stdout。stderr にはログが出ることがある)。窓のバケットは
 グループ名ではなく bucket の id で識別する (名前は将来変わりうる。未知の id
 は無視):
 - gemini-weekly / gemini-5h: Gemini 本体の週間 / 5 時間枠
-- gemini-<モデル名>-wtu-weekly: モデル別の週間枠 (Argon で確認済み)。Pro では
-  Hydrogen は Gemini 3.8 Flash と同じ「Gemini Models」グループ (gemini-weekly /
-  gemini-5h) に含まれ別枠は無い。Carbon が Ultra で別枠になるかは未確認
+- gemini-<モデル名>-wtu-weekly: モデル別の週間枠 (Argon の実応答で確認済みの
+  形)。現在の Ultra の /usage では返らないが、プランや時期によって返る
+  可能性があるため、同じ形の id は引き続き動的に拾う (Pro では Hydrogen は
+  Gemini 3.8 Flash と同じ「Gemini Models」グループ (gemini-weekly /
+  gemini-5h) に含まれ別枠は無い)
 - 3p-weekly / 3p-5h: Antigravity 経由で使える Claude / GPT の週間 / 5 時間枠
+  (Ultra では reset_time が null で返ることがある)
 トークンの更新は agy 自身が行う (ここではリフレッシュしない)。
 
-プラン名 (例 "Google AI Pro") だけは従来どおりキーチェーンのアクセストークン
+プラン名 (例 "Google AI Ultra") だけは従来どおりキーチェーンのアクセストークン
 (service "gemini" / account "antigravity") で Antigravity が使っている
-`v1internal:loadCodeAssist` を叩いて取る。ここは補助なので、失敗しても
+`v1internal:loadCodeAssist` を叩いて取る。paidTier を優先し、無ければ
+currentTier の名前を使う。ここは補助なので、失敗しても
 カード全体は失敗にしない (名前は "Gemini" になる)。
 
 providers.gemini.token_refresh は過去の設定ファイルとの互換で受け付けるだけ
@@ -94,10 +98,12 @@ _BUCKETS_AFTER_MODELS: Tuple[Tuple[str, str, Optional[str], Optional[str], int],
     ("3p-5h", "claude_5h", "providers.gemini.claude_5h_window", None, 5 * 3600),
 )
 
-# モデル別の週間枠 (Argon。Ultra で増えるモデルがあれば同じ形で拾う)。bucket id は
-# "gemini-<モデル名>-wtu-weekly" の形 (Argon の実応答で確認済み)。モデルが
-# 増えても id が同じ形なら、コードを変えずに窓として拾えるよう、名前は決め打ちに
-# しない。並びは下の既知のモデル順、未知のモデルはその後ろ (応答に出た順)。
+# モデル別の週間枠。bucket id は "gemini-<モデル名>-wtu-weekly" の形
+# (Argon の実応答で確認済み)。現在の Ultra の /usage では返らないが、
+# プランや時期によって返る可能性があるため同じ形の id は動的に拾う。
+# モデルが増えても id が同じ形なら、コードを変えずに窓として拾えるよう、
+# 名前は決め打ちにしない。並びは下の既知のモデル順、未知のモデルはその後ろ
+# (応答に出た順)。
 # 窓 key = モデル名 (小文字)、ラベル = 先頭だけ大文字 ("Carbon" など)。
 # カードの表示順は 週間・5 時間より後・Claude / GPT より前 (サブ窓は 3 行までなので、
 # 5 時間枠を押し出さないようにする)。
@@ -444,7 +450,10 @@ _plan_fetched_at: Optional[float] = None  # time.monotonic()。None = まだ試�
 
 
 def _plan_name(now: datetime) -> Optional[str]:
-    """loadCodeAssist のプラン名 (例 "Google AI Pro")。取れなければ None。
+    """loadCodeAssist のプラン名 (例 "Google AI Ultra")。取れなければ None。
+
+    paidTier を優先し、無ければ currentTier の名前を使う (Ultra では
+    paidTier="Google AI Ultra"・currentTier="Antigravity" が返る)。
 
     キーチェーンのトークンが読めない・期限切れ・HTTP エラーのいずれでも
     例外を出さず None (名前は "Gemini" にフォールバック)。枠の取得は agy の
