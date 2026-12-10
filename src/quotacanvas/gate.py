@@ -52,7 +52,8 @@ AUTO_MONITOR_PROVIDERS = frozenset(("muse",))
 # 利用規約で他の AI エージェントからの利用が認められない provider。
 # 振り分け (line / hook / check) では常に stop にするが、off (監視のみ) 扱いには
 # しない: mode 設定・カードのペース表示・使い切りモード (burn) は今までどおり。
-NO_AGENT_PROVIDERS = frozenset(("gemini",))
+# Gemini はサブエージェント利用が認められたため対象外 (現在この制限の provider は無い)。
+NO_AGENT_PROVIDERS = frozenset()
 
 # ワーカー名の制約。既定ワーカーの名前は status.json 由来の windows[].provider の
 # 生の文字列なので、この条件を満たす名前だけを判定・表示に使う (format_line の
@@ -438,7 +439,7 @@ class WorkerResult:
     reason: str                      # exhausted / below_floor / over / burst / tight / on_track /
                                      # spare / fresh / unknown / burn / credits (有料クレジットで継続) /
                                      # stale / missing / error /
-                                     # no_agent (Gemini など AI 利用不可) / disabled (監視のみ) /
+                                     # no_agent (他の AI エージェントには利用不可) / disabled (監視のみ) /
                                      # free / full / queued / unreachable (local 枠)
     windows: List[str] = field(default_factory=list)  # 判定に使った窓 id
     remaining: Optional[float] = None   # 代表窓の残り %
@@ -1037,7 +1038,7 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
     stale_min = int(getattr(routing_cfg, "stale_minutes", DEFAULT_STALE_MINUTES))
     configured = getattr(routing_cfg, "workers", None)
     specs: Dict[str, List[str]] = dict(configured or default_workers(status))
-    # no_agent provider (gemini) は、[routing.workers] に同名の明示設定が無く、
+    # no_agent provider は、[routing.workers] に同名の明示設定が無く、
     # (a) check が名指し (named)、(b) [routing.models] が workers に挙げている、
     # (c) workers 未指定で status が新しい (既定ワーカー)、のどれかなら、status の
     # 鮮度・有無に関係なく必ず結果に載せる (下の no_agent で stop / no_agent になる)。
@@ -1060,7 +1061,8 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
         if safe_worker_name(name) and name not in NON_ROUTING_PROVIDERS:
             specs.setdefault(name, [])
     off |= auto_monitor_workers(specs)  # Muse などは設定に関係なく監視のみ
-    # Gemini だけのワーカーは他の AI エージェントに使わせない (verdict は最後に stop へ)
+    # no_agent provider だけのワーカーは他の AI エージェントに使わせない
+    # (verdict は最後に stop へ)
     no_agent = no_agent_workers(specs)
     previous_holds = previous.get("holds") if isinstance(previous, dict) else None
     if not isinstance(previous_holds, dict):
@@ -1211,7 +1213,7 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
             slack=slack, slack_window=slack_window,
         ))
     if no_agent:
-        # 利用規約で他の AI からの利用が認められない provider (Gemini) だけのワーカーは、
+        # 利用規約で他の AI からの利用が認められない provider だけのワーカーは、
         # 窓の計算・hold・burn の記録はそのままに、verdict を必ず stop にする
         # (stale / error / missing で unknown にもしない。off 済みなら disabled のまま。
         # 窓もエラーも無い対象は上で既定ワーカーとして specs に足してあるので、

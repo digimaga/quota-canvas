@@ -861,9 +861,8 @@ def test_unknown_status_json_is_fail_open():
     result = evaluate({"updated_at": NOW.isoformat()}, cfg(workers={"glm": ["glm:5h"]}), {}, NOW)
     assert result.workers[0].verdict == "unknown"
     result = evaluate(None, cfg(), {}, NOW)
-    # 既定ワーカー (workers 未指定) でも gemini だけは no_agent の stop が載る
-    assert [(w.name, w.verdict, w.reason) for w in result.workers] \
-        == [("gemini", "stop", "no_agent")]
+    # status が読めなくても fail-open で返すが、データの無いワーカーは補完しない
+    assert result.workers == []
 
 
 # --- 既定のワーカー (workers 未指定) ---------------------------------------------
@@ -878,8 +877,8 @@ def test_default_workers_are_present_providers_with_independent_windows():
         errors=[{"provider": "codex", "error": "HTTP 401"}],
     )
     result = evaluate(data, cfg(), {}, NOW)
-    # canonical 順。窓もエラーも無い gemini は no_agent の既定ワーカーとして末尾に足る
-    assert [w.name for w in result.workers] == ["claude", "codex", "grok", "gemini"]
+    # canonical 順。status に無い provider は既定ワーカーに足さない
+    assert [w.name for w in result.workers] == ["claude", "codex", "grok"]
     claude = result.workers[0]
     assert claude.windows == ["claude:weekly", "claude:5h"]  # 内訳を除く独立窓すべて
     assert claude.verdict == "reserve"  # claude:5h が over なので一番悪い方
@@ -966,10 +965,10 @@ def test_default_worker_order_follows_known_providers():
     data = status(win("glm:5h", "glm", "spare", 50.0),
                   win("claude:weekly", "claude", "spare", 50.0))
     result = evaluate(data, cfg(), {}, NOW)
-    assert [w.name for w in result.workers] == ["claude", "glm", "gemini"]
+    assert [w.name for w in result.workers] == ["claude", "glm"]
     # 辞書順 (gemini < grok) と KNOWN_PROVIDERS 順 (grok → gemini) が分かれる
     # 既知2種 + 未知 provider (acme) は末尾。入力順・辞書順のどちらの退行も検出する
-    # (gemini は窓があるので canonical 順の位置。窓が無ければ no_agent の既定として末尾)
+    # (gemini は窓があるので canonical 順の位置。窓が無ければ結果に入らない)
     data = status(win("acme:daily", "acme", "spare", 50.0),
                   win("gemini:5h", "gemini", "spare", 50.0),
                   win("grok:weekly", "grok", "spare", 50.0))
@@ -1697,10 +1696,10 @@ def test_build_status_writes_routing_when_enabled(tmp_path):
     assert routing["line"].startswith("quota: glm=boost(")  # routing line と同じ 1 行
 
 
-def test_build_status_model_lines_show_gemini_stop_without_windows(tmp_path):
-    """[P1] workers 未指定・status に gemini の窓もエラーも無い・モデルが gemini を
-    使う: routing.model_lines は補完前の評価結果ではなく evaluate の結果 (gemini の
-    stop を含む) を見るので ?[gemini=?] にならない。line にも stop が出る。"""
+def test_build_status_model_lines_show_gemini_unknown_without_windows(tmp_path):
+    """workers 未指定・status に gemini の窓もエラーも無い・モデルが gemini を
+    使う: Gemini は禁止対象ではないのでワーカーを補完せず、モデル行は未知 (?)
+    のまま。メインの quota 行にも gemini を足さない。"""
     from quotacanvas.status import build_status
 
     cards, usages = _engine_cards()  # gemini の窓は無い (glm / grok のみ)
@@ -1709,9 +1708,9 @@ def test_build_status_model_lines_show_gemini_stop_without_windows(tmp_path):
                                 'roles = ["impl"]\n')
     payload = build_status(cfg_, cards, usages, NOW)
     routing = payload["routing"]
-    assert "gemini=stop(?%,AI利用不可)" in routing["line"]
+    assert "gemini=" not in routing["line"]
     line = next(l for l in routing["model_lines"] if l.startswith("- hydrogen"))
-    assert "- hydrogen: stop[gemini=stop]" in line
+    assert "- hydrogen: ?[gemini=?]" in line
 
 
 def test_build_status_windows_honors_all_windows_over_cards(tmp_path):
@@ -2498,15 +2497,17 @@ def test_evaluate_muse_is_disabled_without_user_setting():
     assert muse and muse[0].verdict == "stop" and muse[0].reason == "disabled"
 
 
-# --- Gemini は他の AI エージェントに使わせない (no_agent) -------------------------
+# --- no_agent 制限と Gemini の通常判定 --------------------------------------
 
 
-def test_no_agent_providers_is_gemini_only():
-    assert gate.NO_AGENT_PROVIDERS == frozenset(("gemini",))
+def test_no_agent_providers_is_empty():
+    # Gemini のサブエージェント利用解禁後は、強制 stop の対象 provider は無い
+    assert gate.NO_AGENT_PROVIDERS == frozenset()
 
 
-def test_no_agent_workers_only_gemini_only_workers():
-    # 設定例: gemini / argon / agclaude はどれもデータ元が gemini だけなので対象
+def test_no_agent_workers_only_target_provider_workers(monkeypatch):
+    # 仕組み自体は将来の制限用に残す。gemini を仮の対象にして判定内容を確認する。
+    monkeypatch.setattr(gate, "NO_AGENT_PROVIDERS", frozenset(("gemini",)))
     specs = {"gemini": ["gemini:weekly", "gemini:5h"], "argon": ["gemini:argon"],
              "agclaude": ["gemini:claude", "gemini:claude_5h"],
              "mix": ["gemini:weekly", "claude:weekly"], "claude": ["claude:*"]}
@@ -2524,17 +2525,8 @@ def test_no_agent_workers_only_gemini_only_workers():
     assert gate.no_agent_workers({"m": ["muse:*"]}) == set()
 
 
-def test_evaluate_stale_status_skips_default_gemini_unless_model_names_it():
-    data = status(win("claude:weekly", "claude", "spare", 60.0))
-    result = evaluate(data, cfg(), {}, NOW, stale_status=True)
-    assert result.worker("gemini") is None
-    models = {"hydrogen": SimpleNamespace(workers=["gemini"])}
-    result = evaluate(data, cfg(models=models), {}, NOW, stale_status=True)
-    assert (result.worker("gemini").verdict, result.worker("gemini").reason) == ("stop", "no_agent")
-
-
-def test_evaluate_gemini_worker_always_stops_with_display_data_kept():
-    # 既定ワーカー (workers 未指定) の gemini も対象。表示データは今までどおり
+def test_no_agent_mechanism_forces_stop_with_display_data_kept(monkeypatch):
+    monkeypatch.setattr(gate, "NO_AGENT_PROVIDERS", frozenset(("gemini",)))
     data = status(win("gemini:weekly", "gemini", "spare", 60.0),
                   win("claude:weekly", "claude", "spare", 60.0))
     result = evaluate(data, cfg(), {}, NOW)
@@ -2542,13 +2534,12 @@ def test_evaluate_gemini_worker_always_stops_with_display_data_kept():
     assert (gemini.verdict, gemini.reason) == ("stop", "no_agent")
     assert gemini.remaining == 60.0 and gemini.status == "spare"
     assert gemini.windows == ["gemini:weekly"]
-    claude = result.worker("claude")
-    assert (claude.verdict, claude.reason) == ("boost", "spare")
+    assert (result.worker("claude").verdict, result.worker("claude").reason) == ("boost", "spare")
 
 
 @pytest.mark.parametrize("case", ["stale", "error", "missing"])
-def test_gemini_worker_stops_even_when_unjudgeable(case):
-    # 判定できなくても (stale / error / missing) unknown にはならず stop
+def test_no_agent_mechanism_stops_even_when_unjudgeable(monkeypatch, case):
+    monkeypatch.setattr(gate, "NO_AGENT_PROVIDERS", frozenset(("gemini",)))
     window = win("gemini:weekly", "gemini", "spare", 60.0,
                  fetched=NOW - timedelta(hours=2) if case == "stale" else NOW)
     data = status(*([] if case == "missing" else [window]),
@@ -2557,8 +2548,8 @@ def test_gemini_worker_stops_even_when_unjudgeable(case):
     assert (worker.verdict, worker.reason) == ("stop", "no_agent")
 
 
-def test_gemini_worker_off_keeps_disabled_display():
-    # すでに off (監視のみ) のワーカーは off の表示のまま
+def test_no_agent_worker_off_keeps_disabled_display(monkeypatch):
+    monkeypatch.setattr(gate, "NO_AGENT_PROVIDERS", frozenset(("gemini",)))
     data = status(win("gemini:weekly", "gemini", "spare", 60.0))
     result = evaluate(data, cfg(workers={"gemini": ["gemini:weekly"]}), {}, NOW,
                       off={"gemini"})
@@ -2567,27 +2558,72 @@ def test_gemini_worker_off_keeps_disabled_display():
     assert "監視のみ" in format_line(result, NOW, "ja")
 
 
-def test_gemini_burn_mark_shows_but_verdict_stays_stop():
-    # burn 中でも quota 行に使い切りの印は出るが、verdict は stop のまま
+def test_evaluate_stale_status_skips_default_no_agent_unless_model_names_it(monkeypatch):
+    monkeypatch.setattr(gate, "NO_AGENT_PROVIDERS", frozenset(("gemini",)))
+    data = status(win("claude:weekly", "claude", "spare", 60.0))
+    result = evaluate(data, cfg(), {}, NOW, stale_status=True)
+    assert result.worker("gemini") is None
+    models = {"hydrogen": SimpleNamespace(workers=["gemini"])}
+    result = evaluate(data, cfg(models=models), {}, NOW, stale_status=True)
+    assert (result.worker("gemini").verdict, result.worker("gemini").reason) == ("stop", "no_agent")
+
+
+@pytest.mark.parametrize("pace,remaining,expected", [
+    ("spare", 60.0, ("boost", "spare")),
+    ("on_track", 60.0, ("go", "on_track")),
+    ("over", 60.0, ("reserve", "over")),
+    ("exhausted", 0.0, ("stop", "exhausted")),
+])
+def test_gemini_uses_normal_quota_verdicts(pace, remaining, expected):
+    worker = evaluate(status(win("gemini:weekly", "gemini", pace, remaining)),
+                      cfg(), {}, NOW).worker("gemini")
+    assert (worker.verdict, worker.reason) == expected
+
+
+@pytest.mark.parametrize("case,expected_reason", [
+    ("stale", "stale"), ("error", "error"), ("missing", "missing"),
+])
+def test_gemini_unjudgeable_is_fail_open(case, expected_reason):
+    # 判定できないときは no_agent の stop にせず、通常どおり unknown (fail-open)
+    window = win("gemini:weekly", "gemini", "spare", 60.0,
+                 fetched=NOW - timedelta(hours=2) if case == "stale" else NOW)
+    data = status(*([] if case == "missing" else [window]),
+                  errors=[{"provider": "gemini"}] if case == "error" else None)
+    worker = evaluate(data, cfg(workers={"gemini": ["gemini:weekly"]}), {}, NOW).worker("gemini")
+    assert (worker.verdict, worker.reason) == ("unknown", expected_reason)
+
+
+def test_gemini_worker_off_keeps_disabled_display():
+    # 利用解禁後も、利用者が off にしたワーカーは監視のみのまま
+    data = status(win("gemini:weekly", "gemini", "spare", 60.0))
+    result = evaluate(data, cfg(workers={"gemini": ["gemini:weekly"]}), {}, NOW,
+                      off={"gemini"})
+    worker = result.worker("gemini")
+    assert (worker.verdict, worker.reason) == ("stop", "disabled")
+    assert "監視のみ" in format_line(result, NOW, "ja")
+
+
+def test_gemini_burn_promotes_go_to_boost():
     data = status(win("gemini:weekly", "gemini", "on_track", 50.0))
     result = evaluate(data, cfg(workers={"gemini": ["gemini:weekly"]}),
                       {"gemini": NOW + timedelta(hours=1)}, NOW)
     worker = result.worker("gemini")
-    assert (worker.verdict, worker.reason) == ("stop", "no_agent")
+    assert (worker.verdict, worker.reason) == ("boost", "burn")
     assert worker.burn_until is not None
     line = format_line(result, NOW, "ja")
-    assert line.startswith("quota: gemini=stop(50%,AI利用不可,使い切り~")
+    assert line.startswith("quota: gemini=boost(50%,使い切り~")
 
 
-def test_line_shows_no_agent_reason_in_both_languages():
+def test_line_treats_gemini_normally_in_both_languages():
     data = status(win("gemini:weekly", "gemini", "spare", 60.0))
     result = evaluate(data, cfg(workers={"gemini": ["gemini:weekly"]}), {}, NOW)
-    assert "gemini=stop(60%,AI利用不可" in format_line(result, NOW, "ja")
-    assert "gemini=stop(60%,not for AI agents" in format_line(result, NOW, "en")
+    for lang in ("ja", "en"):
+        line = format_line(result, NOW, lang)
+        assert "gemini=boost(60%" in line
+        assert "AI利用不可" not in line and "not for AI agents" not in line
 
 
-def test_model_lines_mark_gemini_only_model_stop():
-    # hydrogen のような gemini だけを使うモデルは stop になる
+def test_model_lines_use_gemini_normal_verdict():
     from quotacanvas.config import RoutingModel
 
     data = status(win("gemini:weekly", "gemini", "spare", 60.0),
@@ -2598,66 +2634,60 @@ def test_model_lines_mark_gemini_only_model_stop():
               "other": RoutingModel(["claude"], ["review"])}
     lines = gate.format_model_lines(models, result, "ja")
     hydrogen = next(line for line in lines if line.startswith("- hydrogen"))
-    assert "hydrogen: stop" in hydrogen and "gemini=stop" in hydrogen
+    assert "hydrogen: boost" in hydrogen and "gemini=boost" in hydrogen
     other = next(line for line in lines if line.startswith("- other"))
     assert "other: boost" in other and "claude=boost" in other
 
 
-def test_evaluate_default_gemini_in_result_without_windows_or_status():
-    """[P1/P2] workers 未指定のとき、status に gemini の窓もエラーも無くても
-    (status が無くても) 既定ワーカー gemini は必ず stop/no_agent で結果に載る。
-    モデル行も ?[gemini=?] に戻さない。補完は evaluate 1 か所なので、
-    status.json の routing も CLI の line / hook / check もこれと同じ結果になる。"""
+def test_evaluate_default_gemini_absent_without_windows_or_status():
+    """workers 未指定で status に gemini の窓もエラーも無ければ (status が無くても)
+    gemini は結果に入らない。モデル行は unknown (?[gemini=?]) のまま。"""
     for data in (status(win("claude:weekly", "claude", "spare", 60.0)), None):
-        worker = evaluate(data, cfg(), {}, NOW).worker("gemini")
-        assert (worker.verdict, worker.reason) == ("stop", "no_agent")
-        assert worker.remaining is None
+        assert evaluate(data, cfg(), {}, NOW).worker("gemini") is None
     from quotacanvas.config import RoutingModel
 
     result = evaluate(status(win("claude:weekly", "claude", "spare", 60.0)), cfg(), {}, NOW)
     models = {"hydrogen": RoutingModel(["gemini"], ["impl"])}
     line = next(l for l in gate.format_model_lines(models, result) if l.startswith("- hydrogen"))
-    assert "- hydrogen: stop[gemini=stop]" in line
-    # 窓があるときは表示データ (残量) も今までどおり残る
+    assert "- hydrogen: ?[gemini=?]" in line
+    # 窓があるときは通常の残量判定に入る
     worker = evaluate(status(win("gemini:weekly", "gemini", "spare", 63.0)), cfg(), {}, NOW) \
         .worker("gemini")
-    assert (worker.verdict, worker.reason, worker.remaining) == ("stop", "no_agent", 63.0)
+    assert (worker.verdict, worker.reason, worker.remaining) == ("boost", "spare", 63.0)
 
 
 def test_evaluate_explicit_workers_do_not_add_default_gemini():
-    """[routing.workers] の明示設定があるときは、既定ワーカーの gemini は足さない
-    (gemini だけの明示ワーカーのみが no_agent 対象。それ以外のワーカーの
-    挙動は変えない)。"""
+    """[routing.workers] の明示設定があるときは、設定に無い gemini は足さない。
+    argon のような gemini だけの明示ワーカーも、窓が無ければ通常どおり unknown。"""
     data = status(win("claude:weekly", "claude", "spare", 60.0))
     result = evaluate(data, cfg(workers={"claude": ["claude:weekly"]}), {}, NOW)
     assert [w.name for w in result.workers] == ["claude"]
-    # gemini だけの明示ワーカーは窓が無くても stop/no_agent で載る
     result = evaluate(data, cfg(workers={"argon": ["gemini:argon"]}), {}, NOW)
     argon = result.worker("argon")
-    assert (argon.verdict, argon.reason) == ("stop", "no_agent")
+    assert (argon.verdict, argon.reason) == ("unknown", "missing")
     assert result.worker("gemini") is None
 
 
-def test_explicit_gemini_config_content_decides_no_agent():
-    """[P2] 同名の明示設定 (gemini = ["claude:*"]) は中身で判定する:
-    gemini の窓だけを束ねるときだけ stop にする。"""
-    data = status(win("claude:weekly", "claude", "spare", 60.0))
+def test_explicit_gemini_config_content_uses_data_sources_normally():
+    """同名の明示設定 (gemini = ["claude:*"]) は中身の窓で通常判定する。
+    gemini の窓だけを束ねても no_agent にはしない。"""
+    data = status(win("claude:weekly", "claude", "spare", 60.0),
+                  win("gemini:weekly", "gemini", "spare", 60.0))
     worker = evaluate(data, cfg(workers={"gemini": ["claude:weekly"]}), {}, NOW).worker("gemini")
     assert (worker.verdict, worker.reason) == ("boost", "spare")
     worker = evaluate(data, cfg(workers={"gemini": ["gemini:weekly"]}), {}, NOW).worker("gemini")
-    assert (worker.verdict, worker.reason) == ("stop", "no_agent")
-    # gemini と他 provider の窓を混ぜた明示設定は対象外 (no_agent にしない)
+    assert (worker.verdict, worker.reason) == ("boost", "spare")
     worker = evaluate(data, cfg(workers={"gemini": ["gemini:weekly", "claude:weekly"]}),
                       {}, NOW).worker("gemini")
-    assert worker.reason != "no_agent"
+    assert worker.verdict == "boost" and worker.reason != "no_agent"
 
 
 def test_check_message_no_agent_reason_both_languages():
-    worker = WorkerResult("gemini", "stop", "no_agent", stale=True)
+    worker = WorkerResult("blocked", "stop", "no_agent", stale=True)
     assert gate.check_message(worker, NOW, "ja") == \
-        "quota-canvas: gemini=stop（AI利用不可・他の AI エージェントには使わせない）。QUOTA_GATE_FORCE=1 で無視"
+        "quota-canvas: blocked=stop（AI利用不可・他の AI エージェントには使わせない）。QUOTA_GATE_FORCE=1 で無視"
     assert gate.check_message(worker, NOW, "en") == \
-        "quota-canvas: gemini=stop (not for AI agents; never assign work to it). Set QUOTA_GATE_FORCE=1 to ignore"
+        "quota-canvas: blocked=stop (not for AI agents; never assign work to it). Set QUOTA_GATE_FORCE=1 to ignore"
 
 
 def test_vanished_window_of_live_provider_is_ignored():
