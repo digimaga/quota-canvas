@@ -3,8 +3,17 @@ import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-type Lease = { lease_id: string; ttl: number };
-type Status = { capacity: number; in_use: number; waiting: { client: string; wait_seconds: number }[] };
+type Lease = { lease_id: string; ttl: number; max_lease_seconds?: unknown };
+type Waiter = { client: string; wait_seconds?: number };
+type Status = {
+  capacity?: number;
+  available?: number;
+  in_use?: number;
+  waiting?: Waiter[];
+  acquire_waiters?: Waiter[];
+  background?: { inflight?: number; waiting?: number };
+};
+type Heartbeat = { must_rotate?: unknown; max_lease_seconds?: unknown };
 type Gate = { url: string; key: string; client: string; wait: number };
 
 export class GateError extends Error {
@@ -30,13 +39,34 @@ export async function gateRequest<T>(gate: Gate, path: string, body?: object, si
   catch { throw new GateError(response.status, "ゲートの応答を読み取れません"); }
 }
 
-export function waitingText(status: Status, client: string): string {
-  if (!Number.isSafeInteger(status?.in_use) || status.in_use < 0 || !Number.isSafeInteger(status?.capacity) || status.capacity < 0 || !Array.isArray(status.waiting) || !status.waiting.every((entry) => entry && typeof entry.client === "string")) {
+function validWaiters(entries: unknown): entries is Waiter[] {
+  return Array.isArray(entries) && entries.every((entry) => entry && typeof entry.client === "string");
+}
+
+function normalizedStatus(status: Status): { capacity: number; inUse: number; waiting: Waiter[] } {
+  if (!Number.isSafeInteger(status?.capacity) || status.capacity! < 0) {
     throw new GateError(200, "ゲートの状態応答が不正です");
   }
-  const index = status.waiting.findIndex((entry) => entry.client === client);
+  let inUse: number;
+  if (status.in_use !== undefined) {
+    if (!Number.isSafeInteger(status.in_use) || status.in_use < 0) throw new GateError(200, "ゲートの状態応答が不正です");
+    inUse = status.in_use;
+  } else {
+    if (!Number.isSafeInteger(status.available) || status.available! < 0) throw new GateError(200, "ゲートの状態応答が不正です");
+    inUse = status.capacity! - status.available!;
+    if (inUse < 0) throw new GateError(200, "ゲートの状態応答が不正です");
+  }
+  // 新ゲートの acquire_waiters（配列）を優先する。waiting は旧形式で、将来数値になっても読み違えない
+  const waiting = Array.isArray(status.acquire_waiters) ? status.acquire_waiters : status.waiting;
+  if (!validWaiters(waiting)) throw new GateError(200, "ゲートの状態応答が不正です");
+  return { capacity: status.capacity!, inUse, waiting };
+}
+
+export function waitingText(status: Status, client: string): string {
+  const normalized = normalizedStatus(status);
+  const index = normalized.waiting.findIndex((entry) => entry.client === client);
   const place = index < 0 ? "順番確認中" : `${index + 1} 番目`;
-  return `GX10 待ち: ${place} / 使用中 ${status.in_use}/${status.capacity}`;
+  return `GX10 待ち: ${place} / 使用中 ${normalized.inUse}/${normalized.capacity}`;
 }
 
 // DSH 系の認証ファイルから GX10_DEEPSEEK_API_KEY の値だけを読む（deepseek-run と同じ順。値は表示しない）
@@ -51,6 +81,16 @@ export function keyFromCredentials(text: string): string | undefined {
 }
 
 const firstSet = (...values: (string | undefined)[]) => values.map((value) => value?.trim()).find((value) => value);
+const positiveSeconds = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+
+function readMaxLeaseOverride(): { value?: number; error?: string } {
+  const raw = firstSet(process.env.PI_DS_GATE_MAX_LEASE);
+  if (raw === undefined) return {};
+  const value = Number(raw);
+  if (!positiveSeconds(value)) return { error: "PI_DS_GATE_MAX_LEASE は 0 より大きい秒数で指定してください" };
+  return { value };
+}
 
 function readConfig(): { url?: string; key?: string } {
   let url = firstSet(process.env.PI_DS_GATE_URL, process.env.DEEPSEEK_RUN_GATE_URL);
@@ -82,6 +122,11 @@ export default function (pi: ExtensionAPI): void {
   let generation = 0;
   let currentGate: Gate | undefined;
   let currentContext: ExtensionContext | undefined;
+  let rotatePending = false;
+  let leaseStartedAt = 0;
+  // サーバーが返した max_lease_seconds（記録・表示用）。強制交代の判定には使わない
+  let maxLeaseSeconds: number | undefined;
+  let maxLeaseOverride: number | undefined;
 
   const notify = (ctx: ExtensionContext, message: string) => {
     if (ctx.hasUI) ctx.ui.notify(message, "warning");
@@ -97,6 +142,11 @@ export default function (pi: ExtensionAPI): void {
   const release = async (gate: Gate, acquired: Lease) => {
     try { await gateRequest(gate, "/gate/release", { lease_id: acquired.lease_id }, AbortSignal.timeout(5000)); }
     catch { console.warn("ds-gate: 解放できませんでした。TTL で回収されます"); }
+  };
+  const applyHeartbeat = (payload: Heartbeat) => {
+    const serverMaxLease = positiveSeconds(payload?.max_lease_seconds);
+    if (serverMaxLease !== undefined && maxLeaseOverride === undefined) maxLeaseSeconds = serverMaxLease;
+    if (payload?.must_rotate === true) rotatePending = true;
   };
   const stopHeartbeat = () => {
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
@@ -117,6 +167,10 @@ export default function (pi: ExtensionAPI): void {
     lease = undefined;
     leaseValid = false;
     currentGate = undefined;
+    rotatePending = false;
+    leaseStartedAt = 0;
+    maxLeaseSeconds = undefined;
+    maxLeaseOverride = undefined;
     if (held && gate) await release(gate, held);
   };
   const acquire = async (gate: Gate, ctx: ExtensionContext, signal: AbortSignal): Promise<{ held: Lease; deadline: number }> => {
@@ -181,8 +235,9 @@ export default function (pi: ExtensionAPI): void {
       if (remaining <= 0) { lose("リースの更新を TTL までに確認できませんでした"); return; }
       heartbeatController = new AbortController();
       try {
-        await gateRequest(gate, "/gate/heartbeat", { lease_id: held.lease_id }, AbortSignal.any([heartbeatController.signal, AbortSignal.timeout(Math.max(1, Math.min(5000, remaining)))]));
+        const heartbeat = await gateRequest<Heartbeat>(gate, "/gate/heartbeat", { lease_id: held.lease_id }, AbortSignal.any([heartbeatController.signal, AbortSignal.timeout(Math.max(1, Math.min(5000, remaining)))]));
         if (epoch !== generation || lease !== held || !leaseValid) return;
+        applyHeartbeat(heartbeat);
         if (Date.now() >= deadline) { lose("リースの更新を TTL までに確認できませんでした"); return; }
         deadline = started + ttlMs;
         armExpiry();
@@ -197,12 +252,18 @@ export default function (pi: ExtensionAPI): void {
     schedule(Math.max(0, Math.min(30000, ttlMs / 3, deadline - Date.now())));
   };
 
-  const ensure = async (ctx: ExtensionContext, signal?: AbortSignal): Promise<boolean> => {
+  const ensure = async (ctx: ExtensionContext, signal?: AbortSignal, rotateAtBoundary = false): Promise<boolean> => {
     if (process.env.PI_DS_GATE_DISABLE === "1") { await cleanup(); return true; }
     const providers = (process.env.PI_DS_GATE_PROVIDERS ?? "gx10").split(",").map((s) => s.trim()).filter(Boolean);
     if (!ctx.model || !providers.includes(ctx.model.provider)) { await cleanup(); return true; }
     if (signal?.aborted) return false;
-    if (lease && leaseValid) return true;
+    const maxLease = readMaxLeaseOverride();
+    if (maxLease.error) return fail(ctx, maxLease.error);
+    maxLeaseOverride = maxLease.value;
+    // 経過時間でのローカル強制交代は PI_DS_GATE_MAX_LEASE の明示指定時だけ。未指定ならサーバーの must_rotate（待機者がいるとき）にだけ従う
+    const maxLeaseReached = maxLeaseOverride !== undefined && leaseStartedAt > 0 && Date.now() - leaseStartedAt >= maxLeaseOverride * 1000;
+    const shouldRotate = rotateAtBoundary && lease !== undefined && leaseValid && (rotatePending || maxLeaseReached);
+    if (lease && leaseValid && !shouldRotate) return true;
     if (pending) {
       if (!signal) return await pending;
       return await new Promise<boolean>((resolve) => {
@@ -221,6 +282,7 @@ export default function (pi: ExtensionAPI): void {
     // 更新結果が不明で保持していたリースは、同じ共有取得の中で解放してから取り直す（並行要求の二重取得を防ぐ）
     const stale = lease, staleGate = currentGate;
     lease = undefined;
+    leaseValid = false;
     stopHeartbeat();
     currentGate = gate;
     currentContext = ctx;
@@ -234,12 +296,18 @@ export default function (pi: ExtensionAPI): void {
         const { held } = await acquire(gate, ctx, combined);
         if (epoch !== generation || combined.aborted) { await release(gate, held); return false; }
         lease = held;
+        // 新しいリースには前のリースの交代要求を持ち越さない（heartbeat 失敗後の再取得直後に不要な交代をしない）
+        rotatePending = false;
         // 取得応答の遅れで失効していないか、最初の送信の前に heartbeat で確かめて期限を決め直す
         const started = Date.now();
+        leaseStartedAt = started;
+        maxLeaseSeconds = maxLeaseOverride ?? positiveSeconds(held.max_lease_seconds);
         const ttlMs = held.ttl * 1000;
         const margin = Math.min(5000, ttlMs / 10);
         try {
-          await gateRequest(gate, "/gate/heartbeat", { lease_id: held.lease_id }, AbortSignal.any([combined, AbortSignal.timeout(Math.max(1, Math.min(5000, ttlMs - margin)))]));
+          const heartbeat = await gateRequest<Heartbeat>(gate, "/gate/heartbeat", { lease_id: held.lease_id }, AbortSignal.any([combined, AbortSignal.timeout(Math.max(1, Math.min(5000, ttlMs - margin)))]));
+          if (epoch !== generation || combined.aborted) return false;
+          applyHeartbeat(heartbeat);
         } catch (error) {
           if (epoch !== generation || combined.aborted) return false;
           if (error instanceof GateError && error.status === 404) { if (lease === held) lease = undefined; return fail(ctx, "取得したリースが失効していました"); }
@@ -262,7 +330,7 @@ export default function (pi: ExtensionAPI): void {
 
   pi.on("before_provider_request", async (_event, ctx) => {
     const signal: AbortSignal | undefined = ctx.signal;
-    if (!await ensure(ctx, signal) && !signal?.aborted && process.env.PI_DS_GATE_FAIL_OPEN !== "1") ctx.abort();
+    if (!await ensure(ctx, signal, true) && !signal?.aborted && process.env.PI_DS_GATE_FAIL_OPEN !== "1") ctx.abort();
   });
   pi.on("session_before_compact", async (event, ctx) => {
     if (!await ensure(ctx, event.signal)) return { cancel: true };

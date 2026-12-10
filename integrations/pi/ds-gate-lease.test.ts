@@ -25,6 +25,7 @@ async function withFixture(fn: (f: any) => Promise<void>) {
   process.env.PI_DS_GATE_PROVIDERS = "gx10";
   delete process.env.PI_DS_GATE_DISABLE;
   delete process.env.PI_DS_GATE_FAIL_OPEN;
+  delete process.env.PI_DS_GATE_MAX_LEASE;
   // 実行元の設定ファイルや環境変数を読まないようにする
   process.env.HOME = "/nonexistent-pi-gate-test";
   delete process.env.DEEPSEEK_RUN_GATE_URL;
@@ -56,6 +57,24 @@ test("status validates integer counts and queue before formatting", () => {
   assert.throws(() => waitingText({ ...status, waiting: [null] } as any, "test"), GateError);
 });
 
+test("status accepts acquire_waiters compatibility keys and the current response", () => {
+  const oldFormat = { capacity: 4, available: 1, acquire_waiters: [{ client: "other", wait_seconds: 1 }, { client: "test", wait_seconds: 2 }] };
+  assert.equal(waitingText(oldFormat, "test"), "GX10 待ち: 2 番目 / 使用中 3/4");
+  const current = {
+    capacity: 4,
+    available: 1,
+    in_use: 3,
+    waiting: [{ client: "test", wait_seconds: 2 }],
+    acquire_waiters: [{ client: "test", wait_seconds: 2 }],
+    background: { inflight: 1, waiting: 0 },
+  };
+  assert.equal(waitingText(current, "test"), "GX10 待ち: 1 番目 / 使用中 3/4");
+  // 将来 waiting が数値になっても、配列の acquire_waiters を優先して読む
+  assert.equal(waitingText({ ...current, waiting: 1 as any }, "test"), "GX10 待ち: 1 番目 / 使用中 3/4");
+  assert.throws(() => waitingText({ capacity: 4, waiting: [] }, "test"), GateError);
+  assert.throws(() => waitingText({ capacity: 4, available: 5, acquire_waiters: [] }, "test"), GateError);
+});
+
 test("gate errors hide response and credentials", async () => withFixture(async (f) => {
   f.setHandler(async () => new Response("dummy-key", { status: 409 }));
   await assert.rejects(gateRequest({ url: "https://example.test", key: "dummy-key", client: "test", wait: 0 }, "/gate/acquire", {}),
@@ -80,6 +99,60 @@ test("manual compact uses its own cancellation signal and releases at completion
   assert.equal(f.calls.filter((p: string) => p === "/gate/acquire").length, 1);
   await f.handlers.session_compact({ reason: "manual" }, f.ctx);
   assert.equal(f.calls.filter((p: string) => p === "/gate/release").length, 1);
+}));
+
+test("must_rotate releases and reacquires at the next provider request", async () => withFixture(async (f) => {
+  let beats = 0, acquisitions = 0;
+  f.setHandler(async (path: string) => {
+    if (path === "/gate/acquire") return Response.json({ lease_id: `lease-${++acquisitions}`, ttl: 0.12, max_lease_seconds: 3600 });
+    if (path === "/gate/heartbeat") return Response.json({ ok: true, ttl: 0.12, max_lease_seconds: 3600, must_rotate: ++beats >= 2 });
+    return Response.json({ capacity: 4, in_use: 1, waiting: [] });
+  });
+  await f.handlers.before_provider_request({}, f.ctx);
+  assert.equal(acquisitions, 1);
+  await until(() => beats >= 2);
+  assert.equal(f.aborted, 0);
+  await f.handlers.before_provider_request({}, f.ctx);
+  assert.equal(acquisitions, 2);
+  assert.equal(f.aborted, 0);
+  const order = f.calls.filter((p: string) => p === "/gate/acquire" || p === "/gate/release");
+  assert.deepEqual(order.slice(0, 3), ["/gate/acquire", "/gate/release", "/gate/acquire"]);
+}));
+
+test("PI_DS_GATE_MAX_LEASE rotates at the next provider request", async () => withFixture(async (f) => {
+  process.env.PI_DS_GATE_MAX_LEASE = "0.05";
+  let acquisitions = 0;
+  f.setHandler(async (path: string) => {
+    if (path === "/gate/acquire") return Response.json({ lease_id: `lease-${++acquisitions}`, ttl: 60, max_lease_seconds: 3600 });
+    return Response.json({ capacity: 4, in_use: 1, waiting: [] });
+  });
+  await f.handlers.before_provider_request({}, f.ctx);
+  await pause(60);
+  await f.handlers.before_provider_request({}, f.ctx);
+  assert.equal(acquisitions, 2);
+  const order = f.calls.filter((p: string) => p === "/gate/acquire" || p === "/gate/release");
+  assert.deepEqual(order.slice(0, 3), ["/gate/acquire", "/gate/release", "/gate/acquire"]);
+}));
+
+test("without PI_DS_GATE_MAX_LEASE the server max_lease_seconds does not force a rotation", async () => withFixture(async (f) => {
+  let acquisitions = 0;
+  f.setHandler(async (path: string) => {
+    if (path === "/gate/acquire") return Response.json({ lease_id: `lease-${++acquisitions}`, ttl: 60, max_lease_seconds: 3600 });
+    if (path === "/gate/heartbeat") return Response.json({ ok: true, ttl: 60, max_lease_seconds: 3600, must_rotate: false });
+    return Response.json({ capacity: 4, in_use: 1, waiting: [] });
+  });
+  const realNow = Date.now;
+  try {
+    await f.handlers.before_provider_request({}, f.ctx);
+    assert.equal(acquisitions, 1);
+    // 待機者なし（must_rotate: false）のまま、サーバーの最大時間 3600 秒を過ぎたことにする
+    const shifted = realNow() + 3601 * 1000;
+    Date.now = () => shifted;
+    await f.handlers.before_provider_request({}, f.ctx);
+    assert.equal(acquisitions, 1);
+    assert.equal(f.calls.filter((p: string) => p === "/gate/release").length, 0);
+    assert.equal(f.aborted, 0);
+  } finally { Date.now = realNow; }
 }));
 
 test("missing URL and failed acquire stop by default, fail-open warns", async () => {
@@ -151,14 +224,15 @@ test("unresponsive heartbeat is aborted and expiry stops execution", async () =>
 }));
 
 test("heartbeat connection failures preserve the lease for release", async () => withFixture(async (f) => {
-  let beats = 0;
+  let beats = 0, heartbeatFailing = true;
   f.setHandler(async (path: string) => {
     if (path === "/gate/acquire") return Response.json({ lease_id: "lease", ttl: 0.09 });
-    if (path === "/gate/heartbeat" && ++beats === 2) throw new Error("connection failed");
+    if (path === "/gate/heartbeat" && heartbeatFailing && ++beats > 1) throw new Error("connection failed");
     return Response.json({ capacity: 1, in_use: 1, waiting: [] });
   });
   await f.handlers.before_provider_request({}, f.ctx);
   await until(() => f.aborted === 1);
+  heartbeatFailing = false;
   const nextController = new AbortController();
   let nextAborted = 0;
   const nextCtx = { ...f.ctx, signal: nextController.signal, abort() { nextAborted++; nextController.abort(); } };
@@ -314,15 +388,16 @@ test("lease expired during a delayed acquire response is rejected before sending
 }));
 
 test("concurrent requests share the release and reacquire of a stale lease", async () => withFixture(async (f) => {
-  let acquisitions = 0, beats = 0;
+  let acquisitions = 0, beats = 0, heartbeatFailing = true;
   f.setHandler(async (path: string) => {
     if (path === "/gate/acquire") { acquisitions++; return Response.json({ lease_id: `lease-${acquisitions}`, ttl: 0.09 }); }
-    if (path === "/gate/heartbeat" && ++beats === 2) throw new Error("connection failed");
+    if (path === "/gate/heartbeat" && heartbeatFailing && ++beats > 1) throw new Error("connection failed");
     if (path === "/gate/release") { await pause(30); return Response.json({}); }
     return Response.json({ ok: true, ttl: 60, capacity: 1, in_use: 1, waiting: [] });
   });
   await f.handlers.before_provider_request({}, f.ctx);
   await until(() => f.aborted === 1);
+  heartbeatFailing = false;
   const next = () => { const c = new AbortController(); return { ...f.ctx, signal: c.signal, abort() { c.abort(); } }; };
   await Promise.all([f.handlers.before_provider_request({}, next()), f.handlers.before_provider_request({}, next())]);
   assert.equal(acquisitions, 2);

@@ -4,6 +4,8 @@ Pi の通常のモデル要求では `before_provider_request`、コンパクシ
 
 heartbeat は TTL の 3 分の 1 ごと（最大 30 秒）に送り、通信は最大 5 秒か残り TTL まで待ちます。取得した直後にも最初の送信の前に heartbeat を 1 回送り、FIFO 待ちや応答の遅れでリースが失効していないことを確かめてから期限を決めます。404 または TTL 内に更新を確認できない場合は実行を中断し、次の送信時に（更新結果が不明なリースは先に解放してから）再取得します。解放通信は最大 5 秒待ちます。
 
+ゲートが heartbeat で `must_rotate: true` を返した場合は、送信中の要求を止めずに保持し、次の `before_provider_request` でいったんリースを解放してから FIFO の末尾に並び直します。応答の `max_lease_seconds` を記録し、`PI_DS_GATE_MAX_LEASE` で上書きした場合はその保持時間を超えた次の要求でも同じ交代を行います。
+
 ```sh
 ./integrations/pi/install.sh --dry-run
 ./integrations/pi/install.sh
@@ -17,6 +19,7 @@ heartbeat は TTL の 3 分の 1 ごと（最大 30 秒）に送り、通信は�
 | `PI_DS_GATE_URL` | ゲート URL。未指定時は `DEEPSEEK_RUN_GATE_URL`、次に `~/.config/deepseek-run/config.json` の `gate_url` |
 | `PI_DS_GATE_KEY` | Bearer 鍵。未指定時は `DEEPSEEK_RUN_API_KEY`、`~/.config/deepseek-run/api_key` の 1 行目、`~/.dsh/.credentials.yaml`・`~/.dsh-resident/.credentials.yaml` の `GX10_DEEPSEEK_API_KEY` の順 |
 | `PI_DS_GATE_WAIT` | サーバー側の最大待ち秒数。既定 600、0 は待たずに取得 |
+| `PI_DS_GATE_MAX_LEASE` | クライアント側で強制交代を始める最大保持秒数の上書き。未指定時はサーバーの `must_rotate` 通知のみで交代 |
 | `PI_DS_GATE_DISABLE=1` | ゲートを完全に無効化する抜け道 |
 | `PI_DS_GATE_FAIL_OPEN=1` | 取得・heartbeat 失敗時に警告して続行する抜け道 |
 
