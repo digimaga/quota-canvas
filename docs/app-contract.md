@@ -268,9 +268,10 @@ The app finds the CLI at the path stored in its settings (default
   weekly windows (`gemini:argon`, plus any other `gemini-<model>-wtu-weekly` bucket) and Antigravity-Claude (`gemini:claude`, `gemini:claude_5h`) windows;
   split it with an explicit `[routing.workers]` (e.g.
   `gemini = ["gemini:weekly", "gemini:5h"]` / `argon = ["gemini:argon"]`).
-  OpenCode Go and Command Code Go are the exceptions: their 30-day windows
-  (`opencode:30d` / `commandcode:30d`) are the base quota and their 5-hour / weekly
-  windows are short-term rate limits. For each account of these providers, including extra
+  Providers with an independent window of 28 days or longer (OpenCode Go and Command Code
+  Go today) are the exceptions: that 30-day window (`opencode:30d` / `commandcode:30d`) is
+  the base quota and the provider's shorter windows (5-hour / weekly) are short-term rate
+  limits. The rule is decided by window length, not by provider name. For each account of these providers, including extra
   accounts such as `opencode@work` or `commandcode@work`, when the matched windows include
   both that account's 30-day window and a short-term window, short-term windows whose own
   judgment is not `stop` are left out of the worst-of comparison. The representative window
@@ -279,9 +280,9 @@ The app finds the CLI at the path stored in its settings (default
   rounding alone does not override the base window. Other matched windows, such as an
   explicitly named `opencode:free` or another provider in a mixed worker, stay in the
   comparison. Without a 30-day window and a short-term window for the same account, the
-  worst-of applies unchanged. In the text `line`, the slack shown for the worker then
-  follows the representative window and is omitted if it cannot be calculated there,
-  instead of using the smallest slack across windows.
+  worst-of applies unchanged. In the text `line`, the slack shown for the worker is then
+  the smallest slack among the windows left in the comparison; the short-term windows that
+  were left out do not count.
   Never blocks anything by itself — an `unknown` verdict must not stop the app or the
   session from starting (fail-open). The engine itself never acts on `routing`; it is
   information only. Mode state is stored in the platform data directory.
@@ -526,7 +527,9 @@ output is the envelope so callers can judge freshness:
   `auto_refresh_started_at`, the planner can emit one relogin candidate per `failed_at`
   episode. Leftover candidates require a visible, non-stale window of at least one day,
   a reset within 24 hours, and a projected leftover at or above the configured threshold
-  (20% by default). The planner excludes extra API-key accounts from all six kinds.
+  (20% by default). Short-term windows of a provider that has a 30-day window (the base
+  quota above) are not leftover candidates; only the 30-day window is. The planner excludes
+  extra API-key accounts from all six kinds.
   External hooks support `status`, `reset`, `burst`, and `credit`.
   This command has
   no notification or state side effects. The app processes snapshots in order, formats and

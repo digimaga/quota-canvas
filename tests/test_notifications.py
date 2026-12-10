@@ -291,6 +291,19 @@ def test_leftover_reset_change_is_another_period_and_short_windows_are_excluded(
     assert plan(None, _leftover_status(part_of='codex:monthly'), NOW, set()) == []
 
 
+def test_leftover_short_window_of_monthly_provider_is_not_notified():
+    """30 日リセットの枠を持つ provider の週間枠は余りを 30 日枠で見るので通知しない
+    (30 日枠自身の通知は出す)。"""
+    data = _leftover_status()
+    for window in data['windows'] + data['cards']:
+        window.update(id='opencode:weekly', provider='opencode')
+    monthly = dict(data['windows'][0], id='opencode:30d', key='30d', length=30 * 86400)
+    data['windows'].append(monthly)
+    data['cards'].append(dict(data['cards'][0], id='opencode:30d', label='30日'))
+    candidates = plan(None, data, NOW, set())
+    assert [c['window_id'] for c in candidates] == ['opencode:30d']
+
+
 def test_leftover_skips_stale_hidden_and_huge_values():
     assert plan(None, _leftover_status(stale_error='HTTP 503'), NOW, set()) == []
     hidden = _leftover_status()

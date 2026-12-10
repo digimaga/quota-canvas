@@ -399,9 +399,8 @@ def test_opencode_base_does_not_hide_named_free_window_stop():
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("stop", "exhausted")
     assert w.remaining == 0.0
-    # 判定専用窓が代表でも、合成された長さから誤った余りを出さない
-    assert (w.slack, w.slack_window) == (None, None)
-    assert "余り" not in format_line(result, NOW, "ja")
+    # 判定専用窓が代表でも、その合成された長さは使わず、比較に残った 30 日枠の余りを出す
+    assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
 
 
 def test_opencode_extra_account_uses_its_own_30d_base():
@@ -483,7 +482,7 @@ def test_opencode_accounts_are_not_combined_for_base_exception():
 def test_opencode_base_slack_missing_is_not_filled_from_short_window():
     # 代表の 30 日枠で余りを計算できないときは、短期窓の余りを代わりに出さない
     base = opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D)
-    del base["length"]
+    del base["remaining"]
     data = status(
         opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
                      exhausts=NOW + timedelta(days=1)),
@@ -508,6 +507,35 @@ def commandcode_win(wid, pace, remaining, *, resets_h, length_h, exhausts=None,
                     provider="commandcode"):
     return opencode_win(wid, pace, remaining, resets_h=resets_h, length_h=length_h,
                         exhausts=exhausts, provider=provider)
+
+
+def test_any_provider_with_30d_window_uses_it_as_base_quota():
+    """固定リストに無い provider でも、30 日リセットの窓があれば base quota にする。"""
+    data = status(
+        opencode_win("newsvc:5h", "spare", 70.0, resets_h=2, length_h=5, provider="newsvc"),
+        opencode_win("newsvc:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+                     exhausts=NOW + timedelta(days=1), provider="newsvc"),
+        opencode_win("newsvc:30d", "spare", 62.0, provider="newsvc", **OPENCODE_30D),
+    )
+    result = evaluate(data, cfg(workers={"newsvc": ["newsvc:5h", "newsvc:weekly", "newsvc:30d"]}),
+                      {}, NOW)
+    assert result.workers[0].verdict != "reserve"
+    assert result.workers[0].remaining == 62.0
+
+
+def test_monthly_base_map_rule():
+    from quotacanvas.models import monthly_base_map
+
+    day = 86400
+    rows = [("a:5h", "a", None, 5 * 3600), ("a:weekly", "a", None, 7 * day),
+            ("a:30d", "a", None, 30 * day), ("opencode:free", "opencode", None, 5 * 3600),
+            ("opencode:30d", "opencode", None, 30 * day), ("glm:5h", "glm", None, 5 * 3600),
+            ("glm:mcp_30d", "glm", "5h", 30 * day), ("b:weekly", "b", None, None)]
+    assert monthly_base_map(rows) == {"a:5h": "a:30d", "a:weekly": "a:30d"}
+    # 追加アカウントの判定専用窓も別枠として外す
+    assert monthly_base_map([("opencode@work:free", "opencode@work", None, 5 * 3600),
+                             ("opencode@work:30d", "opencode@work", None, 30 * day)]) == {}
+
 
 
 def test_commandcode_weekly_over_does_not_reserve_when_30d_is_spare():
@@ -1242,10 +1270,11 @@ def slack_win(wid, provider, remaining, *, length_h, resets_h, pace="spare"):
 
 def test_line_shows_smallest_slack_across_windows():
     # 5h は余裕 (+60)、週間だけ危ない (+15) → 長い窓の余りを出す (短い窓で隠さない)
+    # (30 日リセットの枠があると短期窓は 30 日枠基準になるので、長い窓は 20 日にする)
     data = status(
         slack_win("oc:5h", "oc", 80.0, length_h=5, resets_h=1),
         slack_win("oc:weekly", "oc", 30.0, length_h=7 * 24, resets_h=1.05 * 24),
-        slack_win("oc:monthly", "oc", 62.0, length_h=30 * 24, resets_h=6 * 24),
+        slack_win("oc:monthly", "oc", 62.0, length_h=20 * 24, resets_h=6 * 24),
         updated=NOW,
     )
     result = evaluate(data, cfg(workers={"oc": ["oc:5h", "oc:weekly", "oc:monthly"]}), {}, NOW)
@@ -1253,7 +1282,7 @@ def test_line_shows_smallest_slack_across_windows():
     assert (worker.slack, worker.slack_window) == (15, 7 * 24 * 3600)
     line = format_line(result, NOW, "ja")
     assert ",余り週+15," in line
-    assert "余り5h+60" not in line and "余り30日+42" not in line
+    assert "余り5h+60" not in line and "+32" not in line
 
 
 def test_line_skips_slack_for_incomplete_windows():

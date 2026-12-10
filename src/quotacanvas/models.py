@@ -5,12 +5,44 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import List, Optional
+import math
+from typing import Dict, Iterable, List, Optional, Tuple
 
 
 # 振り分け判定 (status.json の "windows") にだけ載せ、パネルのカードには出さない窓の ID。
 # display.windows で名指ししたときだけ表示する。
 ROUTING_ONLY_WINDOWS = frozenset({"devin:free", "opencode:free"})
+
+#: この長さ (秒) 以上の独立した窓を「30 日リセットの枠」とみなす (暦の月 28〜31 日も含む)
+MONTHLY_MIN_SECONDS = 28 * 24 * 3600
+
+
+def monthly_base_map(items: Iterable[Tuple[object, object, object, object]]) -> Dict[str, str]:
+    """(窓 ID, provider, part_of, 長さ秒) の並びから {短期窓 ID: 同じ provider の 30 日枠 ID}。
+
+    30 日リセットの枠 (OpenCode Go / Command Code Go の月間プールなど) を持つ
+    provider (アカウント込みの ID) では、実質の上限は 30 日枠で、5 時間・週間は
+    消費速度の上限にすぎない。カード表示 (cli)・振り分け判定 (gate)・余り通知
+    (notifications) がこの対応で短期窓を 30 日枠基準に寄せる。
+    内訳窓 (part_of 付き)・判定専用の別枠 (ROUTING_ONLY_WINDOWS)・長さ不明の窓は対象外。"""
+    rows = []
+    for ident, provider, part_of, length in items:
+        if (not isinstance(ident, str) or not isinstance(provider, str) or part_of is not None
+                or ident in ROUTING_ONLY_WINDOWS
+                # 追加アカウントの判定専用窓 (opencode@work:free など) も別枠として外す
+                or "%s:%s" % (provider.split("@", 1)[0], ident.partition(":")[2])
+                in ROUTING_ONLY_WINDOWS
+                or isinstance(length, bool)
+                or not isinstance(length, (int, float)) or not math.isfinite(length)
+                or length <= 0):
+            continue
+        rows.append((ident, provider, float(length)))
+    bases: Dict[str, str] = {}
+    for ident, provider, length in rows:
+        if length >= MONTHLY_MIN_SECONDS:
+            bases.setdefault(provider, ident)
+    return {ident: bases[provider] for ident, provider, length in rows
+            if length < MONTHLY_MIN_SECONDS and provider in bases}
 
 
 @dataclass

@@ -32,7 +32,7 @@ from .atomic import atomic_write
 from .history import History, _parse_iso
 from .hooks import HookRunner
 from .lastgood import LastGood
-from .models import ROUTING_ONLY_WINDOWS, Pace, PaceStatus, ProviderUsage
+from .models import ROUTING_ONLY_WINDOWS, Pace, PaceStatus, ProviderUsage, monthly_base_map
 from .notifications import is_auto_refresh_message
 from . import refresh as refresh_mod
 from .refresh import REFRESH_MIN_GAP, request_refresh, wait_for_wakeup
@@ -204,20 +204,13 @@ def _window_pace(window, usage: ProviderUsage, history: History, now: datetime,
     return pace
 
 
-#: この長さ以上の独立した窓を「30 日リセットの枠」とみなす (暦の月 28〜31 日も含む)
-MONTHLY_MIN_LENGTH = timedelta(days=28)
-
-
 def _monthly_base_window(usage: ProviderUsage, window):
     """`window` が 30 日リセットの枠を持つ provider (アカウント) の短期窓なら、
-    その 30 日枠を返す。内訳窓・判定専用の窓 (opencode:free など、別の枠) は対象外。"""
-    def independent(w):
-        return w.part_of is None and w.id not in ROUTING_ONLY_WINDOWS
-
-    if not independent(window) or window.length >= MONTHLY_MIN_LENGTH:
-        return None
-    return next((w for w in usage.windows
-                 if independent(w) and w.length >= MONTHLY_MIN_LENGTH), None)
+    その 30 日枠を返す (規則は models.monthly_base_map で gate・通知と共有)。"""
+    base_id = monthly_base_map(
+        (w.id, usage.provider, w.part_of, w.length.total_seconds())
+        for w in usage.windows).get(window.id)
+    return next((w for w in usage.windows if w.id == base_id), None)
 
 
 def _rebase_short_pace(pace: Pace, usage: ProviderUsage, base_pace,

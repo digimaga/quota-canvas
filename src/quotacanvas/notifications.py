@@ -5,6 +5,7 @@ from typing import Any
 
 from .accounts import account_identity
 from .i18n import translations
+from .models import monthly_base_map
 
 NOTIFICATION_KINDS = ("status", "reset", "burst", "credit", "relogin", "leftover")
 DEFAULT_LEFTOVER_MIN_PERCENT = 20.0
@@ -338,8 +339,13 @@ def plan(previous: dict | None, current: dict, now: datetime | float, notified: 
 
     if _enabled(settings, 'leftover'):
         threshold = _leftover_min_percent(settings)
-        for window in _windows(current):
-            if not isinstance(window, dict) or _additional_account(window):
+        windows = [w for w in _windows(current) if isinstance(w, dict)]
+        # 30 日リセットの枠を持つ provider の 5 時間・週間枠は、余りを 30 日枠で
+        # 判断するので通知しない (30 日枠自身の通知だけ出す。models.monthly_base_map)
+        rebased = monthly_base_map((_window_id(w), w.get('provider'), w.get('part_of'),
+                                    w.get('length')) for w in windows)
+        for window in windows:
+            if _additional_account(window) or _window_id(window) in rebased:
                 continue
             candidate = _leftover_candidate(window, cards, now_seconds, threshold, notified)
             if candidate is not None:

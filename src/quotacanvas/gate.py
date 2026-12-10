@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from .accounts import account_identity
 from .atomic import atomic_write
-from .models import ROUTING_ONLY_WINDOWS
+from .models import ROUTING_ONLY_WINDOWS, monthly_base_map
 from .platform_support.paths import data_dir
 from .i18n import t
 
@@ -449,7 +449,7 @@ class WorkerResult:
     stale: bool = False
     provider: str = ""                  # リセット権表示用の provider 名 (一意でないとき "")
     local: Optional[Dict[str, int]] = None  # local 枠のとき {running, waiting, capacity}
-    slack: Optional[int] = None         # 余り (残り % − リセットまでの時間 %)。通常は最小、base quota 適用時は代表窓
+    slack: Optional[int] = None         # 余り (残り % − リセットまでの時間 %)。最小。base quota 適用時は比較に残った窓の最小
     slack_window: Optional[float] = None  # その余りの窓の長さ (秒)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -975,86 +975,45 @@ def _pick_worst(judged: List[Tuple[dict, str, str]]) -> Optional[Tuple[dict, str
 
 
 # 一部の provider は月間クレジットのプールと短期のレート制限を別の窓で持つ
-# (OpenCode Go / Command Code Go の 5 時間・週間・30 日月)。プールの窓 (30 日) を
+# (OpenCode Go / Command Code Go の 5 時間・週間・30 日)。30 日リセットの窓を
 # 実質の上限 (base quota)、短期窓をその消費速度の上限として扱う: アカウントごとに
 # base と短期窓が揃っているときは、stop していない短期窓を worst 比較から外す
 # (pace over・burst・端数だけでは base に余裕があれば reserve にしない)。
 # stop した短期窓・判定専用の窓 (opencode:free など)・ほかの provider の窓は
-# 比較に残す。provider 名 → (base の窓 key, 短期窓の key の集合)。
-BASE_QUOTA_WINDOWS: Dict[str, Tuple[str, frozenset]] = {
-    "opencode": ("30d", frozenset(("5h", "weekly"))),
-    "commandcode": ("30d", frozenset(("5h", "weekly"))),
-}
-
-
-def _base_quota_provider(provider: Any) -> Optional[str]:
-    """base quota の例外を持つ provider なら、その canonical 名を返す。
-
-    既定アカウント ("opencode") も追加アカウント ("opencode@work") も同じ
-    canonical 名を返す。アカウントの区別は呼び出し側が provider ID で行う
-    (既定アカウントと追加アカウントで base を共有しない)。"""
-    if not isinstance(provider, str):
-        return None
-    if provider in BASE_QUOTA_WINDOWS:
-        return provider
-    account = account_identity(provider)
-    if account is not None and account[0] in BASE_QUOTA_WINDOWS:
-        return account[0]
-    return None
-
-
+# 比較に残す。対象は provider 名ではなく窓の長さ (28 日以上) で決める。
 def _base_quota_candidates(
         judged: List[Tuple[dict, str, str]]) -> Optional[List[Tuple[dict, str, str]]]:
     """base quota の例外を適用した候補窓のリスト (適用しないなら None)。
 
-    provider のアカウント (`opencode` / `opencode@work` / `commandcode@work` など)
-    ごとに base の窓と短期窓の両方が判定対象にあるときだけ、そのアカウントの
-    stop していない短期窓を worst 比較から外したリストを返す。base または短期窓が
-    無いアカウントだけなら None (従来の worst-of)。例外を適用しても、stop した
-    短期窓・判定専用の free 窓・ほかの provider の窓は候補に残る。"""
-    bases: Set[str] = set()
-    shorts: Set[str] = set()
-    canonical: Dict[str, str] = {}  # provider ID (アカウント) → canonical 名
-    for entry, _verdict, _reason in judged:
-        provider, key = entry.get("provider"), entry.get("key")
-        base = _base_quota_provider(provider)
-        if base is None or not isinstance(key, str):
-            continue
-        canonical[provider] = base
-        base_key, short_keys = BASE_QUOTA_WINDOWS[base]
-        if key == base_key:
-            bases.add(provider)
-        elif key in short_keys:
-            shorts.add(provider)
-    rebased = bases & shorts
-    if not rebased:
+    30 日リセットの枠を持つ provider のアカウント (`opencode` / `opencode@work` /
+    `commandcode@work` など) ごとに、30 日枠と短期窓の両方が判定対象にあるときだけ、
+    そのアカウントの stop していない短期窓を worst 比較から外したリストを返す。
+    どれが 30 日枠・短期窓かは窓の長さで決める (models.monthly_base_map。カード表示・
+    余り通知と共有)。該当が無ければ None (従来の worst-of)。例外を適用しても、
+    stop した短期窓・判定専用の free 窓・ほかの provider の窓は候補に残る。"""
+    shorts = monthly_base_map((entry.get("id"), entry.get("provider"), entry.get("part_of"),
+                               entry.get("length")) for entry, _verdict, _reason in judged)
+    if not shorts:
         return None
-
-    def excluded(entry: dict, verdict: str) -> bool:
-        provider = entry.get("provider")
-        key = entry.get("key")
-        if verdict == "stop" or provider not in rebased or not isinstance(key, str):
-            return False
-        return key in BASE_QUOTA_WINDOWS[canonical[provider]][1]
-
-    return [item for item in judged if not excluded(item[0], item[1])]
+    return [item for item in judged
+            if item[1] == "stop" or item[0].get("id") not in shorts]
 
 
 def _pick_worker(judged: List[Tuple[dict, str, str]], entries: List[dict],
                  now: datetime) -> Tuple[Optional[Tuple[dict, str, str]],
                                          Tuple[Optional[int], Optional[float]]]:
-    """代表窓と余りを選ぶ。base quota の例外が効くときは余りも代表窓だけにし、
-    判定専用窓が代表のときは合成された長さで誤った余りを出さない。"""
+    """代表窓と余りを選ぶ。base quota の例外が効くときは、比較から外した短期窓を
+    余りの計算からも外す (判定専用窓は合成された長さなので pick_slack が外す)。"""
     candidates = _base_quota_candidates(judged)
     picked = _pick_worst(candidates if candidates is not None else judged)
     if picked is None:
         return None, (None, None)
     entry = picked[0]
     if candidates is not None:
-        if entry.get("id") in ROUTING_ONLY_WINDOWS:
-            return picked, (None, None)
-        got_slack = window_slack(entry, now)
-        return picked, (got_slack if got_slack is not None else (None, None))
+        # 判定専用窓 (合成された長さ) は pick_slack が外す。30 日枠に寄せて比較から外した短期窓は、余りの計算からも外す
+        kept = {id(item[0]) for item in candidates}
+        dropped = {item[0].get("id") for item in judged if id(item[0]) not in kept}
+        return picked, pick_slack([e for e in entries if e.get("id") not in dropped], now)
     return picked, pick_slack(entries, now)
 
 
