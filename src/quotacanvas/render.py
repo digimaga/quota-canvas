@@ -846,6 +846,13 @@ def advice_text(pace, compact=False, now=None, on_credits=False):
         return t("render.advice.burst_compact" if compact
                  else "render.advice.burst", dt=dt)
 
+    if pace.advice_basis is not None:
+        # 30 日リセットの枠を持つ provider の短期窓: 余る見込み・1日あたりは
+        # 30 日枠で計算した文を「30日枠: 」付きで出す (cli._rebase_short_pace)
+        basis = pace.advice_basis
+        return t("render.advice.basis", label=basis.window.label,
+                 text=advice_text(basis, compact, now, on_credits))
+
     if st is PaceStatus.FRESH:
         # F5: リセット直後で使用もまだ少ない。枠は開いている旨だけ伝える (状態語はバッジにある)
         return t("render.advice.fresh_compact") if compact \

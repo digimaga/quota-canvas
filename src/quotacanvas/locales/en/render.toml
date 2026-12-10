@@ -128,6 +128,8 @@ sub_exhausted = "{label} window is maxed out"
 blocked_by = "{label} limit · resets in {span}"
 
 [advice]
+# 30 日リセットの枠を持つ provider の短期窓カード: 30 日枠で計算したアドバイス
+basis = "{label} pool: {text}"
 no_data = "No data · measuring"
 exhausted_reset = "Limit hit · resets in {span}"
 credits_reset = "Using credits · resets in {span}"

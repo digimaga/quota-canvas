@@ -204,38 +204,47 @@ def _window_pace(window, usage: ProviderUsage, history: History, now: datetime,
     return pace
 
 
-_BASE_OK = (PaceStatus.SPARE, PaceStatus.ON_TRACK, PaceStatus.TIGHT)
+#: この長さ以上の独立した窓を「30 日リセットの枠」とみなす (暦の月 28〜31 日も含む)
+MONTHLY_MIN_LENGTH = timedelta(days=28)
+
+
+def _monthly_base_window(usage: ProviderUsage, window):
+    """`window` が 30 日リセットの枠を持つ provider (アカウント) の短期窓なら、
+    その 30 日枠を返す。内訳窓・判定専用の窓 (opencode:free など、別の枠) は対象外。"""
+    def independent(w):
+        return w.part_of is None and w.id not in ROUTING_ONLY_WINDOWS
+
+    if not independent(window) or window.length >= MONTHLY_MIN_LENGTH:
+        return None
+    return next((w for w in usage.windows
+                 if independent(w) and w.length >= MONTHLY_MIN_LENGTH), None)
 
 
 def _rebase_short_pace(pace: Pace, usage: ProviderUsage, base_pace,
                        floor_percent: float = 5.0) -> Pace:
-    """月間プールが実質の上限の provider (gate.BASE_QUOTA_WINDOWS: OpenCode Go /
-    Command Code Go) の短期窓 (5 時間・週間) のカードを、振り分け判定と同じく
-    30 日枠基準で見せる。短期窓だけのペース超過で、30 日枠が超過していない
-    (余裕あり・適正) なら「ペース超過」にせず 30 日枠の状態を出し、尽きる時刻は
-    「このペースだと〜に尽きる見込み」(burst_exhausts_at) に移す。
-    使い切り (exhausted)・残りが floor_percent 未満 (gate が stop にする床割れ)・
-    30 日枠自体の超過・不明はそのまま。表示専用で、
+    """30 日リセットの枠を持つ provider (OpenCode Go / Command Code Go など) の
+    短期窓 (5 時間・週間) のカードを、振り分け判定と同じく 30 日枠基準で見せる。
+    実質の上限は 30 日枠なので、状態とアドバイス行 (このままだと◯%余る・1日 約◯%
+    まで) は 30 日枠の Pace で出す (Pace.advice_basis)。短期窓の通常ペースで
+    尽きる時刻は「このペースだと〜に尽きる見込み」(burst_exhausts_at) に残す。
+    短期窓が使い切り・不明・残りが floor_percent 未満 (gate が stop にする床割れ)
+    のとき、30 日枠が不明・使い切りのときはそのまま。表示専用で、
     status.json の windows (gate の材料) は変えない。"""
-    if pace.status is not PaceStatus.OVER or 100.0 - pace.window.used_percent < floor_percent:
+    if (pace.status in (PaceStatus.EXHAUSTED, PaceStatus.UNKNOWN)
+            or 100.0 - pace.window.used_percent < floor_percent):
         return pace
-    canonical = gate._base_quota_provider(usage.provider)
-    if canonical is None:
-        return pace
-    base_key, short_keys = gate.BASE_QUOTA_WINDOWS[canonical]
-    window = pace.window
-    if window.part_of is not None or window.key not in short_keys:
-        return pace
-    base = next((w for w in usage.windows
-                 if w.part_of is None and w.key == base_key), None)
+    base = _monthly_base_window(usage, pace.window)
     if base is None:
         return pace
-    base_status = base_pace(base).status
-    if base_status not in _BASE_OK:
+    basis = base_pace(base)
+    # 30 日枠の使い切りは寄せない (カードの「30日上限 · 解除まで」表示 =
+    # render._blocked_by に任せる。寄せると短期窓自身の上限と区別できない)
+    if basis.status in (PaceStatus.UNKNOWN, PaceStatus.EXHAUSTED):
         return pace
     candidates = [at for at in (pace.exhausts_at, pace.burst_exhausts_at) if at is not None]
-    return replace(pace, status=base_status, exhausts_at=None,
-                   burst_exhausts_at=min(candidates) if candidates else None)
+    return replace(pace, status=basis.status, exhausts_at=None,
+                   burst_exhausts_at=min(candidates) if candidates else None,
+                   advice_basis=basis)
 
 
 def build_cards(usages: List[ProviderUsage], history: History, now: datetime,

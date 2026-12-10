@@ -862,9 +862,67 @@ def test_build_cards_other_provider_weekly_over_unchanged(tmp_path):
     from quotacanvas.history import History
     from quotacanvas.models import PaceStatus
 
-    usage = _base_quota_usage("claude", 61.9)
+    week = timedelta(days=7)
+    weekly = Window("claude", "weekly", "週間", 8.1, NOW + week - timedelta(hours=4), week)
+    usage = ProviderUsage("claude", "Claude", [weekly], None, NOW)
     cards = cli.build_cards([usage], History(tmp_path / "history.jsonl"), NOW)
     assert _card_of(cards, "weekly").status is PaceStatus.OVER
+    assert _card_of(cards, "weekly").advice_basis is None
+
+
+def test_build_cards_spare_weekly_advice_uses_30d_numbers(tmp_path):
+    """週間枠が余裕ありでも、余る見込み・1日あたりは 30 日枠で計算する
+    (週間の「約40%余る · 1日 約19%」ではなく 30 日枠の数字を出す)。"""
+    from quotacanvas.history import History
+    from quotacanvas.models import PaceStatus
+    from quotacanvas.render import advice_text
+
+    week = timedelta(days=7)
+    weekly = Window("opencode", "weekly", "週間", 30.0, NOW + timedelta(days=3, hours=21), week)
+    five = Window("opencode", "5h", "5時間", 10.0, NOW + timedelta(hours=2), timedelta(hours=5))
+    monthly = Window("opencode", "30d", "30日", 17.0,
+                     NOW + timedelta(days=24, hours=8), timedelta(days=30))
+    usage = ProviderUsage("opencode", "OpenCode Go", [five, weekly, monthly], None, NOW)
+    cards = cli.build_cards([usage], History(tmp_path / "history.jsonl"), NOW)
+    base = _card_of(cards, "30d")
+    for key in ("weekly", "5h"):
+        pace = _card_of(cards, key)
+        assert pace.advice_basis is not None and pace.advice_basis.window.key == "30d"
+        assert pace.status is base.status
+        for compact in (False, True):
+            assert advice_text(pace, compact, NOW) == \
+                "30日枠: " + advice_text(base, compact, NOW)
+    # 30 日枠の 1 日あたり (83% / 約 24 日 = 約 3.4%)
+    assert advice_text(base, True, NOW).endswith("1日 約3%まで")
+
+
+def test_build_cards_short_window_not_rebased_when_30d_exhausted(tmp_path):
+    """30 日枠の使い切りは寄せない (短期窓の上限と区別できなくなるため)。"""
+    from quotacanvas.history import History
+    from quotacanvas.models import PaceStatus
+
+    five = Window("opencode", "5h", "5時間", 10.0, NOW + timedelta(hours=2), timedelta(hours=5))
+    monthly = Window("opencode", "30d", "30日", 100.0,
+                     NOW + timedelta(days=20), timedelta(days=30))
+    usage = ProviderUsage("opencode", "OpenCode Go", [five, monthly], None, NOW)
+    cards = cli.build_cards([usage], History(tmp_path / "history.jsonl"), NOW)
+    assert _card_of(cards, "30d").status is PaceStatus.EXHAUSTED
+    assert _card_of(cards, "5h").advice_basis is None
+    assert _card_of(cards, "5h").status is not PaceStatus.EXHAUSTED
+
+
+def test_build_cards_free_window_not_rebased(tmp_path):
+    """判定専用の別枠 (opencode:free) は 30 日枠に寄せない。"""
+    from quotacanvas.history import History
+
+    free = Window("opencode", "free", "無料", 10.0, NOW + timedelta(hours=2), timedelta(hours=5))
+    monthly = Window("opencode", "30d", "30日", 17.0,
+                     NOW + timedelta(days=24), timedelta(days=30))
+    usage = ProviderUsage("opencode", "OpenCode Go", [free, monthly], None, NOW)
+    assert cli._monthly_base_window(usage, free) is None
+    paces = dict((p.window.key, p) for _, p in cli.all_window_paces(
+        [usage], History(tmp_path / "history.jsonl"), NOW))
+    assert cli._rebase_short_pace(paces["free"], usage, lambda b: paces["30d"]) is paces["free"]
 
 
 def test_build_cards_short_window_below_floor_stays_over(tmp_path):

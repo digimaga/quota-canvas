@@ -129,6 +129,8 @@ sub_exhausted = "{label}枠はすでに上限"
 blocked_by = "{label}上限 · 解除まで {span}"
 
 [advice]
+# 30 日リセットの枠を持つ provider の短期窓カード: 30 日枠で計算したアドバイス
+basis = "{label}枠: {text}"
 no_data = "データ不足 · しばらく計測します"
 exhausted_reset = "上限到達 · リセットまで あと {span}"
 credits_reset = "クレジット使用中 · リセットまで あと {span}"

@@ -168,3 +168,7 @@ class Pace:
     # 1% 多く使っていたと仮定してもリセット前に 100% に届く時刻。status が over 以外のときだけ。
     # 振り分け判定 (gate.py) が境界での go を避けるために使う。表示の status は変えない。
     cautious_exhausts_at: Optional[datetime] = None
+    # 30 日リセットの枠を持つ provider の短期窓 (5 時間・週間) のカードだけに載る、
+    # 同じアカウントの 30 日枠の Pace。アドバイス行 (余る見込み・1日あたり) を
+    # この Pace で出す (cli._rebase_short_pace)。表示専用。
+    advice_basis: Optional["Pace"] = None
