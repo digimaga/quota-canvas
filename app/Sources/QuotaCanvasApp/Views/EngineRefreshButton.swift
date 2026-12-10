@@ -8,8 +8,8 @@ struct EngineRefreshButton: View {
     /// status.json などの再読み込み（例: StatusStore.refresh）
     var reload: () async -> Void = {}
 
-    @State private var busy = false
-    @State private var alertMessage: String?
+    @ViewState private var busy = false
+    @ViewState private var alertMessage: String?
 
     var body: some View {
         Button {
@@ -56,7 +56,7 @@ struct EngineRefreshButton: View {
 /// 設定ウィンドウ全タブ共通の下部バー:「今すぐ画面に反映」ボタン + 最終更新時刻。
 struct SettingsRefreshBar: View {
     /// status.json の updated_at（読めなければ nil）
-    @State private var lastUpdated: Date?
+    @ViewState private var lastUpdated: Date?
 
     var body: some View {
         HStack {

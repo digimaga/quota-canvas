@@ -14,39 +14,39 @@ struct LayoutSettingsView: View {
 
     private let client = EngineClient()
 
-    @State private var doc: ConfigDocument?
+    @ViewState private var doc: ConfigDocument?
     /// 基準値: 最後にエンジンで確認できた設定（読み込み・保存・読み直しの成功）。
     /// 編集中の値（doc）と分けて持ち、保存は「基準値 → 編集中の値」の差分で送る。
     /// 保存と読み直しの両方が失敗しても、未保存の編集が次の保存の差分に入る。
-    @State private var synced: ConfigDocument?
-    @State private var windows: [WindowChoice] = []
-    @State private var providerColors: [String: String] = [:]
-    @State private var slots: [LayoutSlot] = LayoutSettingsView.emptySlots()
+    @ViewState private var synced: ConfigDocument?
+    @ViewState private var windows: [WindowChoice] = []
+    @ViewState private var providerColors: [String: String] = [:]
+    @ViewState private var slots: [LayoutSlot] = LayoutSettingsView.emptySlots()
     /// 各列を 2 段に分けるか（true = 上段・下段の小スロット 2 枚）
-    @State private var splits = [Bool](repeating: false, count: LayoutSettingsView.columnCount)
+    @ViewState private var splits = [Bool](repeating: false, count: LayoutSettingsView.columnCount)
     /// 自動（subs == nil）のときの表示用: status.json の layout（解決済み subs）を主枠窓 ID で覚えておく
-    @State private var resolvedSubsByMain: [String: [String]] = [:]
+    @ViewState private var resolvedSubsByMain: [String: [String]] = [:]
     /// status.json の layout が教える、サービス ID の主枠 → エンジンが実際に選んだメイン窓
     /// （「2本目の窓」の候補から除く窓の特定に使う）
-    @State private var resolvedMainWindows: [String: String] = [:]
+    @ViewState private var resolvedMainWindows: [String: String] = [:]
     /// split 切り替えで消える大スロットの明示 subs を、退避元の列（パネルの位置）→
     /// 主枠の窓 ID の組で退避する。同じ列に同じ主枠が大スロットに戻ったときだけ復元
     /// して保存する。列で仕切るので、同じ主枠が複数の列にあっても別の列の退避は
     /// 復元されない。画面の状態だけのメモで設定ファイルには書かない
     /// （アプリを終了すると消える）。
-    @State private var stashedSubs: [Int: [String: [String]]] = [:]
+    @ViewState private var stashedSubs: [Int: [String: [String]]] = [:]
     /// 保存が最後に成功したときの退避。保存が失敗して読み直せたときは、確認できた
     /// 配置と整合するよう退避をここに戻す（成功した編集だけが退避の変更を確定させる）。
-    @State private var stashBeforeSave: [Int: [String: [String]]] = [:]
-    @State private var selectedSlotID: String?
-    @State private var loading = true
-    @State private var loadFailed = false
-    @State private var busy = false
-    @State private var alertMessage: String?
-    @State private var subLimitHint = false
+    @ViewState private var stashBeforeSave: [Int: [String: [String]]] = [:]
+    @ViewState private var selectedSlotID: String?
+    @ViewState private var loading = true
+    @ViewState private var loadFailed = false
+    @ViewState private var busy = false
+    @ViewState private var alertMessage: String?
+    @ViewState private var subLimitHint = false
 
     /// 操作部品（スロット図・split トグル）が参照する表示用の値。
-    /// 確認できた設定（初回読み込み・保存失敗後の読み直し成功）を @State に
+    /// 確認できた設定（初回読み込み・保存失敗後の読み直し成功）を @ViewState に
     /// 揃えるために使う。失敗した下書きを画面に残すと実設定と食い違い、
     /// 次に別の項目を保存するとき失敗分を基準値に混ぜて消してしまう。
     /// 保存が成功したときは画面（編集中の値）をそのまま保つ。
@@ -67,7 +67,7 @@ struct LayoutSettingsView: View {
                                   resolvedMainWindows: restored.resolvedMains)
     }
 
-    /// 保存の結果から、表示用 @State を組み直す値を決める。nil は「画面を
+    /// 保存の結果から、表示用 @ViewState を組み直す値を決める。nil は「画面を
     /// 触らない」:
     /// - 保存に成功: 編集中の値をそのまま保つ。保存後の設定で組み直すと、
     ///   panelsForSave が両段とも空の列を保存しないせいで空き列の split が
@@ -944,7 +944,7 @@ struct LayoutSettingsView: View {
     /// 差分で送る。失敗したら実際の設定を読み直し、doc・synced を確認できた
     /// 設定に揃える（失敗した下書きを doc や画面に残して次の保存の original
     /// に使うと、その項目は差分から消えて二度と送られない）。このとき表示用の
-    /// @State も実際の設定に揃える。保存に成功したときは doc・synced だけを
+    /// @ViewState も実際の設定に揃える。保存に成功したときは doc・synced だけを
     /// 更新し、表示は編集中の値のまま（nextControlState のコメント参照）。
     /// 読み直しも失敗したときは下書き（doc）と基準値をそのまま残し、
     /// 未保存の編集を次の保存の差分に含める。退避（stashedSubs）も表示用の
@@ -961,7 +961,7 @@ struct LayoutSettingsView: View {
             edited: docToSave, baseline: baseline, outcome: outcome)
         doc = next.doc
         synced = next.synced
-        // 表示用 @State を確認できた設定に揃えるのは失敗して読み直せたとき
+        // 表示用 @ViewState を確認できた設定に揃えるのは失敗して読み直せたとき
         // だけ（nextControlState のコメント参照）。保存成功のあとに組み直すと
         // 空き列の split が戻り、並べ替えたパネルの解決済み sub が落ちる。
         if let nextControls = Self.nextControlState(

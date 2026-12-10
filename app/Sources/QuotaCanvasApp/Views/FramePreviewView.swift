@@ -3,9 +3,9 @@ import AppKit
 
 /// 「画面プレビュー」ウィンドウ: frame.png（1920x462）を幅に合わせて縮小表示し 10 秒ごとに再読込。
 struct FramePreviewView: View {
-    @State private var image: NSImage?
-    @State private var frameDate: Date?
-    @State private var missing = false
+    @ViewState private var image: NSImage?
+    @ViewState private var frameDate: Date?
+    @ViewState private var missing = false
 
     private let timer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 

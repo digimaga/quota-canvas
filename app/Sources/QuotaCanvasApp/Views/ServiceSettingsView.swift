@@ -4,18 +4,18 @@ import AppKit
 /// 「サービス」タブ: detect --json の一覧 + providers 設定 + API キー管理。
 struct ServiceSettingsView: View {
     @Environment(\.openWindow) private var openWindow
-    @State private var doc: ConfigDocument?
+    @ViewState private var doc: ConfigDocument?
     /// 基準値: 最後にエンジンで確認できた設定（読み込み・保存・読み直しの成功）。
     /// 編集中の値（doc）と分けて持ち、保存は「基準値 → 編集中の値」の差分で送る。
     /// 保存と読み直しの両方が失敗しても、未保存の編集が次の保存の差分に入る。
-    @State private var synced: ConfigDocument?
-    @State private var detect: [DetectService] = []
-    @State private var loadingDetect = false
-    @State private var loadFailed = false
-    @State private var busy = false
-    @State private var alertMessage: String?
-    @State private var keyDrafts: [String: String] = [:]
-    @State private var statusColors: [String: String] = [:]   // status.json の colors（既定色込み）
+    @ViewState private var synced: ConfigDocument?
+    @ViewState private var detect: [DetectService] = []
+    @ViewState private var loadingDetect = false
+    @ViewState private var loadFailed = false
+    @ViewState private var busy = false
+    @ViewState private var alertMessage: String?
+    @ViewState private var keyDrafts: [String: String] = [:]
+    @ViewState private var statusColors: [String: String] = [:]   // status.json の colors（既定色込み）
 
     private let client = EngineClient()
 

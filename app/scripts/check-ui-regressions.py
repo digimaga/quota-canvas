@@ -684,7 +684,16 @@ routing_skel = swift_code_skeleton(routing)
 routing_source = swift_code_skeleton(routing, keep_literals=True)
 mode_model_skel = swift_code_skeleton(mode_model)
 
+def no_state_macro():
+    """@State は macOS 27 SDK で Xcode にしか無いマクロになるため、@ViewState を使う。"""
+    for path in (root / 'Sources/QuotaCanvasApp').rglob('*.swift'):
+        if re.search(r'@\s*(SwiftUI(Core)?\s*\.\s*)?State\b', swift_code_skeleton(path.read_text())):
+            return False
+    return True
+
+
 checks = {
+    'views use @ViewState instead of the @State macro': no_state_macro(),
     'app starts the StateObject instance': app_starts_status_store(),
     'engine settings are outside the config-dependent form':
         engine_settings_outside_config_form(),

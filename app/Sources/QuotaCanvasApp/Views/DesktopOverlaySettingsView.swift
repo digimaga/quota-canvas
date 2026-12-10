@@ -8,7 +8,7 @@ struct DesktopOverlaySettingsView: View {
     @AppStorage(DesktopOverlayController.opacityKey) private var opacity = 1.0
     @AppStorage(DesktopOverlayController.aboveIconsKey) private var aboveIcons = false
     @AppStorage(DesktopOverlayController.screenKey) private var screen = ""
-    @State private var screens = NSScreen.screens
+    @ViewState private var screens = NSScreen.screens
 
     var body: some View {
         Form {

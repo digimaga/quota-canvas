@@ -7,16 +7,16 @@ import AppKit
 /// モードを切り替えるだけ（app/README.md の方針どおり直接通信しない）。
 /// 設定保存はアプリ共通の直列化された経路を使う。
 struct RoutingSettingsView: View {
-    @State private var doc: ConfigDocument?
-    @State private var loadFailed = false
-    @State private var busy = false // 保存（config --apply-json）の実行中
-    @State private var alertMessage: String?
+    @ViewState private var doc: ConfigDocument?
+    @ViewState private var loadFailed = false
+    @ViewState private var busy = false // 保存（config --apply-json）の実行中
+    @ViewState private var alertMessage: String?
 
     // UI 状態（doc 読み込み後に反映）
-    @State private var routingOn = false
-    @State private var floorPercent: Double = 5
-    @State private var staleMinutes = 20
-    @State private var useCodexCredits = false
+    @ViewState private var routingOn = false
+    @ViewState private var floorPercent: Double = 5
+    @ViewState private var staleMinutes = 20
+    @ViewState private var useCodexCredits = false
 
     /// [routing] の基本設定の項目。編集の世代と未着地の保存を項目ごとに追跡する。
     /// モデル台帳はモデル名ごとに追跡する（同時に別のモデルを切り替えても混ざらない）。
@@ -66,21 +66,21 @@ struct RoutingSettingsView: View {
         }
     }
 
-    @State private var sync = RoutingSyncTracker()
+    @ViewState private var sync = RoutingSyncTracker()
 
     // モデル台帳（routing.models）。トグルで即保存する。
-    @State private var modelRows: [ConfigDocument.RoutingModelEntry] = []
+    @ViewState private var modelRows: [ConfigDocument.RoutingModelEntry] = []
 
     // ワーカーの編集（保存ボタンで明示的に保存する）
-    @State private var rows: [WorkerRow] = []
-    @State private var savedWorkers: [ConfigDocument.RoutingWorker] = []
-    @State private var showResetConfirm = false
+    @ViewState private var rows: [WorkerRow] = []
+    @ViewState private var savedWorkers: [ConfigDocument.RoutingWorker] = []
+    @ViewState private var showResetConfirm = false
 
     // 現在の判定（status.json の "routing"）とモード一覧（CLI）
-    @State private var verdicts: [RoutingWorkerStatus] = []
-    @State private var verdictTimestamp: Date?
-    @State private var hasRoutingStatus = false // status.json に "routing" がある
-    @State private var usableWindows: [String] = []
+    @ViewState private var verdicts: [RoutingWorkerStatus] = []
+    @ViewState private var verdictTimestamp: Date?
+    @ViewState private var hasRoutingStatus = false // status.json に "routing" がある
+    @ViewState private var usableWindows: [String] = []
     @StateObject private var model = RoutingModeModel()
 
     private let client = EngineClient()

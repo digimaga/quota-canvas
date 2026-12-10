@@ -27,39 +27,39 @@ struct SettingsRootView: View {
 // MARK: - 表示タブ
 
 struct DisplaySettingsView: View {
-    @State private var enginePathDraft = ""
+    @ViewState private var enginePathDraft = ""
     @AppStorage(AppEngineAgent.enabledKey) private var agentEnabled = true
     @AppStorage(AppEngineAgent.screenKey) private var agentScreen = true
     @StateObject private var agent = AppEngineAgent.shared
     // F4: macOS 通知を出すか（UserDefaults、既定オン）
     @AppStorage(NotificationCoordinator.enabledDefaultsKey) private var notificationsOn = true
 
-    @State private var doc: ConfigDocument?
+    @ViewState private var doc: ConfigDocument?
     /// 基準値: 最後にエンジンで確認できた設定。保存は「基準値 → 編集中の値」の
     /// 差分で送るため、保存に失敗した変更が doc に残っていても、それを次の
     /// 保存の original に混ぜて消してしまうことがない。
-    @State private var synced: ConfigDocument?
-    @State private var loadFailed = false
-    @State private var busy = false
-    @State private var alertMessage: String?
+    @ViewState private var synced: ConfigDocument?
+    @ViewState private var loadFailed = false
+    @ViewState private var busy = false
+    @ViewState private var alertMessage: String?
 
     // UI 状態（doc 読み込み後に反映）
-    @State private var gaugeShowsUsed = false
-    @State private var language = "auto"
-    @State private var brightness: Double = 100
-    @State private var nightOn = false
-    @State private var nightStart = Date()
-    @State private var nightEnd = Date()
-    @State private var nightBrightness: Double = 20
-    @State private var sleepWithMac = true
-    @State private var percentColors = true
-    @State private var separator = ""
-    @State private var weekStart = "sunday"
-    @State private var loginOn = LoginItem.isEnabled
+    @ViewState private var gaugeShowsUsed = false
+    @ViewState private var language = "auto"
+    @ViewState private var brightness: Double = 100
+    @ViewState private var nightOn = false
+    @ViewState private var nightStart = Date()
+    @ViewState private var nightEnd = Date()
+    @ViewState private var nightBrightness: Double = 20
+    @ViewState private var sleepWithMac = true
+    @ViewState private var percentColors = true
+    @ViewState private var separator = ""
+    @ViewState private var weekStart = "sunday"
+    @ViewState private var loginOn = LoginItem.isEnabled
 
-    /// 操作部品（トグル・スライダーなど）が参照する上記 @State の値。
+    /// 操作部品（トグル・スライダーなど）が参照する上記 @ViewState の値。
     /// 確認できた設定（読み込み成功・保存成功・保存失敗後の読み直し成功）を
-    /// @State に揃えるために使う。失敗した下書きを残すと画面が実設定と
+    /// @ViewState に揃えるために使う。失敗した下書きを残すと画面が実設定と
     /// 食い違い、次の別項目の保存にも失敗分が混じらないままになる。
     struct DisplayControlState: Equatable {
         var gaugeShowsUsed = false
@@ -387,7 +387,7 @@ struct DisplaySettingsView: View {
             edited: docToSave, baseline: baseline, outcome: outcome)
         doc = next.doc
         synced = next.synced
-        // 確認できた設定（保存成功・失敗後の読み直し成功）は操作部品の @State にも
+        // 確認できた設定（保存成功・失敗後の読み直し成功）は操作部品の @ViewState にも
         // 反映する。doc / synced だけを変えると画面に失敗した下書きが残り、
         // 実設定と食い違ったまま次の保存に出る。
         if let confirmed = outcome.doc {

@@ -8,19 +8,19 @@ struct MenuPopoverView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
-    @State private var pauseBusy = false
+    @ViewState private var pauseBusy = false
     /// config の routing.use_credits に "codex" があるか。nil = まだ読めていない。
-    @State private var codexCredits: Bool?
-    @State private var creditsBusy = false
-    @State private var alertMessage: String?
+    @ViewState private var codexCredits: Bool?
+    @ViewState private var creditsBusy = false
+    @ViewState private var alertMessage: String?
     /// 詳細表示（今までの複数行カード）。既定は簡易表示（カード 1 行）。
     @AppStorage("menuDetailedCards") private var detailedCards = false
     /// 配置外のカードを「他 N 件を表示」で展開したか。
-    @State private var showExtraCards = false
+    @ViewState private var showExtraCards = false
     /// ポップオーバーの窓が載っている画面の高さ（visibleFrame）。0 = まだ分からない。
-    @State private var screenVisibleHeight: CGFloat = 0
+    @ViewState private var screenVisibleHeight: CGFloat = 0
     /// スクロール内容の実の高さ。0 = まだ測っていない。
-    @State private var contentHeight: CGFloat = 0
+    @ViewState private var contentHeight: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
