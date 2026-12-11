@@ -685,22 +685,24 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
                      now: datetime, img, layout=None, recommendation=None,
                      all_windows: Optional[List[Card]] = None, offset=(0, 0),
                      service_status: Optional[List[Dict[str, Any]]] = None,
-                     hook_runner: Optional[HookRunner] = None) -> None:
+                     hook_runner: Optional[HookRunner] = None,
+                     burn: Optional[Dict[str, datetime]] = None) -> None:
     """status.json と frame.png を書く (app 連携用、docs/app-contract.md)。
     書けなくても run は止めない。layout は render に渡した配置 (None = 自動配置)、
     recommendation は recommend.recommend の返り値 (None = 推奨なし)、
     all_windows は表示フィルタ前の全窓 (status.json の "windows" の材料)。
-    service_status は公式 status 源の状態 (情報提供のみ、None ならキー省略)。"""
-    burn = None
+    service_status は公式 status 源の状態 (情報提供のみ、None ならキー省略)。
+    burn は使い切りモードのスナップショット (None ならここで読む)。"""
     off = None
     previous = None
     old_status = None
     if cfg.routing.enabled:
-        try:
-            burn = gate.load_burn(gate.BURN_PATH, now)
-        except Exception as exc:  # routing の失敗で常駐 run は落とさない
-            log.warning("routing: %s", exc)
-            burn = None
+        if burn is None:
+            try:
+                burn = gate.load_burn(gate.BURN_PATH, now)
+            except Exception as exc:  # routing の失敗で常駐 run は落とさない
+                log.warning("routing: %s", exc)
+                burn = None
         try:
             off = gate.load_off(gate.OFF_PATH)
         except Exception as exc:
@@ -749,6 +751,21 @@ def _monitor_providers(cfg: Config) -> frozenset:
     try:
         off = gate.load_off(gate.OFF_PATH) if cfg.routing.enabled else None
         return frozenset(gate.off_providers(cfg.routing, off))
+    except Exception as exc:  # routing の失敗で表示・常駐は落とさない
+        log.warning("routing: %s", exc)
+        return frozenset()
+
+
+def _burn_providers(cfg: Config, now: datetime,
+                    burn: Optional[Dict[str, datetime]] = None) -> frozenset:
+    """使い切りモードのワーカーに紐づく provider 名 (routing 無効・読めないときは空)。
+    burn を渡したときはそのスナップショットを使い、渡さないときだけ読む。"""
+    if not cfg.routing.enabled:
+        return frozenset()
+    try:
+        if burn is None:
+            burn = gate.load_burn(gate.BURN_PATH, now)
+        return frozenset(gate.burn_providers(cfg.routing, burn, now=now))
     except Exception as exc:  # routing の失敗で表示・常駐は落とさない
         log.warning("routing: %s", exc)
         return frozenset()
@@ -1253,7 +1270,7 @@ def _cmd_pick(args, cfg: Config) -> int:
         usages = poller.fetch(now)
         found = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                           end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                          exclude=_monitor_providers(cfg))
+                          exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now))
         rec = found.payload() if found is not None else None
     if args.json:
         _print_json(rec if rec is not None else {"recommendation": None})
@@ -2188,7 +2205,7 @@ def main(argv=None) -> int:
                             floor_percent=cfg.routing.floor_percent)
         rec = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                         end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                        exclude=_monitor_providers(cfg))
+                        exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now))
         img = _render_frame(cards, now, cfg, _render_layout(cfg, cards),
                             recommendation=rec.text if rec else None)
         _output(img, screen, args.out)
@@ -2384,9 +2401,16 @@ def main(argv=None) -> int:
             # [routing].enabled に関係なく毎周回作る (compute_pace は純粋計算だけ)。
             windows_all = all_window_paces(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                                            end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep)
+            burn = None
+            if cfg.routing.enabled:
+                try:
+                    burn = gate.load_burn(gate.BURN_PATH, now)
+                except Exception as exc:  # routing の失敗で表示・常駐は落とさない
+                    log.warning("routing: %s", exc)
+                    burn = {}
             rec = recommend(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                             end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                            exclude=_monitor_providers(cfg))
+                            exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now, burn=burn))
             layout = _render_layout(cfg, cards)
             # 描画・送画・status.json は redraw 秒ごと。ただしローカル枠が変わった
             # 周回は redraw を待たずに描き直す。wake で起きた周回 (設定変更・反映
@@ -2398,7 +2422,7 @@ def main(argv=None) -> int:
                     # 一時停止中: 画面には何も送らず status.json だけ更新する (frame.png はそのまま)
                     _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
                                      recommendation=rec, all_windows=windows_all,
-                                     service_status=service_entries, hook_runner=hook_runner)
+                                     service_status=service_entries, hook_runner=hook_runner, burn=burn)
                 elif sleeping:
                     # Mac が眠っている: 黒 1 枚と明るさ 0 を送ってからは黙る
                     # (frame.png はそのまま、status.json は更新し続ける)
@@ -2407,7 +2431,7 @@ def main(argv=None) -> int:
                             guard.dimmed = _sleep_screen(screen)
                     _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
                                      recommendation=rec, all_windows=windows_all,
-                                     service_status=service_entries, hook_runner=hook_runner)
+                                     service_status=service_entries, hook_runner=hook_runner, burn=burn)
                 else:
                     # ロックは USB 操作 (_open_screen / 明るさ / 送画) の短い区間だけで
                     # 使う。render と status.json への書き込みはロックの外で行う。
@@ -2443,7 +2467,7 @@ def main(argv=None) -> int:
                     # 送ったフレームだけ frame.png に書く (黒で消したときはそのまま)
                     _write_app_files(cfg, cards, visible_usages, now, sent, layout=layout,
                                      recommendation=rec, all_windows=windows_all, offset=shift,
-                                     service_status=service_entries, hook_runner=hook_runner)
+                                     service_status=service_entries, hook_runner=hook_runner, burn=burn)
                 next_draw = time.monotonic() + redraw
             # 待ち時間を 1 秒刻みに分け、設定変更・反映要求・スリープ状態の変化を監視する。
             # 次の描画期限・次のローカル取得時刻・延期した取り直しの最も早いものまで待つ

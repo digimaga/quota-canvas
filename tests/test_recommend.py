@@ -218,13 +218,13 @@ def test_soon_reset_credit_boosts_score_and_reason(tmp_path):
                    credits=[credit])
     rec = _rec([claude, codex], tmp_path)
     assert rec.provider == "codex"
-    assert rec.ranking[0]["score"] == pytest.approx(52.5 * 1.5)
+    assert rec.ranking[0]["score"] == pytest.approx(70.0 * 168 / 18)
     assert rec.text == ("Codex を使う · 週間の残り 70% · リセットまで 4日"
                         " · リセット権が 18時間で失効")
 
 
-def test_credit_beyond_24h_does_not_boost(tmp_path):
-    credit = ResetCredit("Full reset", NOW - timedelta(days=1), NOW + timedelta(days=3))
+def test_credit_beyond_7d_does_not_boost(tmp_path):
+    credit = ResetCredit("Full reset", NOW - timedelta(days=1), NOW + timedelta(days=8))
     codex = _usage("codex", "Codex",
                    [_win("codex", "weekly", 30.0, timedelta(days=4), timedelta(days=7), "週間")],
                    credits=[credit])
@@ -245,19 +245,19 @@ def test_soon_credit_picks_earliest_valid_expiry(tmp_path):
                    [_win("codex", "weekly", 30.0, timedelta(days=4), timedelta(days=7), "週間")],
                    credits=credits)
     rec = _rec([codex], tmp_path)
-    assert rec.ranking[0]["score"] == pytest.approx(52.5 * 1.5)
+    assert rec.ranking[0]["score"] == pytest.approx(70.0 * 168 / 3)
     assert "リセット権が 3時間で失効" in rec.text
 
 
-def test_credit_expiring_exactly_24h_still_boosts(tmp_path):
-    # ちょうど 24 時間は「24 時間以内」に含める (境界は <=)
-    credit = ResetCredit("Full reset", NOW - timedelta(days=1), NOW + timedelta(hours=24))
+def test_credit_expiring_exactly_7d_still_boosts(tmp_path):
+    # ちょうど 7 日は「7 日以内」に含める (境界は <=)
+    credit = ResetCredit("Full reset", NOW - timedelta(days=1), NOW + timedelta(days=7))
     codex = _usage("codex", "Codex",
                    [_win("codex", "weekly", 30.0, timedelta(days=4), timedelta(days=7), "週間")],
                    credits=[credit])
     rec = _rec([codex], tmp_path)
     assert rec.ranking[0]["score"] == pytest.approx(52.5 * 1.5)
-    assert "リセット権が 1日で失効" in rec.text
+    assert "リセット権が 7日で失効" in rec.text
 
 
 def test_expired_and_unexpiring_credits_do_not_boost(tmp_path):
@@ -271,6 +271,60 @@ def test_expired_and_unexpiring_credits_do_not_boost(tmp_path):
     rec = _rec([codex], tmp_path)
     assert rec.ranking[0]["score"] == pytest.approx(52.5)
     assert "リセット権" not in rec.text
+
+
+def test_credit_expiring_soon_outranks_normal_weekly(tmp_path):
+    credit = ResetCredit("Full reset", NOW - timedelta(days=1), NOW + timedelta(hours=43))
+    codex = _usage("codex", "Codex",
+                   [_win("codex", "weekly", 9.0, timedelta(days=4), timedelta(days=7), "週間")],
+                   credits=[credit])
+    claude = _usage("claude", "Claude Max",
+                    [_win("claude", "weekly", 30.0, timedelta(days=4), timedelta(days=7), "週間")])
+    rec = _rec([claude, codex], tmp_path)
+    assert rec is not None
+    assert rec.provider == "codex"
+    scores = {e["provider"]: e["score"] for e in rec.ranking}
+    assert scores["codex"] == pytest.approx(91.0 * 168 / 43)
+    assert scores["codex"] > scores["claude"]
+
+
+def test_burn_boosts_score_and_adds_reason(tmp_path):
+    glm = _usage("glm", "GLM", [_win("glm", "5h", 2.0, timedelta(hours=5), timedelta(hours=5), "5時間")])
+    rec = recommend([glm], History(tmp_path / "history.jsonl"), NOW, burn={"glm"})
+    assert rec is not None
+    assert rec.ranking[0]["score"] == pytest.approx(98.0 * 2)
+    assert rec.text == "GLM を使う · 5時間の残り 98% · リセットまで 5時間 · 使い切りモード"
+
+
+def test_burn_wording_english(tmp_path):
+    i18n.set_language("en")
+    try:
+        glm = _usage("glm", "GLM", [_win("glm", "5h", 2.0, timedelta(hours=5), timedelta(hours=5), "5時間")])
+        rec = recommend([glm], History(tmp_path / "history.jsonl"), NOW, burn={"glm"})
+        assert rec.text == "Use GLM · 98% left on 5時間 · resets in 5h · burn mode"
+    finally:
+        i18n.set_language("ja")
+
+
+def test_burn_over_window_stays_usable(tmp_path):
+    claude = _usage("claude", "Claude Max",
+                    [_win("claude", "weekly", 80.0, timedelta(days=4), timedelta(days=7), "週間")])
+    assert _rec([claude], tmp_path) is None
+    rec = recommend([claude], History(tmp_path / "history.jsonl"), NOW, burn={"claude"})
+    assert rec is not None
+    assert rec.provider == "claude"
+    assert rec.ranking[0]["usable"] is True
+    assert rec.ranking[0]["score"] == pytest.approx(20.0 * 168 / 96 * 2)
+    assert "使い切りモード" in rec.text
+
+
+def test_burn_does_not_make_exhausted_or_low_window_usable(tmp_path):
+    exhausted = _usage("claude", "Claude Max",
+                       [_win("claude", "weekly", 100.0, timedelta(days=4), timedelta(days=7), "週間")])
+    low = _usage("glm", "GLM", [_win("glm", "5h", 96.0, timedelta(hours=5), timedelta(hours=5), "5時間")])
+    history = History(tmp_path / "history.jsonl")
+    assert recommend([exhausted], history, NOW, burn={"claude"}) is None
+    assert recommend([low], history, NOW, burn={"glm"}) is None
 
 
 def test_representative_window_on_tied_resets_is_first(tmp_path):

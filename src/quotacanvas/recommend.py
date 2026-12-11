@@ -5,7 +5,8 @@
 (score)」を出し、一番 score の高い使えるサービスを推奨する。
 
 - 使えない (usable = false, 推奨しない):
-  - どれかの独立窓が EXHAUSTED / OVER、または残り 5% 未満
+  - どれかの独立窓が EXHAUSTED / OVER (使い切りモードでは OVER を除く)、
+    または残り 5% 未満
   - どれかの独立窓の resets_at が過ぎている (MIN_HOURS の床で score が跳ねる
     ので「リセット待ち」として外す)
   - 取得失敗中で last-good を表示している (stale_error あり。データが古いので
@@ -16,7 +17,10 @@
   (時間単位、最小 1) で割る (= リセットまでに失う「窓の時間ぶんの価値」の速度。
   窓の長さで重み付けするので、短い 5 時間枠が週間より常に勝つことはない)。
   同じサービスの短い窓 (1 日未満) の残りが 20% 未満なら score は半分。
-- リセット権 (Codex) が 24 時間以内に失効するなら score を 1.5 倍にして理由に添える
+- リセット権 (Codex) が 7 日以内に失効するなら、score を 1.5 倍にするか、
+  失効までに残りを使い切るペースの大きい方にして理由に添える
+- 使い切りモード (burn) のサービスは、残りを使い切るペースと現在の score の
+  大きい方を 2 倍にする。OVER でも「使える」から外さず、理由に添える
 - Provider.recommendable が False のサービス (Muse などコーディングに使えない
   もの) は候補に入れない (ranking にも載せない)
 - exclude に入っているサービス (振り分けで「監視のみ」にしたもの) も候補に
@@ -49,8 +53,9 @@ __all__ = ["Recommendation", "recommend"]
 MIN_USABLE_REMAINING = 5.0      # 残りがこれ未満の独立窓があれば使えない
 SHORT_WINDOW = timedelta(days=1)      # 「短い窓」= 長さが 1 日未満 (5時間など)
 SHORT_WINDOW_LOW = 20.0         # 短い窓の残りがこれ未満なら score を半分
-CREDIT_SOON = timedelta(hours=24)     # リセット権がこれ以内に失効したら…
+CREDIT_SOON = timedelta(days=7)       # リセット権がこれ以内に失効したら…
 CREDIT_BOOST = 1.5                    # …score をこの倍数にする
+BURN_BOOST = 2.0                      # 使い切りモードの score 倍率
 MIN_HOURS = 1.0                 # リセットまでの時間 / 窓の長さの下限 (時間単位)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -115,7 +120,7 @@ def _hours_until(window: Window, now: datetime) -> float:
 
 
 def _reason(window: Window, now: datetime,
-            credit_span: Optional[timedelta]) -> str:
+            credit_span: Optional[timedelta], burning: bool = False) -> str:
     """「週の残り 62% · リセットまで 1日3時間 (· リセット権が 18時間で失効)」。"""
     parts = [t("recommend.parts.remaining", label=window.label or window.key,
                pct=_fmt_num(window.remaining_percent))]
@@ -124,12 +129,15 @@ def _reason(window: Window, now: datetime,
                        span=_fmt_span(window.resets_at - now)))
     if credit_span is not None:
         parts.append(t("recommend.parts.credit_soon", span=_fmt_span(credit_span)))
+    if burning:
+        parts.append(t("recommend.parts.burn"))
     return " · ".join(parts)
 
 
 def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
               early_tolerance: float = 10.0, end_tolerance: float = 2.0,
-              sleep=None, exclude: Optional[AbstractSet[str]] = None) -> Optional[Recommendation]:
+              sleep=None, exclude: Optional[AbstractSet[str]] = None,
+              burn: Optional[AbstractSet[str]] = None) -> Optional[Recommendation]:
     """一番「使わないと消える」量の多い使えるサービスを 1 つ返す (無ければ None)。
 
     usages の各サービスについて独立窓 (part_of が None) だけを見る。pace は
@@ -137,7 +145,8 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
     があれば、skip に入っていないサービスのペース判定を「起きている時間」で
     行う (compute_pace に (start, end) のローカル時刻を渡す)。advice =
     "bedtime" なら Pace.bedtime_at も載せる (recommend 自体は使わない)。
-    `exclude` は候補から外す provider 名 (監視のみのサービス)。
+    `exclude` は候補から外す provider 名 (監視のみのサービス)、`burn` は
+    使い切りモードの provider 名。
     """
     candidates: List[Dict[str, Any]] = []
     for usage in usages:
@@ -148,6 +157,7 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
         provider = REGISTRY.get(usage.provider)
         if provider is not None and not provider.recommendable:
             continue  # コーディングに使えないサービスは「〜を使う」に出さない
+        burning = bool(burn and usage.provider in burn)
         # 判定専用の窓 (devin:free など) と表示専用の窓 (Routines) は材料にしない
         windows = [w for w in usage.windows
                    if w.part_of is None and w.id not in ROUTING_ONLY_WINDOWS
@@ -168,7 +178,11 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
             score *= 0.5
         credit_span = _soon_credit(usage, now)
         if credit_span is not None:
-            score *= CREDIT_BOOST
+            score = max(score * CREDIT_BOOST,
+                        rep.remaining_percent * _hours(rep.length) / _hours(credit_span))
+        if burning:
+            burn_pace = rep.remaining_percent * _hours(rep.length) / _hours_until(rep, now)
+            score = max(score, burn_pace) * BURN_BOOST
         # 使えないケース: 窓が OVER/枯渇・残り 5% 未満、代表窓の resets_at が過ぎている
         # (MIN_HOURS の床で score が跳ねるので候補から外す)、取得失敗中。
         # 短い窓がリセット待ちなだけなら、代表窓の score は正しいので外さない。
@@ -179,11 +193,12 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
         elif waiting:
             reason = t("recommend.reason.waiting_reset")
         else:
-            reason = _reason(rep, now, credit_span)
+            reason = _reason(rep, now, credit_span, burning=burning)
         usable = (
             usage.stale_error is None
             and not waiting
-            and all(paces[w.id].status not in (PaceStatus.EXHAUSTED, PaceStatus.OVER)
+            and all(paces[w.id].status != PaceStatus.EXHAUSTED
+                    and (burning or paces[w.id].status != PaceStatus.OVER)
                     and w.remaining_percent >= MIN_USABLE_REMAINING
                     for w in windows)
         )
@@ -205,7 +220,7 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
 
 
 def _soon_credit(usage: ProviderUsage, now: datetime) -> Optional[timedelta]:
-    """24 時間以内に失効するリセット権があれば、最も早い失効までの時間。"""
+    """7 日以内に失効するリセット権があれば、最も早い失効までの時間。"""
     spans = [c.expires_at - now for c in (usage.reset_credits or [])
              if c.expires_at is not None and timedelta(0) <= c.expires_at - now <= CREDIT_SOON]
     return min(spans) if spans else None

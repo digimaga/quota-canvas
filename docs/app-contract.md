@@ -172,13 +172,22 @@ The app finds the CLI at the path stored in its settings (default
   provider's last good data). A service is not usable when any of its independent windows
   is over/exhausted or below 5% remaining, when the representative window (the one with
   the latest reset) is past its reset time, or when the provider is in stale-error state.
-  A shorter window that is only past its reset time (waiting for the next fetch) does not
-  make the service unusable: it has already reset. `score` = the share of the representative window (the one with the
+  In burn mode, an over window does not by itself make the service unusable; exhausted,
+  below-5%, waiting-for-reset and stale-error states still do. A shorter window that is
+  only past its reset time (waiting for the next fetch) does not make the service
+  unusable: it has already reset. `score` = the share of the representative window (the one with the
   latest reset) predicted to expire unused, times the representative window's length in
   hours, divided by the hours until that reset (i.e. the speed at which "window-hours of
   value" would be lost — longer windows outrank short ones) — halved when a short window
-  of the same service is below 20%, ×1.5 when a Codex reset credit expires within 24
-  hours.
+  of the same service is below 20%. The window length and the time denominators in the
+  score calculation are clamped to at least 1 hour (`MIN_HOURS = 1.0`). For unusable
+  entries, the dedicated fetch-failure reason takes precedence; otherwise a representative
+  window waiting for reset takes the dedicated waiting-for-reset reason, rather than the
+  normal remaining/reset wording. When a reset credit expires within 7 days, the score
+  is the larger of the current score ×1.5 and the pace needed to use the representative window's
+  current remaining percentage before the credit expires. In burn mode, the larger of the
+  resulting score and the pace needed to use the remaining percentage before the window
+  resets is doubled, and the localized burn-mode label is appended to `reason`.
 
 - `balances` — top-level array of `{provider, name, currency, amount, label, text, fetched_at, stale_error}`. Amounts are display-only and do not affect pacing; they affect routing only through `routing.use_credits` (an unlabeled `currency: "credits"` entry with a positive amount lifts an exhausted worker to `go` / `credits`). `label` is the optional display prefix (for example, usage or remaining limit); when absent, display the localized "Balance" prefix; `text` (optional, may be absent in old files) is a free-form display string shown after the label instead of a currency amount (e.g. `追加のトークン 残り 70%` — use it when `currency` is not a real currency); `stale_error` marks last-good data after a fetch failure, and `fetched_at` is the original successful fetch time. Empty when no balances are available.
 

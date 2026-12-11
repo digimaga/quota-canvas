@@ -601,6 +601,152 @@ def test_once_recommendation_none_when_all_unusable(monkeypatch, tmp_path):
     assert calls["recommendation"] is None  # 残り 4% (< 5%) で使えないので推奨なし
 
 
+def test_once_burn_worker_makes_over_provider_recommendable(monkeypatch, tmp_path):
+    base = datetime.now(timezone.utc)
+    burn_path = tmp_path / "routing-burn.json"
+    burn_path.write_text(json.dumps({"main": (base + timedelta(hours=2)).isoformat()}),
+                         encoding="utf-8")
+    monkeypatch.setattr(cli.gate, "BURN_PATH", burn_path)
+
+    def over_only(now=None, enabled=None):
+        win = Window("claude", "weekly", "週間", 80.0,
+                     base + timedelta(days=4), timedelta(days=7))
+        return [ProviderUsage("claude", "Claude Max", [win], None, now)]
+
+    config_text = (
+        '[display]\nlanguage = "ja"\n'
+        '[routing]\nenabled = true\n'
+        '[routing.workers]\nmain = ["claude:weekly"]\n'
+    )
+    rc, calls = _run_once_capture(monkeypatch, tmp_path, config_text, fetch=over_only)
+    assert rc == 0
+    rec = calls["recommendation"]
+    assert isinstance(rec, str)
+    assert rec.startswith("Claude Max を使う · 週間の残り 20% · リセットまで ")
+    assert rec.endswith("使い切りモード")
+
+
+def test_burn_providers_uses_supplied_now_for_expiry(tmp_path):
+    """過去の now では有効でも実時刻では期限切れの burn は、渡した now 基準で判定する。"""
+    past = datetime.now(timezone.utc) - timedelta(days=1)
+    burn = {"main": past + timedelta(hours=1)}
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[routing]\nenabled = true\n'
+        '[routing.workers]\nmain = ["claude:weekly"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    assert cli._burn_providers(cfg, past, burn=burn) == frozenset({"claude"})
+
+
+def test_write_app_files_uses_given_burn_snapshot(monkeypatch, tmp_path):
+    """burn を渡したときは load_burn を再読込せず、そのスナップショットを使う。"""
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('[routing]\nenabled = true\n', encoding="utf-8")
+    burn = {"main": NOW + timedelta(hours=1)}
+    seen = {}
+
+    def forbidden_load_burn(*args, **kwargs):
+        raise AssertionError("load_burn should not be called")
+
+    def fake_build_status(*args, **kwargs):
+        seen["burn"] = kwargs.get("burn")
+        return {"ok": True}
+
+    monkeypatch.setattr(cli.gate, "load_burn", forbidden_load_burn)
+    monkeypatch.setattr(cli.gate, "OFF_PATH", tmp_path / "off.json")
+    monkeypatch.setattr(cli, "STATUS_PATH", tmp_path / "status.json")
+    monkeypatch.setattr(cli, "build_status", fake_build_status)
+    monkeypatch.setattr(cli, "write_status", lambda payload: None)
+    cli._write_app_files(load_config(cfg_path), [], [], NOW, None, burn=burn)
+    assert seen["burn"] is burn
+
+
+def test_write_app_files_loads_burn_when_not_supplied(monkeypatch, tmp_path):
+    """従来どおり burn 省略時は load_burn で読む (後方互換)。"""
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('[routing]\nenabled = true\n', encoding="utf-8")
+    burn = {"main": NOW + timedelta(hours=1)}
+    calls = []
+    seen = {}
+
+    def fake_load_burn(path, now=None):
+        calls.append((path, now))
+        return burn
+
+    def fake_build_status(*args, **kwargs):
+        seen["burn"] = kwargs.get("burn")
+        return {"ok": True}
+
+    monkeypatch.setattr(cli.gate, "load_burn", fake_load_burn)
+    monkeypatch.setattr(cli.gate, "OFF_PATH", tmp_path / "off.json")
+    monkeypatch.setattr(cli, "STATUS_PATH", tmp_path / "status.json")
+    monkeypatch.setattr(cli, "build_status", fake_build_status)
+    monkeypatch.setattr(cli, "write_status", lambda payload: None)
+    cli._write_app_files(load_config(cfg_path), [], [], NOW, None)
+    assert len(calls) == 1
+    assert seen["burn"] is burn
+
+
+def test_run_loop_shares_one_burn_snapshot(monkeypatch, tmp_path):
+    """run ループでは 1 回読んだ burn を recommend 側と status 保存側へ同じものとして渡す。"""
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[display]\nsleep_with_mac = false\n'
+        '[service_status]\nenabled = false\n'
+        '[routing]\nenabled = true\n'
+        '[routing.workers]\nmain = ["claude:weekly"]\n',
+        encoding="utf-8",
+    )
+    burn = {"main": NOW + timedelta(hours=1)}
+    load_calls = []
+    helper_burns = []
+    write_burns = []
+
+    def fake_load_burn(path, now=None):
+        load_calls.append((path, now))
+        return burn
+
+    def fake_burn_providers(cfg, now, burn=None):
+        helper_burns.append(burn)
+        return frozenset()
+
+    def fake_write_app_files(*args, **kwargs):
+        write_burns.append(kwargs.get("burn"))
+
+    class StopLoop(Exception):
+        pass
+
+    def stop_loop(*args, **kwargs):
+        raise StopLoop
+
+    monkeypatch.setattr(cli.gate, "load_burn", fake_load_burn)
+    monkeypatch.setattr(cli, "_burn_providers", fake_burn_providers)
+    monkeypatch.setattr(cli, "_write_app_files", fake_write_app_files)
+    monkeypatch.setattr(cli, "_monitor_providers", lambda cfg: frozenset())
+    monkeypatch.setattr(cli, "recommend", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli.Poller, "fetch", lambda self, now: [])
+    monkeypatch.setattr(cli, "_update_detect_cache", lambda usages, now: None)
+    monkeypatch.setattr(cli, "_render_frame", lambda *args, **kwargs: Image.new("RGB", (8, 8)))
+    monkeypatch.setattr(cli, "_output", lambda img, screen, out: screen)
+    monkeypatch.setattr(cli.app_watchdog, "check", lambda: None)
+    monkeypatch.setattr(cli.macpower, "start_watch", lambda *args: None)
+    monkeypatch.setattr(cli, "wait_for_wakeup", stop_loop)
+
+    try:
+        cli.main(["--config", str(cfg_path), "--no-screen",
+                  "--history", str(tmp_path / "history.jsonl"), "run"])
+    except StopLoop:
+        pass
+    else:
+        raise AssertionError("run loop did not reach wait_for_wakeup")
+
+    assert len(load_calls) == 1
+    assert helper_burns and helper_burns[0] is burn
+    assert write_burns and write_burns[0] is burn
+
+
 def test_set_json_invalid_serialization_preserves_existing(monkeypatch, capsys, tmp_path):
     from quotacanvas import config
     target = tmp_path / "config.toml"

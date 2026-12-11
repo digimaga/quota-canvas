@@ -6,6 +6,7 @@ use = "{name} を使う · {reason}"
 remaining = "{label}の残り {pct}%"
 reset_in = "リセットまで {span}"
 credit_soon = "リセット権が {span}で失効"
+burn = "使い切りモード"
 
 [reason]
 waiting_reset = "リセット待ち"
