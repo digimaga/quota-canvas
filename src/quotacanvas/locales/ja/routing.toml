@@ -5,6 +5,7 @@ usage = "usage: quota-canvas routing line [--json] | quota-canvas routing check 
 state_error = "routing の状態を保存できません: {detail}"
 
 [gate]
+burn_indefinite = "使い切り"
 disabled = "監視のみ"
 no_agent = "AI利用不可"
 line = "quota: {body} ({at}時点)"
@@ -59,6 +60,8 @@ full_detail = "使用中{running}/{capacity}（満杯なので様子見）"
 forced = "QUOTA_GATE_FORCE=1"
 
 [burn]
+set_until_reset = "{name}: 使い切りモードをオンにしました（リセットまたは手動解除まで）"
+entry_until_reset = "{name}: リセットまたは手動解除まで"
 none = "使い切りモード: なし"
 entry = "使い切りモード: {name}（~{dt}）"
 set = "{host}: 使い切りモード {name}（~{dt}）"
@@ -68,6 +71,7 @@ local_no_effect = "{name} は local 枠だけのワーカーなので使い切�
 local_note = "（burn 無効・local 枠のみ）"
 
 [mode]
+mode_burn_until_reset = "使い切り（リセットまたは手動解除まで）"
 auto_monitor = "{name} はコーディングに使えないため、自動で監視のみです（モードは変更できません）"
 auto_note = "（自動で監視のみ）"
 

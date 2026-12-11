@@ -2847,3 +2847,93 @@ def test_representative_non_string_window_id_is_not_serialized(monkeypatch, disa
                       off={"glm"} if disabled else set()).worker("glm")
     assert worker.window is None
     assert worker.to_dict()["window"] is None
+
+
+def test_burn_until_reset_storage_and_display(tmp_path):
+    path = tmp_path / "burn.json"
+    gate.store_burn(path, "glm", gate.BURN_UNTIL_RESET, NOW)
+    gate.store_burn(path, "codex", NOW + timedelta(days=3), NOW)
+    burn = gate.load_burn(path, NOW)
+    assert burn["glm"] == gate.BURN_UNTIL_RESET
+    config = cfg(workers={"glm": ["glm:5h"]})
+    assert gate.burn_providers(config, {"glm": None}, NOW) == set()
+    assert gate.burn_providers(config, {"glm": gate.BURN_UNTIL_RESET}, NOW) == {"glm"}
+    result = evaluate(status(win("glm:5h", "glm", "on_track", 50)), config, burn, NOW)
+    assert result.workers[0].burn_until == gate.BURN_UNTIL_RESET
+    assert "使い切り" in format_line(result, NOW, "ja")
+
+
+@pytest.mark.parametrize("minutes,stale,estimated,expected", [
+    (31, False, False, True), (5, False, False, False),
+    (31, True, False, False), (31, False, True, False),
+])
+def test_burn_reset_shift_requires_fresh_measured_window(minutes, stale, estimated, expected):
+    until = NOW + timedelta(days=2)
+    entry = win("glm:5h", "glm", "on_track", 50, resets=until + timedelta(minutes=minutes))
+    if stale:
+        entry["stale_error"] = "unavailable"
+    if estimated:
+        entry["reset_estimated"] = True
+    data = status(entry)
+    config = cfg(workers={"glm": ["glm:5h"]})
+    burn = {"glm": gate.BurnTarget(until, "glm:5h")}
+    assert ("glm" in gate.reset_expired_burns(data, config, burn, NOW)) is expected
+    worker = evaluate(data, config, burn, NOW).worker("glm")
+    if not stale:
+        assert (worker.burn_until is None) is expected
+
+
+def test_explicit_deadline_survives_later_weekly_reset():
+    config = cfg(workers={"codex": ["codex:weekly"]})
+    data = status(win("codex:weekly", "codex", "on_track", 50, resets=NOW + timedelta(days=3)))
+    deadline = NOW + timedelta(hours=6)
+    burn = {"codex": deadline}
+    assert not gate.reset_expired_burns(data, config, burn, NOW)
+    assert evaluate(data, config, burn, NOW).worker("codex").burn_until == gate.burn_value(deadline)
+    assert gate.burn_value(gate.BurnTarget(deadline)) == gate.burn_value(deadline)
+
+
+def test_burn_tracks_original_window_even_when_representative_changes():
+    config = cfg(workers={"glm": ["glm:5h", "glm:weekly"]})
+    reset = NOW + timedelta(hours=5)
+    five = win("glm:5h", "glm", "over", 20, resets=reset)
+    week = win("glm:weekly", "glm", "on_track", 80, resets=NOW + timedelta(days=3))
+    target = gate.default_burn_until(status(five, week), config, "glm", NOW)
+    assert target == gate.BurnTarget(gate.to_local(reset), "glm:5h")
+    five["status"], five["remaining"] = "on_track", 80
+    week["status"], week["remaining"] = "over", 20
+    data = status(five, week)
+    assert evaluate(data, config, {"glm": target}, NOW).worker("glm").window == "glm:weekly"
+    assert not gate.reset_expired_burns(data, config, {"glm": target}, NOW)
+    assert evaluate(data, config, {"glm": target}, NOW).worker("glm").burn_until
+    five["resets_at"] = (reset + timedelta(minutes=31)).isoformat()
+    assert gate.reset_expired_burns(data, config, {"glm": target}, NOW) == {"glm"}
+    assert evaluate(data, config, {"glm": target}, NOW).worker("glm").burn_until is None
+
+
+def test_reconcile_preserves_concurrent_changes(tmp_path, monkeypatch):
+    path = tmp_path / "burn.json"
+    monkeypatch.setattr(gate, "BURN_PATH", path)
+    old = gate.BurnTarget(NOW + timedelta(hours=2), "glm:5h")
+    new = NOW + timedelta(hours=3)
+    gate.store_burn(path, "glm", old, NOW)
+    gate.store_burn(path, "glm", new, NOW)
+    assert gate.reconcile_burn(path, {"glm": old}, {"glm": old}, NOW)["glm"] == gate.to_local(new)
+    gate.clear_burn(path, "glm", NOW)
+    assert gate.reconcile_burn(path, {"glm": old}, {"glm": old}, NOW) == {}
+    gate.store_burn(path, "glm", gate.BURN_UNTIL_RESET, NOW)
+    assert gate.reconcile_burn(path, {}, {"glm": old}, NOW)["glm"] == gate.BurnTarget(gate.to_local(old.until), old.window)
+
+
+def test_burn_value_converts_utc_to_local(monkeypatch):
+    monkeypatch.setattr(gate, "to_local", lambda dt: dt.astimezone(timezone(timedelta(hours=9))))
+    assert gate.burn_value(NOW).endswith("+09:00")
+    data = status(win("codex:weekly", "codex", "on_track", 50))
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]}), {"codex": NOW + timedelta(hours=1)}, NOW)
+    assert result.worker("codex").burn_until.endswith("+09:00")
+
+
+@pytest.mark.parametrize("value", [None, 42, "invalid", {}, {"until": "invalid", "window": "glm:5h"}])
+def test_store_burn_rejects_invalid_targets(tmp_path, value):
+    with pytest.raises(ValueError):
+        gate.store_burn(tmp_path / "burn.json", "glm", value, NOW)

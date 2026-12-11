@@ -622,10 +622,12 @@ output is the envelope so callers can judge freshness:
   status.json (the fallback is used when the primary is missing or older than
   `routing.stale_minutes`).
 - `quota-canvas routing burn [name on|off [--until HH:MM|ISO]]` — burn mode: while active
-  (until the time, default the next 23:59), that worker's `reserve`/`go`/`boost` counts as
+  (until the specified time, or by default the next observed reset), that worker's `reserve`/`go`/`boost` counts as
   `boost` (display and judgment; `stop`/`unknown` stay). `stop`/`unknown` are never
   lifted. State lives in `~/Library/Application Support/quota-canvas/routing-burn.json`;
-  expired entries are purged on write. `quota-canvas routing burn` lists active entries.
+  If the reset time is unknown, `until` is `"until_reset"`, retained until manually cleared
+  or a reset is observed. A measured reset moving over 30 minutes past the stored
+  deadline also clears the mode automatically. Expired entries are purged on write. `quota-canvas routing burn` lists active entries.
   `burn NAME on` also clears monitor-only mode for that worker.
   With `--json`, both the list and `on|off` print the active entries after the operation
   as `{"burn": [{"name": "codex", "until": "2026-10-24T23:59:00+09:00"}, …]}` (name
@@ -633,8 +635,7 @@ output is the envelope so callers can judge freshness:
   output is unchanged.
 - `quota-canvas routing mode [NAME [standard|burn|off] [--until HH:MM|ISO]] [--json]`
   lists configured (or default) workers plus names in the mode stores. Setting `standard`
-  clears both states, `burn` clears monitor-only and sets the burn deadline (default next
-  23:59), and `off` clears burn and keeps monitoring without routing until cleared.
+  clears both states, `burn` clears monitor-only and sets the burn deadline (default next reset, or `"until_reset"` if unknown), and `off` clears burn and keeps monitoring without routing until cleared.
   Monitor-only names are stored as a JSON list in `routing-off.json` alongside
   `routing-burn.json` in the platform data directory, with atomic writes. `--until` is
   valid only for burn. `--json` returns `{"modes": [{"name": "codex", "mode": "burn",

@@ -4,6 +4,7 @@ usage = "usage: quota-canvas routing line [--json] | quota-canvas routing check 
 state_error = "Unable to save routing state: {detail}"
 
 [gate]
+burn_indefinite = "burn"
 disabled = "monitor only"
 no_agent = "not for AI agents"
 line = "quota: {body} (as of {at})"
@@ -58,6 +59,8 @@ full_detail = "{running}/{capacity} in use (full; hold off)"
 forced = "QUOTA_GATE_FORCE=1"
 
 [burn]
+set_until_reset = "{name}: burn mode enabled until reset or manually cleared"
+entry_until_reset = "{name}: until reset or manually cleared"
 none = "burn mode: none"
 entry = "burn mode: {name} (until ~{dt})"
 set = "{host}: burn mode {name} (until ~{dt})"
@@ -67,6 +70,7 @@ local_no_effect = "burn mode has no effect on {name}: it is bound to local slots
 local_note = "(burn n/a: local slots only)"
 
 [mode]
+mode_burn_until_reset = "burn (until reset or manually cleared)"
 auto_monitor = "{name} cannot be used for coding, so it is monitor-only automatically (its mode cannot be changed)"
 auto_note = "(monitor-only automatically)"
 

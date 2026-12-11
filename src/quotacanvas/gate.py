@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
 from .accounts import account_identity
 from .atomic import atomic_write
@@ -92,6 +92,8 @@ STALE_FUTURE_TOLERANCE_SECONDS = 120.0
 
 # 使い切りモード (burn) の状態ファイル。status.json と同じディレクトリ。
 BURN_PATH = data_dir() / "routing-burn.json"
+BURN_UNTIL_RESET = "until_reset"
+BURN_RESET_SHIFT = timedelta(minutes=30)
 OFF_PATH = data_dir() / "routing-off.json"
 
 
@@ -340,6 +342,52 @@ def stale_time_str(path: Path, data: Optional[dict]) -> str:
 
 # ------------------------------------------------------------------ burn 状態
 
+@dataclass(frozen=True)
+class BurnTarget:
+    until: Union[datetime, str]
+    window: Optional[str] = None
+
+
+def _normalize_burn(value: Any) -> Any:
+    if value == BURN_UNTIL_RESET:
+        return value
+    if isinstance(value, Mapping):
+        if set(value) != {"until", "window"}:
+            raise ValueError("invalid burn target")
+        value = BurnTarget(value["until"], value["window"])
+    if isinstance(value, BurnTarget):
+        if value.window is None:
+            return _normalize_burn(value.until)
+        if not isinstance(value.window, str) or not value.window:
+            raise ValueError("invalid burn window")
+        dt = value.until if isinstance(value.until, datetime) else parse_dt(value.until)
+        if dt is None:
+            raise ValueError("invalid burn deadline")
+        return BurnTarget(to_local(dt), value.window)
+    if isinstance(value, datetime):
+        return to_local(value)
+    if isinstance(value, str):
+        dt = parse_dt(value)
+        if dt is not None:
+            return to_local(dt)
+    raise ValueError("invalid burn target")
+
+
+def _burn_deadline(value: Any) -> Optional[datetime]:
+    try:
+        target = _normalize_burn(value)
+    except (ValueError, TypeError):
+        return None
+    return target.until if isinstance(target, BurnTarget) else target if isinstance(target, datetime) else None
+
+
+def _stored_burn(value: Any) -> Any:
+    target = _normalize_burn(value)
+    if isinstance(target, BurnTarget):
+        return {"until": target.until.isoformat(), "window": target.window}
+    return burn_value(target)
+
+
 @contextmanager
 def routing_state_lock():
     """両状態ファイルの読み取りと更新をコマンド間で直列化する。"""
@@ -353,7 +401,7 @@ def routing_state_lock():
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-def load_burn(path: Path, now: Optional[datetime] = None) -> Dict[str, datetime]:
+def load_burn(path: Path, now: Optional[datetime] = None) -> Dict[str, Any]:
     """有効な使い切りモード {ワーカー名: 期限}。壊れたファイル・期限切れは無視。"""
     if now is None:
         now = now_local()
@@ -362,20 +410,24 @@ def load_burn(path: Path, now: Optional[datetime] = None) -> Dict[str, datetime]
             raw = json.load(fh)
     except (OSError, ValueError):
         return {}
-    out: Dict[str, datetime] = {}
+    out: Dict[str, Any] = {}
     for name, until in (raw.items() if isinstance(raw, dict) else []):
-        dt = parse_dt(until)
-        if dt is not None and to_local(dt) > now:
-            out[str(name)] = to_local(dt)
+        try:
+            target = _normalize_burn(until)
+        except (ValueError, TypeError):
+            continue
+        dt = _burn_deadline(target)
+        if target == BURN_UNTIL_RESET or (dt is not None and dt > to_local(now)):
+            out[str(name)] = target
     return out
 
 
-def _write_burn(path: Path, data: Dict[str, str]) -> None:
+def _write_burn(path: Path, data: Dict[str, Any]) -> None:
     encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     atomic_write(path, lambda handle: handle.write(encoded))
 
 
-def _update_burn(path: Path, name: str, until: Optional[datetime], now: datetime) -> None:
+def _update_burn(path: Path, name: str, until: Optional[Any], now: datetime) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Lock a separate, stable inode: the data file itself is replaced on every write.
     with path.with_name(path.name + ".lock").open("a") as lock:
@@ -385,21 +437,51 @@ def _update_burn(path: Path, name: str, until: Optional[datetime], now: datetime
             if until is None:
                 active.pop(name, None)
             else:
-                active[name] = to_local(until)
-            _write_burn(path, {k: v.isoformat() for k, v in sorted(active.items())})
+                active[name] = _normalize_burn(until)
+            _write_burn(path, {k: _stored_burn(v) for k, v in sorted(active.items())})
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def store_burn(path: Path, name: str, until: datetime, now: Optional[datetime] = None) -> None:
+def burn_value(value: Any) -> str:
+    target = _normalize_burn(value)
+    return target if target == BURN_UNTIL_RESET else (target.until if isinstance(target, BurnTarget) else target).isoformat()
+
+
+def store_burn(path: Path, name: str, until: Any, now: Optional[datetime] = None) -> None:
     """使い切りモードを 1 件設定し、期限切れを掃除する。"""
-    _update_burn(path, name, until, now if now is not None else now_local())
+    _update_burn(path, name, _normalize_burn(until), now if now is not None else now_local())
 
 
 def clear_burn(path: Path, name: str, now: Optional[datetime] = None) -> None:
     """使い切りモードを 1 件解除し、期限切れを掃除する。"""
     _update_burn(path, name, None, now if now is not None else now_local())
 
+
+
+def reconcile_burn(path: Path, clear_targets: Dict[str, Any],
+                   lock_targets: Dict[str, Any], now: Optional[datetime] = None) -> Dict[str, Any]:
+    now = now if now is not None else now_local()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with routing_state_lock():
+        with path.with_name(path.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                active = load_burn(path, now)
+                changed = False
+                for name, expected in clear_targets.items():
+                    if name in active and active[name] == _normalize_burn(expected):
+                        del active[name]
+                        changed = True
+                for name, target in lock_targets.items():
+                    if active.get(name) == BURN_UNTIL_RESET:
+                        active[name] = _normalize_burn(target)
+                        changed = True
+                if changed:
+                    _write_burn(path, {k: _stored_burn(v) for k, v in sorted(active.items())})
+                return active
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 def load_off(path: Path) -> Set[str]:
     """監視のみのワーカー名を読む。"""
@@ -928,8 +1010,9 @@ def burn_providers(routing_cfg: "Routing", burn: Optional[Any],
         ref_now = to_local(now if now is not None else now_local())
         names = set()
         for name, value in burn.items():
-            expiry = value if isinstance(value, datetime) else parse_dt(value)
-            if safe_worker_name(name) and expiry is not None and to_local(expiry) > ref_now:
+            expiry = _burn_deadline(value)
+            if safe_worker_name(name) and (value == BURN_UNTIL_RESET or
+                                           (expiry is not None and to_local(expiry) > ref_now)):
                 names.add(name)
     elif isinstance(burn, Iterable) and not isinstance(burn, (str, bytes)):
         names = {name for name in burn if safe_worker_name(name)}
@@ -1075,8 +1158,49 @@ def _pick_worker(judged: List[Tuple[dict, str, str]], entries: List[dict],
     return picked, pick_slack(entries, now)
 
 
+def _burn_reset_entry(status: Optional[dict], routing_cfg: "Routing", name: str, now: datetime) -> Optional[dict]:
+    result = evaluate(status, routing_cfg, {}, now)
+    worker = next ( (w for w in result.workers if w.name == name), None )
+    if worker is None or worker.verdict == "unknown" or not worker.window:
+        return None
+    windows = [rolled_entry(w, now) for w in status_windows(status)]
+    entry = next((w for w in windows if w.get("id") == worker.window), None)
+    if (entry is None or entry.get("provider") in error_providers(status)
+            or _is_stale_window(entry, int(getattr(routing_cfg, "stale_minutes", DEFAULT_STALE_MINUTES)), now)):
+        return None
+    return entry
+
+
+def default_burn_until(status: Optional[dict], routing_cfg: "Routing", name: str, now: datetime) -> Any:
+    entry = _burn_reset_entry(status, routing_cfg, name, now)
+    reset = parse_dt(entry.get("resets_at")) if entry and not entry.get("reset_estimated") else None
+    return BurnTarget(to_local(reset), entry["id"]) if reset is not None and to_local(reset) > to_local(now) and isinstance(entry.get("id"), str) else BURN_UNTIL_RESET
+
+
+def reset_expired_burns(status: Optional[dict], routing_cfg: "Routing", burn: Dict[str, Any], now: datetime) -> Set[str]:
+    expired = set()
+    windows = status_windows(status)
+    errors = error_providers(status)
+    stale_minutes = int(getattr(routing_cfg, "stale_minutes", DEFAULT_STALE_MINUTES))
+    for name, value in burn.items():
+        try:
+            target = _normalize_burn(value)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(target, BurnTarget) or target.until <= to_local(now):
+            continue
+        entry = next((w for w in windows if w.get("id") == target.window), None)
+        if (entry is None or entry.get("provider") in errors or entry.get("reset_estimated")
+                or _is_stale_window(entry, stale_minutes, now)):
+            continue
+        reset = parse_dt(entry.get("resets_at"))
+        if reset is not None and to_local(reset) > to_local(now) and to_local(reset) > target.until + BURN_RESET_SHIFT:
+            expired.add(name)
+    return expired
+
+
 def evaluate(status: Optional[dict], routing_cfg: "Routing",
-             burn: Dict[str, datetime], now: datetime,
+             burn: Dict[str, Any], now: datetime,
              previous: Optional[dict] = None, off: Optional[Set[str]] = None,
              stale_status: bool = False,
              named: Optional[Set[str]] = None) -> RoutingResult:
@@ -1252,8 +1376,11 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
         until = burn.get(name)
         # local 枠だけのワーカーは「使い切りモードで reserve/stop を boost に格上げ」
         # の対象外 (ローカルサーバーに残量の概念が無く、待ち・満杯は実測なので)。
-        active = (until is not None and to_local(until) > now
-                  and not local_only_worker(patterns))
+        deadline = _burn_deadline(until)
+        active = ((until == BURN_UNTIL_RESET or
+                   (deadline is not None and deadline > to_local(now)))
+                  and not local_only_worker(patterns)
+                  and name not in reset_expired_burns(status, routing_cfg, {name: until}, now))
         if active and verdict in ("reserve", "go", "boost"):
             if verdict != "boost":
                 reason = "burn"
@@ -1266,7 +1393,7 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
             status=norm_status(entry.get("status")) if entry.get("kind") != "local" else None,
             resets_at=entry.get("resets_at") if isinstance(entry.get("resets_at"), str) else None,
             exhausts_at=_exhausts_field(entry, reason),
-            burn_until=to_local(until).isoformat() if active else None,
+            burn_until=burn_value(until) if active else None,
             provider=_one_provider(providers),
             local=local_fields(entry),
             slack=slack, slack_window=slack_window,
@@ -1471,9 +1598,12 @@ def format_worker_segments(result: RoutingResult, now: datetime, lang: Optional[
                     key = "credit_expiring" if exp - now <= CREDIT_SOON else "credit_expires"
                     text += t("routing.gate." + key, dt=formatted)
         if w.burn_until:
-            b = fmt_reset(w.burn_until, now)
-            if b:
-                text += "," + t("routing.gate.burn", dt=b)
+            if w.burn_until == BURN_UNTIL_RESET:
+                text += "," + t("routing.gate.burn_indefinite")
+            else:
+                b = fmt_reset(w.burn_until, now)
+                if b:
+                    text += "," + t("routing.gate.burn", dt=b)
         reset = fmt_reset(w.resets_at, now)
         if reset:
             text += ",~" + reset

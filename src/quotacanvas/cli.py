@@ -686,7 +686,7 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
                      all_windows: Optional[List[Card]] = None, offset=(0, 0),
                      service_status: Optional[List[Dict[str, Any]]] = None,
                      hook_runner: Optional[HookRunner] = None,
-                     burn: Optional[Dict[str, datetime]] = None) -> None:
+                     burn: Optional[Dict[str, Any]] = None) -> None:
     """status.json と frame.png を書く (app 連携用、docs/app-contract.md)。
     書けなくても run は止めない。layout は render に渡した配置 (None = 自動配置)、
     recommendation は recommend.recommend の返り値 (None = 推奨なし)、
@@ -758,7 +758,7 @@ def _monitor_providers(cfg: Config) -> frozenset:
 
 
 def _burn_providers(cfg: Config, now: datetime,
-                    burn: Optional[Dict[str, datetime]] = None) -> frozenset:
+                    burn: Optional[Dict[str, Any]] = None) -> frozenset:
     """使い切りモードのワーカーに紐づく provider 名 (routing 無効・読めないときは空)。
     burn を渡したときはそのスナップショットを使い、渡さないときだけ読む。"""
     if not cfg.routing.enabled:
@@ -1650,9 +1650,9 @@ def _cmd_routing_hook(args, cfg: Config) -> int:
     return 0
 
 
-def _burn_payload(active: Dict[str, datetime]) -> Dict[str, Any]:
+def _burn_payload(active: Dict[str, Any]) -> Dict[str, Any]:
     """routing burn --json の応答: 有効な使い切りモードの一覧 (名前順)。"""
-    return {"burn": [{"name": name, "until": active[name].isoformat()}
+    return {"burn": [{"name": name, "until": gate.burn_value(active[name])}
                      for name in sorted(active)]}
 
 
@@ -1671,8 +1671,11 @@ def _cmd_routing_burn_locked(args, cfg: Config) -> int:
         if not active:
             print(t("routing.burn.none"))
         for name in sorted(active):
-            print(t("routing.burn.entry", name=name,
-                    dt=active[name].strftime("%m/%d %H:%M")))
+            if active[name] == gate.BURN_UNTIL_RESET:
+                print(t("routing.burn.entry_until_reset", name=name))
+            else:
+                print(t("routing.burn.entry", name=name,
+                        dt=gate.parse_dt(gate.burn_value(active[name])).strftime("%m/%d %H:%M")))
         return 0
     action = args.action
     known = set(cfg.routing.workers) if cfg.routing.workers else set(gate.KNOWN_PROVIDERS)
@@ -1699,7 +1702,10 @@ def _cmd_routing_burn_locked(args, cfg: Config) -> int:
         else:
             print(message, file=sys.stderr)
         return 2
-    until = gate.parse_until("23:59", now)
+    until = None
+    if action == "on" and not args.until:
+        state, status, _, _ = _load_gate_status(args, cfg)
+        until = gate.default_burn_until(status if state == "ok" else None, cfg.routing, args.name, now)
     if action == "on" and args.until:
         parsed = gate.parse_until(args.until, now)
         if parsed is None:
@@ -1713,8 +1719,11 @@ def _cmd_routing_burn_locked(args, cfg: Config) -> int:
         gate.store_burn(gate.BURN_PATH, args.name, until, now)
         gate.clear_off(gate.OFF_PATH, args.name)
         if not args.json:
-            print(t("routing.burn.set", host=os.uname().nodename.split(".")[0],
-                    name=args.name, dt=until.strftime("%m/%d %H:%M")))
+            if until == gate.BURN_UNTIL_RESET:
+                print(t("routing.burn.set_until_reset", name=args.name))
+            else:
+                print(t("routing.burn.set", host=os.uname().nodename.split(".")[0],
+                        name=args.name, dt=gate.parse_dt(gate.burn_value(until)).strftime("%m/%d %H:%M")))
     else:
         gate.clear_burn(gate.BURN_PATH, args.name, now)
         if not args.json:
@@ -1756,7 +1765,13 @@ def _cmd_routing_mode_locked(args, cfg: Config) -> int:
                  and not (args.mode == "burn" and local_only)
                  and (args.name in known or (args.mode == "standard" and args.name in (set(burn) | off)))
                  and (not args.until or args.mode == "burn"))
-        until = gate.parse_until(args.until or "23:59", now) if args.mode == "burn" else None
+        until = None
+        if args.mode == "burn":
+            if args.until:
+                until = gate.parse_until(args.until, now)
+            else:
+                state, status, _, _ = _load_gate_status(args, cfg)
+                until = gate.default_burn_until(status if state == "ok" else None, cfg.routing, args.name, now)
         if not valid or (args.mode == "burn" and until is None):
             if valid and args.mode == "burn" and until is None:
                 message = t("routing.burn.bad_until")
@@ -1788,7 +1803,7 @@ def _cmd_routing_mode_locked(args, cfg: Config) -> int:
     modes = [{"name": name,
               "mode": "off" if name in off or name in auto
               else "burn" if name in burn else "standard",
-              "until": (burn[name].isoformat()
+              "until": (gate.burn_value(burn[name])
                         if name in burn and name not in off and name not in auto else None),
               **({"auto": True} if name in auto else {})}
              for name in sorted(names) if gate.safe_worker_name(name)]
@@ -1801,8 +1816,10 @@ def _cmd_routing_mode_locked(args, cfg: Config) -> int:
                     if gate.local_only_worker(workers_cfg.get(item["name"]) or []) else "")
             if item.get("auto"):
                 note = " " + t("routing.mode.auto_note")
-            print("%s: %s%s%s" % (item["name"], item["mode"],
-                                  " (~%s)" % item["until"] if item["until"] else "", note))
+            mode = (t("routing.mode.mode_burn_until_reset")
+                    if item["until"] == gate.BURN_UNTIL_RESET else item["mode"])
+            suffix = " (~%s)" % item["until"] if item["until"] and item["until"] != gate.BURN_UNTIL_RESET else ""
+            print("%s: %s%s%s" % (item["name"], mode, suffix, note))
     return 0
 
 
@@ -2117,7 +2134,7 @@ def main(argv=None) -> int:
     p_burn.add_argument("action", nargs="?", default=None, metavar="ON|OFF",
                         help='"on" or "off"')
     p_burn.add_argument("--until", default=None, metavar="HH:MM|ISO",
-                        help="burn until this time (default: today 23:59)")
+                        help="burn until this time (default: next reset or manual off)")
     p_burn.add_argument("--json", action="store_true",
                         help='print the active entries as {"burn": [...]} as JSON')
     p_mode = routing_subs.add_parser("mode", help=t("cli.help.routing_mode"))
@@ -2413,9 +2430,24 @@ def main(argv=None) -> int:
             if cfg.routing.enabled:
                 try:
                     burn = gate.load_burn(gate.BURN_PATH, now)
-                except Exception as exc:  # routing の失敗で表示・常駐は落とさない
+                except Exception as exc:
                     log.warning("routing: %s", exc)
                     burn = {}
+                if burn:
+                    try:
+                        status_for_check = build_status(cfg, cards, visible_usages, now, all_windows=windows_all, burn={})
+                        expired = gate.reset_expired_burns(status_for_check, cfg.routing, burn, now)
+                        clear_targets = {name: burn[name] for name in expired}
+                        lock_targets = {}
+                        for name, value in burn.items():
+                            if value == gate.BURN_UNTIL_RESET:
+                                target = gate.default_burn_until(status_for_check, cfg.routing, name, now)
+                                if isinstance(target, gate.BurnTarget):
+                                    lock_targets[name] = target
+                        if clear_targets or lock_targets:
+                            burn = gate.reconcile_burn(gate.BURN_PATH, clear_targets, lock_targets, now)
+                    except Exception as exc:
+                        log.warning("routing: %s", exc)
             rec = recommend(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                             end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
                             exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now, burn=burn))

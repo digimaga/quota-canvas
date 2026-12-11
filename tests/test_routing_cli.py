@@ -47,6 +47,7 @@ def burn_path(monkeypatch, tmp_path):
     path = tmp_path / "routing-burn.json"
     monkeypatch.setattr(gate, "BURN_PATH", path)
     monkeypatch.setattr(gate, "OFF_PATH", tmp_path / "routing-off.json")
+    monkeypatch.setattr(cli, "STATUS_PATH", tmp_path / "missing-status.json")
     return path
 
 
@@ -410,9 +411,9 @@ def test_burn_on_default_until_2359_then_off(tmp_path, burn_path):
     rc, out, _ = _run(tmp_path, ["routing", "burn", "glm", "on"])
     assert rc == 0 and "glm" in out
     data = json.loads(burn_path.read_text(encoding="utf-8"))
-    assert data["glm"][11:16] == "23:59"  # burn ファイルは {名前: ISO 期限}
+    assert data["glm"] == gate.BURN_UNTIL_RESET
     rc, out, _ = _run(tmp_path, ["routing", "burn"])
-    assert "glm" in out and "23:59" in out
+    assert "glm" in out and "リセットまたは手動解除まで" in out
     rc, out, _ = _run(tmp_path, ["routing", "burn", "glm", "off"])
     assert rc == 0
     data = json.loads(burn_path.read_text(encoding="utf-8"))
@@ -469,7 +470,7 @@ def test_burn_json_on_off_and_list_share_shape(tmp_path, burn_path):
     assert rc == 0
     data = json.loads(out)
     assert [e["name"] for e in data["burn"]] == ["glm"]
-    assert data["burn"][0]["until"][11:16] == "23:59"  # 既定は今日 23:59
+    assert data["burn"][0]["until"] == gate.BURN_UNTIL_RESET
     assert "glm" in json.loads(burn_path.read_text(encoding="utf-8"))
     # 一覧 --json も同じ形
     rc, out, _ = _run(tmp_path, ["routing", "burn", "--json"])
@@ -544,7 +545,7 @@ def test_burn_without_json_output_unchanged(tmp_path):
     rc, out, _ = _run(tmp_path, ["routing", "burn"])
     assert rc == 0 and "なし" in out and "{" not in out
     rc, out, _ = _run(tmp_path, ["routing", "burn", "glm", "on"])
-    assert rc == 0 and "23:59" in out and "{" not in out
+    assert rc == 0 and "リセットまたは手動解除まで" in out and "{" not in out
 
 
 # ------------------------------------------------------------------ その他
@@ -562,7 +563,7 @@ def test_routing_burn_promotes_stop_in_check_not_forced(tmp_path):
     """burn on にすると reserve / go が boost に上がる (stop は上がらない)。"""
     status = tmp_path / "status.json"
     _write_status(status, [_win("glm:5h", "glm", "over", 80.0)])
-    gate.store_burn(gate.BURN_PATH, "glm", datetime.now().astimezone() + timedelta(hours=2))
+    gate.store_burn(gate.BURN_PATH, "glm", datetime.now().astimezone() + timedelta(days=3))
     rc, out, err = _run(tmp_path, ["routing", "check", "glm"], status=status)
     assert (rc, out, err) == (0, "", "")  # reserve→boost 昇格で reserve の注意も出ない
     rc, out, _ = _run(tmp_path, ["routing", "check", "glm", "--json"], status=status)
@@ -717,7 +718,7 @@ def test_burn_rejects_past_iso_and_default_rolls_to_tomorrow(tmp_path, burn_path
     assert rc == 2 and json.loads(out)["error"] and not burn_path.exists()
     rc, out, _ = _run(tmp_path, ["routing", "burn", "glm", "on", "--json"])
     assert rc == 0
-    assert datetime.fromisoformat(json.loads(out)["burn"][0]["until"]) == (now + timedelta(days=1)).replace(hour=23, minute=59, second=0, microsecond=0)
+    assert json.loads(out)["burn"][0]["until"] == gate.BURN_UNTIL_RESET
 
 
 def test_routing_mode_list_settings_and_legacy_burn_exclusivity(tmp_path, burn_path):
@@ -1179,3 +1180,25 @@ def test_disabled_gemini_model_stays_disabled_and_hidden(tmp_path):
                         status=status, config=config)
     data = json.loads(out)
     assert rc == 3 and (data["verdict"], data["reason"]) == ("stop", "model_disabled")
+
+
+def test_burn_defaults_to_observed_reset_for_both_commands(tmp_path, burn_path, monkeypatch):
+    status_path = tmp_path / "status.json"
+    monkeypatch.setattr(cli, "STATUS_PATH", status_path)
+    entry = _win("glm:5h", "glm", "on_track", 50)
+    for command, delta in [(["burn", "glm", "on"], timedelta(hours=5)),
+                           (["mode", "glm", "burn"], timedelta(days=5))]:
+        entry["resets_at"] = (datetime.now().astimezone() + delta).isoformat(timespec="seconds")
+        _write_status(status_path, [entry])
+        rc, out, _ = _run(tmp_path, ["routing", *command, "--json"])
+        assert rc == 0
+        assert json.loads(burn_path.read_text())["glm"] == {"until": entry["resets_at"], "window": "glm:5h"}
+
+
+def test_mode_unknown_reset_json(tmp_path, burn_path):
+    rc, out, _ = _run(tmp_path, ["routing", "mode", "glm", "burn", "--json"])
+    assert rc == 0
+    worker = next(w for w in json.loads(out)["modes"] if w["name"] == "glm")
+    assert worker["until"] == gate.BURN_UNTIL_RESET
+    rc, out, _ = _run(tmp_path, ["routing", "mode"])
+    assert rc == 0 and "リセットまたは手動解除まで" in out

@@ -355,7 +355,7 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
                  layout: Optional[Sequence[Any]] = None,
                  recommendation: Optional[Any] = None,
                  all_windows: Optional[Sequence[Tuple[ProviderUsage, Optional[Pace]]]] = None,
-                 burn: Optional[Dict[str, datetime]] = None,
+                 burn: Optional[Dict[str, Any]] = None,
                  previous: Optional[dict] = None, off: Optional[set] = None,
                  service_status: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
     """status.json 1 件ぶんの dict を作る。cards は cli.build_cards の返り値。
