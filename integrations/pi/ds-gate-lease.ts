@@ -146,7 +146,7 @@ export default function (pi: ExtensionAPI): void {
   const applyHeartbeat = (payload: Heartbeat) => {
     const serverMaxLease = positiveSeconds(payload?.max_lease_seconds);
     if (serverMaxLease !== undefined && maxLeaseOverride === undefined) maxLeaseSeconds = serverMaxLease;
-    if (payload?.must_rotate === true) rotatePending = true;
+    if (typeof payload?.must_rotate === "boolean") rotatePending = payload.must_rotate;
   };
   const stopHeartbeat = () => {
     if (heartbeatTimer) clearTimeout(heartbeatTimer);
@@ -244,7 +244,16 @@ export default function (pi: ExtensionAPI): void {
         schedule(Math.min(30000, ttlMs / 3));
       } catch (error) {
         if (epoch !== generation || lease !== held || !leaseValid) return;
-        if (error instanceof GateError && error.status === 404) { lose("リースを失いました", true); return; }
+        if (error instanceof GateError && error.status === 404) {
+          if (rotatePending) {
+            leaseValid = false;
+            lease = undefined;
+            rotatePending = false;
+            stopHeartbeat();
+            clearStatus(ctx);
+          } else lose("リースを失いました", true);
+          return;
+        }
         schedule(Math.max(1, Math.min(1000, deadline - Date.now())));
       }
     };

@@ -119,6 +119,42 @@ test("must_rotate releases and reacquires at the next provider request", async (
   assert.deepEqual(order.slice(0, 3), ["/gate/acquire", "/gate/release", "/gate/acquire"]);
 }));
 
+test("reclaimed rotating lease does not abort and is reacquired at the next request", async () => withFixture(async (f) => {
+  let beats = 0, acquisitions = 0;
+  f.setHandler(async (path: string) => {
+    if (path === "/gate/acquire") return Response.json({ lease_id: `lease-${++acquisitions}`, ttl: 0.15 });
+    if (path === "/gate/heartbeat") {
+      beats++;
+      if (beats === 3) return new Response("{}", { status: 404 });
+      return Response.json({ must_rotate: beats === 2 });
+    }
+    return Response.json({ capacity: 4, in_use: 1, waiting: [] });
+  });
+  await f.handlers.before_provider_request({}, f.ctx);
+  await until(() => beats >= 3);
+  assert.equal(f.aborted, 0);
+  assert.equal(f.calls.filter((p: string) => p === "/gate/release").length, 0);
+  await f.handlers.before_provider_request({}, f.ctx);
+  assert.equal(acquisitions, 2);
+  assert.equal(f.aborted, 0);
+  assert.equal(f.calls.filter((p: string) => p === "/gate/release").length, 0);
+}));
+
+test("must_rotate false cancels a pending rotation", async () => withFixture(async (f) => {
+  let beats = 0, acquisitions = 0;
+  f.setHandler(async (path: string) => {
+    if (path === "/gate/acquire") return Response.json({ lease_id: `lease-${++acquisitions}`, ttl: 0.15 });
+    if (path === "/gate/heartbeat") return Response.json({ must_rotate: ++beats === 2 });
+    return Response.json({ capacity: 4, in_use: 1, waiting: [] });
+  });
+  await f.handlers.before_provider_request({}, f.ctx);
+  await until(() => beats >= 3);
+  await f.handlers.before_provider_request({}, f.ctx);
+  assert.equal(acquisitions, 1);
+  assert.equal(f.calls.filter((p: string) => p === "/gate/release").length, 0);
+  assert.equal(f.aborted, 0);
+}));
+
 test("PI_DS_GATE_MAX_LEASE rotates at the next provider request", async () => withFixture(async (f) => {
   process.env.PI_DS_GATE_MAX_LEASE = "0.05";
   let acquisitions = 0;
