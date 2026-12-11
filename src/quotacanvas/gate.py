@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -46,6 +47,7 @@ if TYPE_CHECKING:  # 循環 import を避ける (実行時は duck typing)
 # routing check の既定ワーカー名。残高表示専用のサービスは含めない。
 KNOWN_PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "opencode", "devin", "muse", "opendesign", "commandcode")
 NON_ROUTING_PROVIDERS = frozenset(("openrouter", "deepseek", "kimi"))
+CREDIT_SOON = timedelta(days=7)
 # コーディングに使えず、振り分けでは自動的に「監視のみ」扱いにする provider。
 # providers.Provider.recommendable = False のサービスと同じ集合 (test で一致を見る)。
 AUTO_MONITOR_PROVIDERS = frozenset(("muse",))
@@ -478,6 +480,7 @@ class RoutingResult:
     spare_holds: Dict[str, str] = field(default_factory=dict)  # spare boost の窓 id → resets_at
     burst_holds: Dict[str, str] = field(default_factory=dict)  # burst の窓 id → 保持期限 (ISO8601)
     burst_resets: Dict[str, str] = field(default_factory=dict)  # burst の窓 id → 判定時の resets_at
+    reset_credit_expires: Dict[str, str] = field(default_factory=dict)
 
     def worker(self, name: str) -> Optional[WorkerResult]:
         for w in self.workers:
@@ -489,6 +492,7 @@ class RoutingResult:
         return {
             "at": self.at,
             "reset_credits": dict(self.reset_credits),
+            "reset_credit_expires": dict(self.reset_credit_expires),
             "holds": dict(self.holds),
             "spare_holds": dict(self.spare_holds),
             "burst_holds": dict(self.burst_holds),
@@ -511,6 +515,22 @@ def _status_reset_credits(status: Optional[dict], now: datetime) -> Dict[str, in
                 n += 1
         if n:
             out[str(prov)] = n
+    return out
+
+
+def _status_reset_credit_expires(status: Optional[dict], now: datetime) -> Dict[str, str]:
+    """各 provider の有効なリセット権のうち最短の既知期限。"""
+    rc = status.get("reset_credits") if isinstance(status, dict) else None
+    if not isinstance(rc, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for provider, items in rc.items():
+        dates = [exp for item in (items if isinstance(items, list) else [])
+                 if isinstance(item, dict)
+                 for exp in [parse_dt(item.get("expires_at"))]
+                 if exp is not None and exp > now]
+        if dates:
+            out[str(provider)] = min(dates).isoformat()
     return out
 
 
@@ -900,6 +920,42 @@ def off_providers(routing_cfg: "Routing", off: Optional[Set[str]]) -> Set[str]:
     return out
 
 
+def burn_providers(routing_cfg: "Routing", burn: Optional[Any],
+                   now: Optional[datetime] = None) -> Set[str]:
+    """有効な使い切り対象のワーカーに紐づく provider を返す。"""
+    if isinstance(burn, Mapping):
+        ref_now = to_local(now if now is not None else now_local())
+        names = set()
+        for name, value in burn.items():
+            expiry = value if isinstance(value, datetime) else parse_dt(value)
+            if safe_worker_name(name) and expiry is not None and to_local(expiry) > ref_now:
+                names.add(name)
+    elif isinstance(burn, Iterable) and not isinstance(burn, (str, bytes)):
+        names = {name for name in burn if safe_worker_name(name)}
+    else:
+        return set()
+    configured = getattr(routing_cfg, "workers", None)
+    specs = dict(configured) if configured else {name: [] for name in names}
+    monitored = auto_monitor_workers(specs)
+    out: Set[str] = set()
+    for name, patterns in specs.items():
+        if name not in names or not safe_worker_name(name) or name in monitored:
+            continue
+        patterns = [p for p in (patterns or []) if isinstance(p, str)]
+        if local_only_worker(patterns) or not routing_worker(name, patterns):
+            continue
+        for raw in _worker_providers(name, patterns):
+            for provider in _glob_providers(raw):
+                base = provider.split("@", 1)[0]
+                if ("*" not in provider
+                        and (safe_worker_name(provider) or account_identity(provider) is not None)
+                        and provider != "local" and not provider.startswith("local:")
+                        and base not in NON_ROUTING_PROVIDERS
+                        and base not in AUTO_MONITOR_PROVIDERS):
+                    out.add(provider)
+    return out
+
+
 def default_workers(status: Optional[dict]) -> Dict[str, List[str]]:
     """[routing.workers] 未指定の既定: 取得できている provider ごとに、その
     provider 名で「その provider の独立窓 (part_of なし) すべて」。
@@ -1225,6 +1281,7 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
         workers=workers,
         at=status.get("updated_at") if isinstance(status, dict) and isinstance(status.get("updated_at"), str) else None,
         reset_credits=_status_reset_credits(status, now),
+        reset_credit_expires=_status_reset_credit_expires(status, now),
         holds=holds, spare_holds=spare_holds,
         burst_holds=burst_holds, burst_resets=burst_resets,
     )
@@ -1402,8 +1459,14 @@ def format_worker_segments(result: RoutingResult, now: datetime, lang: Optional[
             if ex:
                 text += t("routing.gate.exhausts", dt=ex)
         n = result.reset_credits.get(w.provider) if w.provider else None
-        if n:
+        if n and n > 0:
             text += "," + t("routing.gate.credit_one" if n == 1 else "routing.gate.credits", n=n)
+            exp = parse_dt(result.reset_credit_expires.get(w.provider))
+            if exp is not None and exp > now:
+                formatted = fmt_reset(exp, now)
+                if formatted:
+                    key = "credit_expiring" if exp - now <= CREDIT_SOON else "credit_expires"
+                    text += t("routing.gate." + key, dt=formatted)
         if w.burn_until:
             b = fmt_reset(w.burn_until, now)
             if b:

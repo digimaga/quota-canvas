@@ -1194,7 +1194,7 @@ def test_line_shows_credits_burn_and_no_reset_time():
                       {"codex": burn_until}, now)
     line = format_line(result, now, "ja")
     assert line == (
-        "quota: codex=boost(87%,リセット権1,使い切り~23:59,"
+        f"quota: codex=boost(87%,リセット権1·期限間近~{gate.fmt_reset(now + timedelta(days=5), now)},使い切り~23:59,"
         f"~{gate.fmt_reset(data['windows'][0]['resets_at'], now)}) "
         f"grok=boost(90%,spare) ({gate.fmt_hhmm(now)}時点)"
     )
@@ -2739,3 +2739,84 @@ def test_legacy_cards_status_does_not_tolerate_vanished_window():
     data["cards"] = data.pop("windows")
     result = evaluate(data, cfg(workers={"codex": ["codex:weekly", "codex:5h"]}), {}, NOW)
     assert (result.workers[0].verdict, result.workers[0].reason) == ("unknown", "missing")
+
+
+@pytest.mark.parametrize("days,lang,label", [
+    (1, "ja", "·期限間近~"), (7, "ja", "·期限間近~"),
+    (8, "ja", "·期限~"), (1, "en", " · expiring ~"),
+    (7, "en", " · expiring ~"), (8, "en", " · exp ~"),
+])
+def test_reset_credit_expiry_display(days, lang, label):
+    expiry = NOW + timedelta(days=days)
+    worker = WorkerResult("codex", "boost", "on_track", remaining=50, provider="codex",
+                          burn_until=(NOW.replace(hour=23, minute=59)).isoformat())
+    result = RoutingResult(workers=[worker], reset_credits={"codex": 2},
+                           reset_credit_expires={"codex": expiry.isoformat()})
+    line = gate.format_worker_segments(result, NOW, lang)
+    assert label + gate.fmt_reset(expiry, NOW) in line
+    assert line.count(")") == 1
+    assert ("使い切り~" if lang == "ja" else "burn ~") in line.split(")")[0]
+
+
+def test_reset_credit_earliest_valid_and_unknown_expiry():
+    early = NOW + timedelta(days=3)
+    data = status(win("codex:weekly", "codex", "on_track", 50), credits={
+        "codex": [{"expires_at": (NOW + timedelta(days=8)).isoformat()},
+                  {"expires_at": early.isoformat()}, {"expires_at": NOW.isoformat()},
+                  {"expires_at": None}, {"expires_at": "invalid"}],
+        "glm": [{"expires_at": None}],
+        "grok": [{"expires_at": NOW.isoformat()}],
+    })
+    result = evaluate(data, cfg(), {}, NOW)
+    assert result.reset_credits == {"codex": 4, "glm": 1}
+    assert result.reset_credit_expires == {"codex": early.isoformat()}
+    assert result.to_dict()["reset_credit_expires"] == result.reset_credit_expires
+    unknown = RoutingResult(workers=[WorkerResult("glm", "go", "on_track", provider="glm")],
+                            reset_credits={"glm": 1})
+    assert "リセット権1)" in gate.format_worker_segments(unknown, NOW, "ja")
+
+
+def test_burn_providers_defaults_and_explicit_workers():
+    assert gate.burn_providers(cfg(), None) == set()
+    assert gate.burn_providers(cfg(), {"codex": NOW + timedelta(days=1), "muse": NOW + timedelta(days=1),
+                                      "openrouter": NOW + timedelta(days=1), "bad:name": NOW + timedelta(days=1)}, NOW) == {"codex"}
+    routing = cfg(workers={"first": ["grok:*"], "second": ["grok:weekly"],
+                           "box": ["local:server"], "mixed": ["local:server", "claude:*"],
+                           "balance": ["deepseek:*"], "monitor": ["muse:*"]})
+    assert gate.burn_providers(routing, {"first", "box", "balance", "monitor"}) == {"grok"}
+    assert gate.burn_providers(routing, {"second", "mixed"}) == {"grok", "claude"}
+    assert gate.burn_providers(routing, {"unconfigured"}) == set()
+
+
+def test_burn_providers_filters_mapping_expiry():
+    future = NOW + timedelta(hours=1)
+    burn = {"codex": future, "claude": future.isoformat(), "grok": NOW,
+            "glm": NOW - timedelta(seconds=1), "gemini": None,
+            "devin": "invalid", "opencode": 42}
+    assert gate.burn_providers(cfg(), burn, NOW) == {"codex", "claude"}
+    assert gate.burn_providers(cfg(), "codex", NOW) == set()
+    assert gate.burn_providers(cfg(), {"codex": future.replace(tzinfo=None)},
+                               gate.to_local(future.replace(tzinfo=None)) - timedelta(seconds=1)) == {"codex"}
+
+
+def test_burn_providers_accounts_and_globs():
+    routing = cfg(workers={"accounts": ["opencode@work:*", "deepseek@work:*", "muse@work:*"],
+                           "glob": ["grok*", "unknown*"]})
+    assert gate.burn_providers(routing, {"accounts", "glob"}, NOW) == {"opencode@work", "grok"}
+
+
+def test_reset_credit_expiry_just_after_seven_days():
+    expiry = NOW + timedelta(days=7, seconds=1)
+    result = RoutingResult(workers=[WorkerResult("codex", "go", "on_track", provider="codex")],
+                           reset_credits={"codex": 1},
+                           reset_credit_expires={"codex": expiry.isoformat()})
+    line = gate.format_worker_segments(result, NOW, "ja")
+    assert "·期限~" in line
+    assert "·期限間近~" not in line
+
+
+def test_reset_credit_earliest_mixed_timezones():
+    data = status(credits={"codex": [{"expires_at": "2026-10-27T10:00:00Z"},
+                                     {"expires_at": "2026-10-27T12:00:00+09:00"}]})
+    result = evaluate(data, cfg(), {}, NOW)
+    assert result.reset_credit_expires["codex"] == "2026-10-27T12:00:00+09:00"
