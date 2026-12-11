@@ -210,3 +210,19 @@ def test_render_failure_does_not_stop_app_write(tmp_path, monkeypatch, caplog):
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING
                 and "desktop test failure" in r.getMessage()]
     assert len(warnings) == 1
+
+
+def test_desktop_render_uses_burn_snapshot(monkeypatch):
+    from quotacanvas.config import config_from_dict
+    cfg = config_from_dict({"routing": {"enabled": True, "workers": {"codex": ["codex:*"]}}})
+    snapshot = {"codex": NOW + timedelta(hours=1)}
+    received = []
+    monkeypatch.setattr(cli, "build_status", lambda *a, **kw: {})
+    monkeypatch.setattr(cli, "write_status", lambda payload: None)
+    monkeypatch.setattr(cli, "write_frame", lambda img: None)
+    monkeypatch.setattr(cli.gate, "load_off", lambda *a: set())
+    monkeypatch.setattr(cli, "_read_status_json", lambda *a: None)
+    monkeypatch.setattr(cli, "_render_frame", lambda *a, **kw: received.append(kw["burn_mode"]))
+    monkeypatch.setattr(cli.desktop_frame, "update", lambda draw: draw(2.0))
+    cli._write_app_files(cfg, cards(), [], NOW, Image.new("RGB", (1, 1)), burn=snapshot)
+    assert received == [frozenset({"codex"})]

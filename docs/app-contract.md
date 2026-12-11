@@ -147,6 +147,8 @@ The app finds the CLI at the path stored in its settings (default
 - `previous_used` on a card — optional; the final used % of the window's previous period
   (recorded when the window resets). Omitted when the previous period is unknown.
 
+- `burn_mode` on a card — optional (omitted = false); true for active burn mode when the card is neither monitor-only nor exhausted. The underlying `status` is unchanged.
+- `routing.workers[].window` — representative window ID used for the worker’s displayed quota and verdict, or null if no window was selected.
 - `monitor_only` on a card — optional (omitted = false); `true` when the provider is
   set to 監視のみ (routing mode `off`, every worker that uses it is off; Muse is always
   monitor-only, regardless of the routing settings). The card keeps

@@ -16,7 +16,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 from .atomic import atomic_write as _atomic_write
 from .platform_support.paths import data_dir
 from .config import Config
-from .gate import (credit_providers, evaluate, format_line, format_model_lines,
+from .gate import (burn_providers, credit_providers, evaluate, format_line, format_model_lines,
                    off_providers)
 from .i18n import t
 from .models import Pace, PaceStatus, ProviderUsage
@@ -55,7 +55,7 @@ def _finite_percent(value: Any) -> Optional[float]:
 
 def _card(pu: ProviderUsage, pace: Optional[Pace], now: datetime,
           monitor_only: bool = False,
-          credit_in_use: bool = False) -> Optional[Dict[str, Any]]:
+          credit_in_use: bool = False, burn_mode: bool = False) -> Optional[Dict[str, Any]]:
     """カード 1 枚ぶんの dict。取得失敗 (pace=None) は None を返し errors に入れる。
     monitor_only (振り分けで監視のみ) なら status_label を「監視のみ」にし、
     "monitor_only": true を足す (status は実際の状態のまま)。
@@ -92,6 +92,9 @@ def _card(pu: ProviderUsage, pace: Optional[Pace], now: datetime,
     elif credits:
         item["status_label"] = t("render.badge.credits")
         item["credit_in_use"] = True  # アプリは go 相当の色で描く
+    elif burn_mode and pace.status is not PaceStatus.EXHAUSTED:
+        item["status_label"] = t("render.badge.burn")
+        item["burn_mode"] = True
     if win.reset_estimated:
         item["reset_estimated"] = True  # リセット済みとみなした窓。resets_at は推定値
     if pu.fetched_at is not None:
@@ -369,6 +372,7 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
     # routing 無効でも、自動で監視のみの provider (Muse) は off=None で拾える
     monitor = off_providers(cfg.routing, off if cfg.routing.enabled else None)
     credits = credit_in_use(cfg, usages)
+    burning = burn_providers(cfg.routing, burn, now=now) if cfg.routing.enabled and burn else set()
     card_items = []
     for pu, pace in cards:
         if pace is not None and pace.window.part_of is not None:
@@ -376,7 +380,7 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
             # アプリが別カードとして表示しないよう cards から除く
             continue
         item = _card(pu, pace, now, monitor_only=pu.provider in monitor,
-                     credit_in_use=pu.provider in credits)
+                     credit_in_use=pu.provider in credits, burn_mode=pu.provider in burning)
         if item is not None:
             card_items.append(item)
     # ローカル LLM サーバー (providers.local) の並列枠も窓と同じ形で載せる

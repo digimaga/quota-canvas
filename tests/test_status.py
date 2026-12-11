@@ -609,3 +609,26 @@ def test_build_status_ignores_off_when_routing_disabled(tmp_path):
     pu_g = ProviderUsage("grok", "Grok", [win_g], None, NOW)
     cards = build_status(cfg, [(pu_g, _pace(win_g))], [pu_g], NOW, off={"grok"})["cards"]
     assert "monitor_only" not in cards[0]
+
+
+def test_burn_card_and_priority(tmp_path):
+    cfg = _cfg(tmp_path, '[routing]\nenabled = true\n[routing.workers]\ngrok = ["grok:*"]\n')
+    win = _win("grok", "weekly", 30)
+    pu = ProviderUsage("grok", "Grok", [win], None, NOW)
+    pace = _pace(win)
+    burn = {"grok": NOW + timedelta(hours=1)}
+    card = build_status(cfg, [(pu, pace)], [pu], NOW, burn=burn)["cards"][0]
+    assert card["burn_mode"] is True and card["status_label"] == "使い切り"
+    assert card["status"] == pace.status.value
+    assert "burn_mode" not in _card(pu, pace, NOW, monitor_only=True, burn_mode=True)
+    assert "burn_mode" not in _card(pu, _exhausted_pace(win), NOW, credit_in_use=True, burn_mode=True)
+
+
+def test_disabled_routing_ignores_burn(tmp_path):
+    cfg = _cfg(tmp_path, '[routing]\nenabled = false\n[routing.workers]\ngrok = ["grok:*"]\n')
+    win = _win("grok", "weekly", 30)
+    pu = ProviderUsage("grok", "Grok", [win], None, NOW)
+    card = build_status(cfg, [(pu, _pace(win))], [pu], NOW,
+                        burn={"grok": NOW + timedelta(hours=1)})["cards"][0]
+    assert "burn_mode" not in card
+    assert card["status_label"] != "使い切り"

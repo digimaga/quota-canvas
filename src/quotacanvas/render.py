@@ -27,7 +27,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Collection, Dict, List, Optional, Sequence, Tuple, Union
+from typing import AbstractSet, Collection, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -81,6 +81,8 @@ RED = (240, 97, 109)       # OVER / EXHAUSTED
 YELLOW = (250, 178, 25)    # burst (直近の加速) の警告 / 取得失敗中表示
 PURPLE = (116, 102, 224)   # ON_TRACK / TIGHT
 GREEN = (163, 230, 53)     # SPARE  #A3E635 (lime; distinct from codex green)
+BURN = (21, 128, 61)
+BURN_TEXT = (34, 197, 94)
 GRAY = (138, 143, 152)     # UNKNOWN
 # 監視のみ (振り分けで使わないと決めたサービス)。赤 (超過) でも緑 (余裕) でも
 # 紫 (順調) でも灰 (判定待ち) でもない、くすんだ鋼青。「使う候補ではない」ことを
@@ -303,6 +305,7 @@ class _S(object):
         self.percent_colors = True  # % の数字を状態色にするか (render が設定)
         self.sep = None  # 文の区切り。None なら文言の " · " のまま (render が設定)
         self.monitor_only = frozenset()  # 監視のみの provider (render が設定)
+        self.burn_mode = frozenset()
         self.credit_in_use = frozenset()  # クレジット残高で使える provider (render が設定)
         self.service_status = {}  # 公式 status 源の状態 {provider: state} (render が設定)
         self.service_status_stale = frozenset()  # 前回値のままの provider (render が設定)
@@ -663,17 +666,26 @@ def _prev_line(mp, gauge):
     return t("render.card.prev_left", pct=_num(100.0 - prev))
 
 
-def _sub_state(s, pace):
-    # type: (_S, Pace) -> Tuple[PaceStatus, str]
+def _sub_state(s, pace, blocked=None):
+    # type: (_S, Pace, Optional[Pace]) -> Tuple[PaceStatus, str]
     """サブ行・2 本目のバーの (色に使う状態, 短い文言)。上限到達でも
     クレジット残高で使える provider (credit_in_use、監視のみ以外) は
     go 相当の色と「クレ」にする。"""
-    sst = _sub_status(pace.status)
+    sst = _sub_status(blocked.status if blocked is not None else pace.status)
     provider = pace.window.provider
     if (sst is PaceStatus.EXHAUSTED and provider in s.credit_in_use
             and provider not in s.monitor_only):
         return PaceStatus.TIGHT, t("render.badge_short.credits")
+    if _sub_burn(s, pace, blocked):
+        return sst, t("render.badge_short.burn")
     return sst, _badge_short(sst)
+
+
+def _sub_burn(s, pace, blocked=None):
+    return (blocked is None
+            and pace.window.provider in s.burn_mode
+            and pace.window.provider not in s.monitor_only
+            and pace.status is not PaceStatus.EXHAUSTED)
 
 
 def _sub_note(mp, subs, now=None, on_credits=False):
@@ -1816,12 +1828,18 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
     monitor = win.provider in s.monitor_only
     on_credits = (not monitor and win.provider in s.credit_in_use
                   and badge_status is PaceStatus.EXHAUSTED)
+    burning = (not monitor and blocked is None and not on_credits
+               and badge_status is not PaceStatus.EXHAUSTED
+               and mp.status is not PaceStatus.EXHAUSTED and win.provider in s.burn_mode)
     if monitor:
         badge_color = MONITOR
         color = MONITOR  # ゲージの予測ハッチも状態色にしない
     elif on_credits:
         # 上限到達でもクレジット残高で使える: バッジと左の帯を go 相当の紫にする
         badge_color = _STATUS_COLOR[PaceStatus.TIGHT]
+    elif burning:
+        badge_color = BURN
+        color = BURN_TEXT
 
     s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=badge_color,
@@ -1841,6 +1859,8 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
         badge = t("render.badge.monitor_only")
     elif on_credits:
         badge = t("render.badge.credits")
+    elif burning:
+        badge = t("render.badge.burn")
     else:
         badge = _badge(badge_status)
     bf = F("w6", 17)
@@ -1879,7 +1899,7 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
     pw = s.textlength(pct, font=pf)
     num_base = y0 + (138 if narrow else 150)
     s.text((tx0, num_base), pct, font=pf,
-           fill=WHITE if monitor else _num_color(
+           fill=WHITE if monitor else (BURN_TEXT if s.percent_colors else WHITE) if burning else _num_color(
                s, blocked.status if blocked is not None else mp.status),
            anchor="ls")
     wx = tx0 + pw + 12
@@ -2014,7 +2034,8 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
                           + s.textlength(t("render.word.used"), font=wf2))
         else:
             num = _window_pct(sw, gauge)
-            txt = _sub_state(s, sub["pace"])[1]
+            sub_blocked = _blocked_by(sub["pace"], list(cands) + [mp], now)
+            txt = _sub_state(s, sub["pace"], sub_blocked)[1]
             row_lx = max(row_lx, s.textlength(label, font=lf))
             row_nw = max(row_nw, s.textlength(num, font=nf2))
             row_bw = max(row_bw, s.textlength(txt, font=F("w6", 15)))
@@ -2051,8 +2072,9 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
             s.text((nx, cy), num, font=nf2, fill=TEXT, anchor="lm")
             s.text((tx1, cy), word, font=wf2, fill=TEXT_DIM, anchor="rm")
             continue
-        sst, txt = _sub_state(s, sp)
-        scol = _STATUS_COLOR[sst]
+        sub_blocked = _blocked_by(sp, list(cands) + [mp], now)
+        sst, txt = _sub_state(s, sp, sub_blocked)
+        scol = BURN_TEXT if _sub_burn(s, sp, sub_blocked) else _STATUS_COLOR[sst]
         lf = _fit_font(s, label, "w6", 16, cw * 0.24, min_size=10)
         s.text((tx0, cy), label, font=lf, fill=TEXT, anchor="lm")
         lx = tx0 + row_lx + 12
@@ -2063,7 +2085,7 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
             _draw_gauge(s, (lx, cy - 7, gx1, cy + 7), sw, sp, sub["theme"],
                         scol, gauge, marker=0.7, marks=False)
         s.text((nx1, cy), num, font=nf2,
-               fill=_num_color(s, sst, TEXT), anchor="rm")
+               fill=(BURN_TEXT if s.percent_colors else TEXT) if _sub_burn(s, sp, sub_blocked) else _num_color(s, sst, TEXT), anchor="rm")
         s.text((tx1, cy), txt, font=F("w6", 15), fill=scol, anchor="rm")
 
     # -- 4.5 reset credits: top-aligned under the gauge, or under the sub
@@ -2091,6 +2113,8 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
             adv = note
             if not monitor and color not in (RED, YELLOW):
                 color = YELLOW
+    if burning:
+        color = BURN_TEXT
     af, adv = _fit_text(s, adv, "w6", 22, cw, min_size=12)
     s.text((tx0, advice_cy), adv, font=af, fill=color, anchor="lm")
 
@@ -2192,12 +2216,18 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
     monitor = win.provider in s.monitor_only
     on_credits = (not monitor and win.provider in s.credit_in_use
                   and bp.status is PaceStatus.EXHAUSTED)
+    burning = (not monitor and blocked is None and not on_credits
+               and bp.status is not PaceStatus.EXHAUSTED
+               and mp.status is not PaceStatus.EXHAUSTED and win.provider in s.burn_mode)
     if monitor:
         color = MONITOR
         gauge_color = MONITOR  # ゲージの予測ハッチも状態色にしない
     elif on_credits:
         # 上限到達でもクレジット残高で使える: バッジと左の帯を go 相当の紫にする
         color = _STATUS_COLOR[PaceStatus.TIGHT]
+    elif burning:
+        color = BURN
+        gauge_color = BURN_TEXT
 
     s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=color,
@@ -2215,6 +2245,8 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
         badge = t("render.badge.monitor_only")
     elif on_credits:
         badge = t("render.badge.credits")
+    elif burning:
+        badge = t("render.badge.burn")
     else:
         badge = _badge(bp.status)
     bf = F("w6", 13)
@@ -2272,7 +2304,7 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
     pf = _fit_font(s, pct, "w8", 48 if dual else 52, cw * 0.6,
                    min_size=30 if dual else 32)
     s.text((tx0, pct_y), pct, font=pf,
-           fill=WHITE if monitor else _num_color(
+           fill=WHITE if monitor else (BURN_TEXT if s.percent_colors else WHITE) if burning else _num_color(
                s, blocked.status if blocked is not None else mp.status),
            anchor="ls")
     wx = tx0 + s.textlength(pct, font=pf) + 10
@@ -2305,13 +2337,14 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
                 parts=[(w.used_percent, c) for w, c in (parts or [])],
                 muted=blocked is not None)
     if dual:
-        _draw_second_bar(s, (tx0, tx1), y0 + 150, second, theme, gauge)
+        _draw_second_bar(s, (tx0, tx1), y0 + 150, second, theme, gauge,
+                         _blocked_by(second[2], list(cands) + [mp], now))
 
     # -- 4. reset countdown + reset credits + compact advice ------------------
     credits = list(getattr(main_item[0], "reset_credits", None) or [])
     adv = advice_text(bp, True, now, on_credits=on_credits)
     adv_fill = (MONITOR if monitor else _STATUS_COLOR[PaceStatus.TIGHT] if on_credits
-                  else advice_color(bp))
+                  else BURN_TEXT if burning else advice_color(bp))
     af, adv_shown = _fit_text(s, adv, "w6", 15, cw, min_size=10)
 
     if dual:
@@ -2356,22 +2389,22 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
     # (dual 側と同じ。遮断でないとき bp は mp か second で従来どおり)。
     s.text((tx0, y1 - 8), adv_shown, font=af,
            fill=adv_fill, anchor="ls")
-def _draw_second_bar(s, xs, cy, second, theme, gauge):
-    # type: (_S, Tuple[float, float], float, tuple, tuple, str) -> None
+def _draw_second_bar(s, xs, cy, second, theme, gauge, sub_blocked=None):
+    # type: (_S, Tuple[float, float], float, tuple, tuple, str, Optional[Pace]) -> None
     """小パネルの 2 本目のバー 1 行: 窓ラベル + ゲージ + 数値。second は
     (group, ProviderUsage, Pace)。大パネルのサブ行と同じ色の規則 (状態色は
     数値と予測ハッチだけ)。"""
     tx0, tx1 = xs
     sp = second[2]
     sw = sp.window
-    sst = _sub_state(s, sp)[0]
-    scol = _STATUS_COLOR[sst]
+    sst = _sub_state(s, sp, sub_blocked)[0]
+    scol = BURN_TEXT if _sub_burn(s, sp, sub_blocked) else _STATUS_COLOR[sst]
     label = sw.label or sw.key
     lf = _fit_font(s, label, "w6", 15, (tx1 - tx0) * 0.3, min_size=10)
     s.text((tx0, cy), label, font=lf, fill=TEXT, anchor="lm")
     num = _window_pct(sw, gauge)
     nf = F("w8", 17)
-    s.text((tx1, cy), num, font=nf, fill=_num_color(s, sst, TEXT), anchor="rm")
+    s.text((tx1, cy), num, font=nf, fill=(BURN_TEXT if s.percent_colors else TEXT) if _sub_burn(s, sp, sub_blocked) else _num_color(s, sst, TEXT), anchor="rm")
     lx = tx0 + s.textlength(label, font=lf) + 12
     gx1 = tx1 - s.textlength(num, font=nf) - 12
     if gx1 - lx >= 50:
@@ -2601,9 +2634,10 @@ def _service_states(value):
 
 def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
            layout=None, recommendation=None, percent_colors=True,
-           separator=None, scale=1.0, week_start="sunday", monitor_only=None,
-           service_status=None, credit_in_use=None):
-    # type: (Sequence[Tuple[ProviderUsage, Optional[Pace]]], datetime, Tuple[int, int], str, Optional[dict], Optional[Sequence[PanelSpec]], Optional[str], bool, Optional[str], float, str, Optional[Sequence[str]], Optional[object], Optional[Sequence[str]]) -> Image.Image
+           separator=None, scale=1.0, week_start="sunday",
+           monitor_only: Optional[Iterable[str]] = None,
+           service_status=None, credit_in_use: Optional[Iterable[str]] = None,
+           burn_mode: Optional[Iterable[str]] = None):
     """Render the 1920x462 canvas. `cards` are (provider, pace) pairs in
     display order; pace=None marks a provider whose fetch failed.
     gauge: "remaining" (fill = what is left, default) or "used"
@@ -2641,6 +2675,7 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
     s = _S(img, offset, scale)
     s.percent_colors = percent_colors
     s.sep = separator
+    s.burn_mode = frozenset(burn_mode or ())
     s.monitor_only = frozenset(monitor_only or ())
     s.credit_in_use = frozenset(credit_in_use or ())
     s.service_status, s.service_status_stale = _service_states(service_status)

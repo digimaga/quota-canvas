@@ -1733,7 +1733,7 @@ def test_routing_result_dict_shape():
     assert d["reset_credits"] == {"codex": 2}
     assert d["workers"][0]["name"] == "glm"
     assert d["workers"][0]["verdict"] == "go"
-    assert set(d["workers"][0]) == {"name", "verdict", "reason", "windows", "remaining",
+    assert set(d["workers"][0]) == {"name", "verdict", "reason", "windows", "window", "remaining",
                                     "status", "resets_at", "exhausts_at", "burn_until",
                                     "stale", "provider"}
 
@@ -2820,3 +2820,30 @@ def test_reset_credit_earliest_mixed_timezones():
                                      {"expires_at": "2026-10-27T12:00:00+09:00"}]})
     result = evaluate(data, cfg(), {}, NOW)
     assert result.reset_credit_expires["codex"] == "2026-10-27T12:00:00+09:00"
+
+
+def test_representative_window_is_serialized():
+    w = win("glm:weekly", "glm", "over", 20)
+    result = evaluate(status(w), cfg(workers={"glm": ["glm:*"]}), {}, NOW)
+    worker = result.worker("glm")
+    assert worker.window == "glm:weekly"
+    assert worker.to_dict()["window"] == "glm:weekly"
+    assert evaluate(status(), cfg(workers={"glm": ["glm:*"]}), {}, NOW).worker("glm").window is None
+    assert evaluate(status(w), cfg(workers={"glm": ["glm:*"]}), {}, NOW, off={"glm"}).worker("glm").window == "glm:weekly"
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_representative_non_string_window_id_is_not_serialized(monkeypatch, disabled):
+    original = gate._pick_worker
+
+    def pick(*args, **kwargs):
+        picked, slack = original(*args, **kwargs)
+        entry, verdict, reason = picked
+        return (dict(entry, id=123), verdict, reason), slack
+
+    monkeypatch.setattr(gate, "_pick_worker", pick)
+    w = win("glm:weekly", "glm", "spare", 60)
+    worker = evaluate(status(w), cfg(workers={"glm": ["glm:*"]}), {}, NOW,
+                      off={"glm"} if disabled else set()).worker("glm")
+    assert worker.window is None
+    assert worker.to_dict()["window"] is None

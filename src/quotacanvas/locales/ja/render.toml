@@ -33,6 +33,7 @@ full = "{month}/{day} ({weekday}) {hour:02d}:{minute:02d}"
 short = "{month}/{day} {hour:02d}:{minute:02d}"
 
 [badge]
+burn = "使い切り"
 over = "ペース超過"
 exhausted = "上限到達"
 tight = "適正ペース"
@@ -44,6 +45,7 @@ monitor_only = "監視のみ"  # 振り分けで監視のみ。状態語の代�
 credits = "クレジット使用"  # 上限到達でもクレジット残高で使い続けられる
 
 [badge_short]
+burn = "使い切り"
 # サブ行の状態 (全角 2 文字)。リセット直後はサブ行では「余裕」にまとめる
 over = "超過"
 exhausted = "上限"

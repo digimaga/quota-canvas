@@ -454,11 +454,12 @@ class WorkerResult:
     local: Optional[Dict[str, int]] = None  # local 枠のとき {running, waiting, capacity}
     slack: Optional[int] = None         # 余り (残り % − リセットまでの時間 %)。最小。base quota 適用時は比較に残った窓の最小
     slack_window: Optional[float] = None  # その余りの窓の長さ (秒)
+    window: Optional[str] = None  # 代表窓の ID
 
     def to_dict(self) -> Dict[str, Any]:
         out = {
             "name": self.name, "verdict": self.verdict, "reason": self.reason,
-            "windows": list(self.windows), "remaining": self.remaining,
+            "windows": list(self.windows), "window": self.window, "remaining": self.remaining,
             "status": self.status, "resets_at": self.resets_at,
             "exhausts_at": self.exhausts_at, "burn_until": self.burn_until,
             "stale": self.stale, "provider": self.provider,
@@ -1188,6 +1189,7 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
             workers.append(WorkerResult(
                 name=name, verdict="stop", reason="disabled",
                 windows=[w["id"] for w in display_windows if isinstance(w.get("id"), str)],
+                window=entry.get("id") if isinstance(entry.get("id"), str) else None,
                 remaining=norm_remaining(entry.get("remaining")),
                 status=norm_status(entry.get("status")) if entry and entry.get("kind") != "local" else None,
                 resets_at=entry.get("resets_at") if isinstance(entry.get("resets_at"), str) else None,
@@ -1259,6 +1261,7 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
         workers.append(WorkerResult(
             name=name, verdict=verdict, reason=reason,
             windows=[w.get("id") for w in matched if isinstance(w.get("id"), str)],
+            window=entry.get("id") if isinstance(entry.get("id"), str) else None,
             remaining=norm_remaining(entry.get("remaining")),
             status=norm_status(entry.get("status")) if entry.get("kind") != "local" else None,
             resets_at=entry.get("resets_at") if isinstance(entry.get("resets_at"), str) else None,

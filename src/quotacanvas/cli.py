@@ -16,7 +16,7 @@ import tomllib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 
@@ -739,7 +739,8 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
                 desktop_frame.update(lambda scale: _render_frame(
                     cards, now, cfg, layout,
                     recommendation=recommendation.text if recommendation else None,
-                    offset=offset, scale=scale, service_status=service_status))
+                    offset=offset, scale=scale, service_status=service_status,
+                    burn_mode=_burn_providers(cfg, now, burn=burn or {})))
             except Exception as exc:
                 log.warning("desktop.png を更新できません: %s", exc)
 
@@ -784,7 +785,8 @@ def _credit_in_use(cfg: Config, cards) -> frozenset:
 
 def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
                   recommendation: Optional[str] = None, offset=(0, 0), scale=1.0,
-                  service_status: Optional[List[Dict[str, Any]]] = None):
+                  service_status: Optional[List[Dict[str, Any]]] = None,
+                  burn_mode: AbstractSet[str] = frozenset()):
     """1 フレームを描く。recommendation はヘッダに描く推奨 1 行 (F1)。
     cards が空でも配置にカレンダーパネルがあれば通常描画する
     (カレンダーは窓データを必要としない)。service_status は公式 status 源の
@@ -800,7 +802,7 @@ def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
                   week_start=cfg.display.week_start, scale=scale,
                   monitor_only=_monitor_providers(cfg),
                   credit_in_use=_credit_in_use(cfg, cards),
-                  service_status=service_status)
+                  service_status=service_status, burn_mode=burn_mode)
 
 
 def _render_layout(cfg: Config, cards: Optional[List[Card]] = None):
@@ -2203,11 +2205,17 @@ def main(argv=None) -> int:
                                               for name in cfg.providers.windows},
                             sleep=cfg.pacing.sleep,
                             floor_percent=cfg.routing.floor_percent)
+        try:
+            burn = gate.load_burn(gate.BURN_PATH, now) if cfg.routing.enabled else {}
+        except Exception as exc:
+            log.warning("routing: %s", exc)
+            burn = {}
+        burning = _burn_providers(cfg, now, burn=burn)
         rec = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                         end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                        exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now))
+                        exclude=_monitor_providers(cfg), burn=burning)
         img = _render_frame(cards, now, cfg, _render_layout(cfg, cards),
-                            recommendation=rec.text if rec else None)
+                            recommendation=rec.text if rec else None, burn_mode=burning)
         _output(img, screen, args.out)
         return 0 if cards else 1
 
@@ -2438,7 +2446,8 @@ def main(argv=None) -> int:
                     shift = SHIFTS[int((time.monotonic() - started) // SHIFT_EVERY.total_seconds()) % len(SHIFTS)]
                     img = _render_frame(cards, now, cfg, layout,
                                         recommendation=rec.text if rec else None,
-                                        offset=shift, service_status=service_entries)
+                                        offset=shift, service_status=service_entries,
+                                        burn_mode=_burn_providers(cfg, now, burn=burn or {}))
                     sent = img
                     with guard.lock:
                         # ロックを取る直前に眠り始めたかもしれない: もう一度取り直して

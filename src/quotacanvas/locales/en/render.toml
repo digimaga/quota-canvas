@@ -32,6 +32,7 @@ full = "{weekday}, {month} {day} {hour:02d}:{minute:02d}"
 short = "{month} {day} {hour:02d}:{minute:02d}"
 
 [badge]
+burn = "Burn"
 over = "Over pace"
 exhausted = "Limit hit"
 tight = "Maxing out"
@@ -43,6 +44,7 @@ monitor_only = "Monitor only"  # 振り分けで監視のみ。状態語の代�
 credits = "On credits"  # 上限到達でもクレジット残高で使い続けられる
 
 [badge_short]
+burn = "Burn"
 # sub-row status (short). "Just reset" is shown as "Spare" on sub rows
 over = "Over"
 exhausted = "Limit"

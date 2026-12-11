@@ -635,3 +635,117 @@ def test_blocked_gauge_with_unknown_used(gauge, expected, shapes,
     else:
         assert not any(f == _MUTED_FILL for _b, f in rrects)
     assert any(f == _CHECKER_FILL for _b, f in rects)
+
+
+@pytest.mark.parametrize("size", ["large", "small"])
+@pytest.mark.parametrize("state", [PaceStatus.OVER, PaceStatus.ON_TRACK, PaceStatus.SPARE])
+def test_burn_badge_and_numbers(size, state, text_calls, shapes):
+    from quotacanvas.render import BURN, BURN_TEXT
+    win = _main_win()
+    pu = ProviderUsage("claude", "Claude", [win], None, NOW)
+    render([(pu, _pace(win, state))], NOW, layout=[PanelSpec(win.id, size=size)], burn_mode={"claude"})
+    assert any(t == "使い切り" and fill == WHITE for _, t, _, _, fill in text_calls)
+    assert any(fill == BURN for _, fill in shapes[0] + shapes[1])
+    assert _big_pcts(text_calls)[0][1] == BURN_TEXT
+
+
+@pytest.mark.parametrize("size", ["large", "small"])
+@pytest.mark.parametrize("mode", ["monitor", "exhausted", "credits", "blocked"])
+def test_burn_yields_to_higher_priority(size, mode, text_calls):
+    win = _main_win()
+    pace = _pace(win, PaceStatus.EXHAUSTED if mode in ("exhausted", "credits") else PaceStatus.SPARE)
+    pu = ProviderUsage("claude", "Claude", [win], None, NOW)
+    cards = [(pu, pace)]
+    spec = PanelSpec(win.id, size=size)
+    if mode == "blocked":
+        other = _blocker_win()
+        cards.append((pu, _pace(other, PaceStatus.EXHAUSTED)))
+        if size == "large":
+            spec.subs = [other.id]
+        else:
+            spec.second_bar = True
+    render(cards, NOW, layout=[spec], burn_mode={"claude"},
+           monitor_only={"claude"} if mode == "monitor" else None,
+           credit_in_use={"claude"} if mode == "credits" else None)
+    assert "使い切り" not in _texts(text_calls)
+
+
+@pytest.mark.parametrize("size", ["large", "small"])
+def test_burn_percent_color_can_be_disabled(size, text_calls):
+    win = _main_win()
+    pu = ProviderUsage("claude", "Claude", [win], None, NOW)
+    render([(pu, _pace(win, PaceStatus.OVER))], NOW,
+           layout=[PanelSpec(win.id, size=size)], burn_mode={"claude"}, percent_colors=False)
+    assert _big_pcts(text_calls)[0][1] == WHITE
+
+
+@pytest.mark.parametrize("size,extra", [
+    ("large", {"subs": ["claude:5h"]}),
+    ("small", {"second_bar": True}),
+])
+@pytest.mark.parametrize("credits", [False, True])
+def test_blocked_sub_window_never_shows_burn(size, extra, credits, text_calls, monkeypatch):
+    from quotacanvas import render as render_module
+    from quotacanvas.render import BURN_TEXT
+    five, weekly = _main_win(), _blocker_win()
+    pu = ProviderUsage("claude", "Claude", [five, weekly], None, NOW)
+    cards = [(pu, _pace(weekly, PaceStatus.EXHAUSTED)),
+             (pu, _pace(five, PaceStatus.SPARE))]
+    colors = []
+    original = render_module._draw_gauge
+
+    def capture(*args, **kwargs):
+        if args[2].id == five.id:
+            colors.append(args[5])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(render_module, "_draw_gauge", capture)
+    render(cards, NOW, layout=[PanelSpec(weekly.id, size=size, **extra)],
+           burn_mode={"claude"}, credit_in_use={"claude"} if credits else None)
+    assert colors and BURN_TEXT not in colors
+    assert "使い切り" not in _texts(text_calls)
+    if size == "large":
+        assert ("クレ" if credits else "上限") in _texts(text_calls)
+
+
+def test_large_blocked_sub_credits_does_not_overlap_number(text_calls):
+    from quotacanvas import i18n
+
+    five, weekly = _main_win(), _blocker_win()
+    pu = ProviderUsage("claude", "Claude", [five, weekly], None, NOW)
+    cards = [(pu, _pace(weekly, PaceStatus.EXHAUSTED)),
+             (pu, _pace(five, PaceStatus.SPARE))]
+    previous_language = i18n.current_language()
+    try:
+        i18n.set_language("en")
+        render(cards, NOW, layout=[PanelSpec(weekly.id, size="large", subs=[five.id])],
+               burn_mode={"claude"}, credit_in_use={"claude"})
+    finally:
+        i18n.set_language(previous_language)
+
+    credits = [call for call in text_calls if call[1] == "Credits" and call[3] == "rm"]
+    assert len(credits) == 1
+    (credit_x, credit_y), _, font, _, _ = credits[0]
+    numbers = [call for call in text_calls
+               if call[0][1] == credit_y and call[1] == "90%" and call[3] == "rm"]
+    assert len(numbers) == 1
+    assert numbers[0][0][0] <= credit_x - font.getlength("Credits")
+
+
+@pytest.mark.parametrize("size", ["large", "small"])
+def test_burn_over_main_gauge_prediction_uses_burn_color(size, monkeypatch):
+    from quotacanvas import render as render_module
+    from quotacanvas.render import BURN_TEXT
+    win = _main_win()
+    pu = ProviderUsage("claude", "Claude", [win], None, NOW)
+    colors = []
+    original = render_module._draw_gauge
+
+    def capture(*args, **kwargs):
+        colors.append(args[5])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(render_module, "_draw_gauge", capture)
+    render([(pu, _pace(win, PaceStatus.OVER))], NOW,
+           layout=[PanelSpec(win.id, size=size)], burn_mode={"claude"})
+    assert colors == [BURN_TEXT]
