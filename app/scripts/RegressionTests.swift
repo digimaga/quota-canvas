@@ -148,6 +148,89 @@ struct RegressionTests {
         check(monitorCards[2].monitorOnly == nil && StatusColor.color(for: monitorCards[2]) == StatusColor.color(for: "over"),
               "malformed monitor_only is ignored")
 
+        // burn_mode（使い切り）: true だけがデコードされ、色は monitor / credits より後の優先度。
+        // burn_mode+over は意図した消費なので、メニューバーの最悪状態（警告ドット）には数えない。
+        let burnCards = try JSONDecoder().decode([StatusCard].self, from: Data(#"""
+        [{"id":"burn:w","provider":"burn","status":"over","status_label":"使い切り","burn_mode":true},
+         {"id":"plain:w","provider":"plain","status":"over"},
+         {"id":"bad:w","provider":"bad","status":"spare","burn_mode":"yes"},
+         {"id":"both:w","provider":"both","status":"spare","burn_mode":true,"credit_in_use":true},
+         {"id":"monitor-burn:w","provider":"monitor-burn","status":"spare","burn_mode":true,"monitor_only":true},
+         {"id":"monitor-over:w","provider":"monitor-over","status":"over","monitor_only":true},
+         {"id":"burn-exhausted:w","provider":"burn-exhausted","status":"exhausted","burn_mode":true}]
+        """#.utf8))
+        check(burnCards[0].burnMode == true && burnCards[1].burnMode == nil && burnCards[2].burnMode == nil,
+              "burn_mode decodes only a real boolean")
+        check(StatusColor.color(for: burnCards[0]) == StatusColor.burnText,
+              "burn card percent text uses the readable burn green")
+        check(StatusColor.color(for: burnCards[3]) == .purple,
+              "credit_in_use keeps priority over burn mode")
+        check(StatusColor.color(for: burnCards[4]) == StatusColor.monitor,
+              "monitor-only keeps priority over burn mode")
+        check(burnCards[0].showsBurnBadge && !burnCards[3].showsBurnBadge && !burnCards[4].showsBurnBadge,
+              "the burn badge is hidden when credits or monitor-only take priority")
+        check(HexColor.hex(StatusColor.burn) == "#15803D" && HexColor.hex(StatusColor.burnText) == "#22C55E",
+              "burn badge colors match the rendered image")
+        check(StatusColor.worstStatus(of: [burnCards[0]]) == nil,
+              "a burn-mode over card does not raise the menu-bar warning dot")
+        check(StatusColor.worstStatus(of: [burnCards[0], burnCards[1]]) == "over",
+              "an ordinary over card still raises the warning dot")
+        check(StatusColor.worstStatus(of: [burnCards[5]]) == nil,
+              "a monitor-only over card does not raise the warning dot")
+        check(StatusColor.worstStatus(of: [burnCards[6]]) == "exhausted",
+              "a burn-mode exhausted card still raises the warning dot")
+
+        // routing.workers[].window（代表窓）と残り % 表示: 半端な小数は四捨五入、
+        // 代表窓のラベルが分かるときは括弧で添える。window は型違いなら nil。
+        let windowWorkers = try JSONDecoder().decode([RoutingWorkerStatus].self, from: Data(#"""
+        [{"name":"fable","provider":"claude","remaining":79.5,"window":"claude:weekly","windows":["claude:weekly","claude:5h"]},
+         {"name":"opencode","provider":"opencode","remaining":66.4,"window":"opencode:30d"},
+         {"name":"solo","remaining":92.4,"windows":["missing:weekly"]},
+         {"name":"multi","remaining":50.0,"windows":["a:weekly","b:weekly"]},
+         {"name":"bad","remaining":10.0,"window":42}]
+        """#.utf8))
+        check(windowWorkers[0].window == "claude:weekly" && windowWorkers[4].window == nil,
+              "routing worker window decodes only a string")
+        check(RoutingSettingsView.representativeWindowID(for: windowWorkers[0]) == "claude:weekly"
+              && RoutingSettingsView.representativeWindowID(for: windowWorkers[2]) == "missing:weekly"
+              && RoutingSettingsView.representativeWindowID(for: windowWorkers[3]) == nil,
+              "the representative window is window first, or a sole windows entry")
+        let windowCards = try JSONDecoder().decode([StatusCard].self, from: Data(#"""
+        [{"id":"claude:weekly","provider":"claude","name":"Claude","label":"週間"},
+         {"id":"opencode:30d","provider":"opencode","name":"OpenCode","label":"30日"}]
+        """#.utf8))
+        check(PercentFormat.string(79.4) == "79%" && PercentFormat.string(79.5) == "80%"
+              && PercentFormat.string(66.4) == "66%",
+              "percent display rounds half up instead of using banker rounding")
+        check(PercentFormat.string(1e20) == nil && PercentFormat.string(.nan) == nil
+              && PercentFormat.string(.infinity) == nil && PercentFormat.string(-.infinity) == nil,
+              "out-of-range and non-finite percent values are missing instead of trapping")
+        let hugeWorkers = try JSONDecoder().decode([RoutingWorkerStatus].self, from: Data(#"""
+        [{"name":"huge","remaining":1e20,"window":"claude:weekly"}]
+        """#.utf8))
+        check(RoutingSettingsView.remainingText(hugeWorkers[0], cards: []) == nil,
+              "an out-of-range routing remaining percent is hidden")
+        check(RoutingSettingsView.remainingText(windowWorkers[0], cards: windowCards) == "80% (Claude 週間)",
+              "a cross-service representative window is prefixed by its service")
+        check(RoutingSettingsView.remainingText(windowWorkers[1], cards: windowCards) == "66% (30日)",
+              "a same-service representative window uses its card label")
+        check(RoutingSettingsView.remainingText(windowWorkers[2], cards: windowCards) == "92% (missing 週間)",
+              "a missing card keeps the window provider in the fallback label")
+        check(RoutingSettingsView.remainingText(windowWorkers[0], cards: []) == "80% (claude 週間)",
+              "a cross-provider fallback identifies the provider even when worker.provider matches it")
+        let sameProviderWorkers = try JSONDecoder().decode([RoutingWorkerStatus].self, from: Data(#"""
+        [{"name":"claude","provider":"claude","remaining":50.0,"window":"claude:weekly"},
+         {"provider":"claude","remaining":51.0,"window":"claude:weekly"}]
+        """#.utf8))
+        check(RoutingSettingsView.remainingText(sameProviderWorkers[0], cards: []) == "50% (週間)"
+              && RoutingSettingsView.remainingText(sameProviderWorkers[1], cards: []) == "51% (週間)",
+              "a same-provider missing card keeps the plain localized fallback")
+        check(RoutingSettingsView.remainingText(windowWorkers[3], cards: windowCards) == "50%",
+              "multiple windows without a representative window omit the window label")
+        check(RoutingSettingsView.fallbackWindowLabel(for: "opencode:5h") == "5時間"
+              && RoutingSettingsView.fallbackWindowLabel(for: "glm:30d") == "30日",
+              "hour and day suffixes fall back to localized labels")
+
         let configPanels = [
             ConfigDocument.PanelConfig(main: "alpha:week", subs: ["alpha:day"], size: "large"),
             ConfigDocument.PanelConfig(main: "", subs: nil, size: "small"),

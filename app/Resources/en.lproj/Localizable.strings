@@ -259,6 +259,11 @@
 "ペース超過の境界（使用率の端数を見込むと尽きる）" = "Borderline over pace (runs out once the rounded usage is accounted for)";
 "使用率がペース線より上（boost にしない）" = "Above the pace line (not boosted)";
 "直近2時間の勢いだとリセット前に尽きる" = "At the last-2-hour pace, it runs out before the reset";
+"%lld時間" = "%lld hours";
+"%lld日" = "%lld days";
+"週間" = "Weekly";
+"日次" = "Daily";
+"月間" = "Monthly";
 
 "超過・枯渇は赤、余裕ありは緑。オフにすると全部白になります。" = "Over or exhausted is red; spare is green. When off, all values are white.";
 "適正ペース" = "Maxing out";

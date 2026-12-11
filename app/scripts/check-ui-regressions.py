@@ -606,7 +606,7 @@ def routing_polls():
             continue
         if (re.search(code_pattern('isCancelled: { Task.isCancelled }'), args)
                 and re.search(code_pattern(
-                    'sleep: { try await Task.sleep(nanoseconds: 60_000_000_000) }'), args)
+                    'sleep: { try await Task.sleep(nanoseconds: 10_000_000_000) }'), args)
                 and re.search(code_pattern('reload: { await reloadVerdicts() }'), args)):
             return True
     return False

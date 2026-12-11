@@ -483,8 +483,8 @@ struct CardRow: View {
                     Text(label).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if let pct = card.displayPercent(gauge: gauge) {
-                    Text(String(format: "%.0f%%", pct))
+                if let pct = card.displayPercent(gauge: gauge), let percentText = PercentFormat.string(pct) {
+                    Text(percentText)
                         .font(.callout)
                         .monospacedDigit()
                         .bold()
@@ -494,9 +494,10 @@ struct CardRow: View {
                 }
                 Text(card.statusLabel ?? Self.statusFallback(for: card.status))
                     .font(.caption)
+                    .fontWeight(card.showsBurnBadge ? .bold : nil)
                     .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(StatusColor.color(for: card).opacity(0.18))
-                    .foregroundStyle(StatusColor.color(for: card))
+                    .background(Self.badgeBackground(for: card))
+                    .foregroundStyle(Self.badgeForeground(for: card))
                     .clipShape(Capsule())
             }
             if let advice = card.advice, !advice.isEmpty {
@@ -531,15 +532,25 @@ struct CardRow: View {
 
     /// F3: 「前回 36% 余り」。gauge=used のときは「前回 64% 使用」。
     private var previousText: String? {
-        guard let prev = card.previousUsed else { return nil }
+        guard let prev = card.previousUsed, PercentFormat.string(prev) != nil else { return nil }
         if gauge == "used" {
-            return String(localized: "前回 \(Self.percent(prev)) 使用")
+            guard let percent = Self.percent(prev) else { return nil }
+            return String(localized: "前回 \(percent) 使用")
         }
-        return String(localized: "前回 \(Self.percent(max(0, 100 - prev))) 余り")
+        guard let percent = Self.percent(max(0, 100 - prev)) else { return nil }
+        return String(localized: "前回 \(percent) 余り")
     }
 
-    private static func percent(_ value: Double) -> String {
-        String(format: "%.0f%%", value)
+    private static func percent(_ value: Double) -> String? {
+        PercentFormat.string(value)
+    }
+
+    static func badgeBackground(for card: StatusCard) -> Color {
+        card.showsBurnBadge ? StatusColor.burn : StatusColor.color(for: card).opacity(0.18)
+    }
+
+    static func badgeForeground(for card: StatusCard) -> Color {
+        card.showsBurnBadge ? .white : StatusColor.color(for: card)
     }
 
     static func statusFallback(for status: String?) -> String {
@@ -600,8 +611,8 @@ struct CompactCardRow: View {
 
     @ViewBuilder
     private var percent: some View {
-        if let pct = card.displayPercent(gauge: gauge) {
-            Text(String(format: "%.0f%%", pct))
+        if let pct = card.displayPercent(gauge: gauge), let percentText = PercentFormat.string(pct) {
+            Text(percentText)
                 .font(.callout)
                 .monospacedDigit()
                 .bold()
@@ -614,10 +625,11 @@ struct CompactCardRow: View {
     private var statusChip: some View {
         Text(card.statusLabel ?? CardRow.statusFallback(for: card.status))
             .font(.caption2)
+            .fontWeight(card.showsBurnBadge ? .bold : nil)
             .lineLimit(1)
             .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(StatusColor.color(for: card).opacity(0.18))
-            .foregroundStyle(StatusColor.color(for: card))
+            .background(CardRow.badgeBackground(for: card))
+            .foregroundStyle(CardRow.badgeForeground(for: card))
             .clipShape(Capsule())
     }
 

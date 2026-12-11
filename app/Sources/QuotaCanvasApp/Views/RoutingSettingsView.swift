@@ -81,6 +81,7 @@ struct RoutingSettingsView: View {
     @ViewState private var verdictTimestamp: Date?
     @ViewState private var hasRoutingStatus = false // status.json に "routing" がある
     @ViewState private var usableWindows: [String] = []
+    @ViewState private var statusCards: [StatusCard] = []
     @StateObject private var model = RoutingModeModel()
 
     private let client = EngineClient()
@@ -128,7 +129,7 @@ struct RoutingSettingsView: View {
             await load()
             await RoutingModeModel.pollVerdicts(
                 isCancelled: { Task.isCancelled },
-                sleep: { try await Task.sleep(nanoseconds: 60_000_000_000) },
+                sleep: { try await Task.sleep(nanoseconds: 10_000_000_000) },
                 reload: { await reloadVerdicts() })
         }
         .onReceive(NotificationCenter.default.publisher(for: .engineArtifactsChanged)) { _ in
@@ -218,8 +219,8 @@ struct RoutingSettingsView: View {
                 Text(verdictLabel(worker.verdict))
                     .font(.caption).bold()
                     .foregroundStyle(verdictColor(worker.verdict))
-                if let remaining = worker.remaining {
-                    Text(String(format: "%.0f%%", remaining))
+                if let remainingText = Self.remainingText(worker, cards: statusCards) {
+                    Text(remainingText)
                         .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
                 if worker.stale == true {
@@ -244,6 +245,75 @@ struct RoutingSettingsView: View {
             }
         }
         .padding(.vertical, 1)
+    }
+
+    static func remainingText(_ worker: RoutingWorkerStatus, cards: [StatusCard]) -> String? {
+        guard let remaining = worker.remaining,
+              let percent = PercentFormat.string(remaining) else { return nil }
+        guard let label = windowLabel(for: worker, cards: cards) else { return percent }
+        return "\(percent) (\(label))"
+    }
+
+    static func representativeWindowID(for worker: RoutingWorkerStatus) -> String? {
+        if let window = worker.window, !window.isEmpty { return window }
+        if worker.windows?.count == 1, let only = worker.windows?.first, !only.isEmpty { return only }
+        return nil
+    }
+
+    static func windowLabel(for worker: RoutingWorkerStatus, cards: [StatusCard]) -> String? {
+        guard let windowID = representativeWindowID(for: worker) else { return nil }
+        let fallback = fallbackWindowLabel(for: windowID)
+        guard let card = cards.first(where: { $0.id == windowID }) else {
+            return fallbackWindowLabelWithProvider(windowID, base: fallback, worker: worker)
+        }
+        let base = card.label?.isEmpty == false ? card.label! : fallback
+        guard let provider = card.provider.flatMap({ $0.isEmpty ? nil : $0 }) ?? windowProvider(for: windowID) else { return base }
+        let service = card.name ?? provider
+        if workerMatchesService(worker, provider: provider, service: service) { return base }
+        if service.isEmpty || base.localizedCaseInsensitiveContains(service) { return base }
+        return "\(service) \(base)"
+    }
+
+    /// ワーカー名とサービスが同じか。ワーカー名が無い古いデータだけ provider を代わりに使う。
+    /// routing.workers[].provider はデータ元サービスを示すことがあるため、名前があるときに
+    /// 同じ provider でも同一ワーカー扱いにしない（例: fable が claude:weekly を代表にする場合）。
+    static func workerMatchesService(_ worker: RoutingWorkerStatus, provider: String?, service: String?) -> Bool {
+        guard let owner = (worker.name ?? worker.provider)?.lowercased() else { return false }
+        if let provider, owner == provider.lowercased() { return true }
+        if let service, owner == service.lowercased() { return true }
+        return false
+    }
+
+    static func windowProvider(for windowID: String) -> String? {
+        let parts = windowID.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty else { return nil }
+        return String(parts[0])
+    }
+
+    /// カードが無い窓 ID のフォールバック。ワーカー自身のサービスでなければ、
+    /// ID のプロバイダー部分を残してどのサービスの窓か分かるようにする。
+    static func fallbackWindowLabelWithProvider(_ windowID: String, base: String, worker: RoutingWorkerStatus) -> String {
+        guard let provider = windowProvider(for: windowID), !provider.isEmpty else { return base }
+        if workerMatchesService(worker, provider: provider, service: nil) { return base }
+        if base.localizedCaseInsensitiveContains(provider) { return base }
+        return "\(provider) \(base)"
+    }
+
+    static func fallbackWindowLabel(for windowID: String) -> String {
+        let key = windowID.split(separator: ":").last.map(String.init) ?? windowID
+        switch key {
+        case "weekly", "week": return String(localized: "週間")
+        case "daily": return String(localized: "日次")
+        case "monthly", "month": return String(localized: "月間")
+        default: break
+        }
+        if key.hasSuffix("h"), let hours = Int(key.dropLast()), hours > 0 {
+            return String(localized: "\(hours)時間")
+        }
+        if key.hasSuffix("d"), let days = Int(key.dropLast()), days > 0 {
+            return String(localized: "\(days)日")
+        }
+        return key
     }
 
     /// 判定がなくても CLI のモード一覧を表示し、変更・解除できる。
@@ -625,6 +695,7 @@ struct RoutingSettingsView: View {
         verdictTimestamp = snapshot?.routing?.at
         hasRoutingStatus = snapshot?.routing != nil
         verdicts = snapshot?.routing?.workers ?? []
+        statusCards = snapshot?.cards ?? []
         usableWindows = (snapshot?.windows ?? []).compactMap { window in
             window.partOf == nil ? window.id : nil
         }

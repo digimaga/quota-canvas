@@ -119,6 +119,8 @@ struct StatusCard: Decodable {
     /// 上限到達でもクレジット残高で使い続けられるサービスのカードなら true。
     /// 無ければ nil（= false）。状態は exhausted のまま、色だけ go 相当にする。
     var creditInUse: Bool?
+    /// 使い切りモード中のサービスのカードなら true。無ければ nil（= false）。
+    var burnMode: Bool?
     var advice: String?
     var resetsAtRaw: String?
     /// 実際に残量データを取得した時刻。再描画では変わらない。
@@ -137,6 +139,7 @@ struct StatusCard: Decodable {
         case statusLabel = "status_label"
         case monitorOnly = "monitor_only"
         case creditInUse = "credit_in_use"
+        case burnMode = "burn_mode"
         case resetsAtRaw = "resets_at"
         case fetchedAtRaw = "fetched_at"
         case staleError = "stale_error"
@@ -159,6 +162,7 @@ struct StatusCard: Decodable {
         statusLabel = try? c.decodeIfPresent(String.self, forKey: .statusLabel)
         monitorOnly = try? c.decodeIfPresent(Bool.self, forKey: .monitorOnly)
         creditInUse = try? c.decodeIfPresent(Bool.self, forKey: .creditInUse)
+        burnMode = try? c.decodeIfPresent(Bool.self, forKey: .burnMode)
         advice = try? c.decodeIfPresent(String.self, forKey: .advice)
         resetsAtRaw = try? c.decodeIfPresent(String.self, forKey: .resetsAtRaw)
         fetchedAtRaw = try? c.decodeIfPresent(String.self, forKey: .fetchedAtRaw)
@@ -181,6 +185,11 @@ struct StatusCard: Decodable {
     /// 残量 %（gauge が used なら使用量 %）
     func displayPercent(gauge: String?) -> Double? {
         (gauge == "used") ? used : remaining
+    }
+
+    /// 使い切りバッジを出すか。監視のみ・クレジット利用中はそちらの表示を優先する。
+    var showsBurnBadge: Bool {
+        burnMode == true && monitorOnly != true && creditInUse != true
     }
 }
 
@@ -306,9 +315,10 @@ struct RoutingWorkerStatus: Decodable, Identifiable {
     var burnUntilRaw: String? // 使い切りモードの期限（有効なときだけ）
     var stale: Bool?
     var windows: [String]?
+    var window: String?
 
     enum CodingKeys: String, CodingKey {
-        case name, provider, verdict, reason, remaining, stale, windows
+        case name, provider, verdict, reason, remaining, stale, windows, window
         case resetsAtRaw = "resets_at"
         case burnUntilRaw = "burn_until"
     }
@@ -324,6 +334,7 @@ struct RoutingWorkerStatus: Decodable, Identifiable {
         burnUntilRaw = try? c.decodeIfPresent(String.self, forKey: .burnUntilRaw)
         stale = try? c.decodeIfPresent(Bool.self, forKey: .stale)
         windows = try? c.decodeIfPresent([String].self, forKey: .windows)
+        window = try? c.decodeIfPresent(String.self, forKey: .window)
     }
 
     var id: String { name ?? "?" }
@@ -479,6 +490,16 @@ enum ISO8601Support {
     }
 }
 
+enum PercentFormat {
+    /// 丸めて Int に収まる有限値だけを % 表記にする。NaN・無限大・Int 範囲外は nil。
+    static func string(_ value: Double) -> String? {
+        guard value.isFinite else { return nil }
+        let rounded = value.rounded()
+        guard let intValue = Int(exactly: rounded) else { return nil }
+        return "\(intValue)%"
+    }
+}
+
 enum AppPaths {
     static var supportDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -513,12 +534,16 @@ enum StatusColor {
     /// 「監視のみ」（振り分けで使わないサービス）の色。赤（超過）・緑（余裕）・紫（順調）・灰（判定待ち）
     /// のどれとも違う、くすんだ鋼青（quota-canvas の render.MONITOR と同じ #6B88A8）。
     static let monitor = Color(red: 107 / 255, green: 136 / 255, blue: 168 / 255)
+    static let burn = Color(red: 21.0 / 255.0, green: 128.0 / 255.0, blue: 61.0 / 255.0)
+    static let burnText = Color(red: 34.0 / 255.0, green: 197.0 / 255.0, blue: 94.0 / 255.0)
 
     /// カードの表示色。監視のみなら状態に関係なく monitor。次に、上限到達でも
-    /// クレジットで使えるカード (credit_in_use) は go 相当の紫。それ以外は status の色。
+    /// クレジットで使えるカード (credit_in_use) は go 相当の紫。使い切りモードは
+    /// 読みやすい緑。それ以外は status の色。
     static func color(for card: StatusCard) -> Color {
         if card.monitorOnly == true { return monitor }
         if card.creditInUse == true { return .purple }
+        if card.showsBurnBadge { return burnText }
         return color(for: card.status)
     }
 
@@ -551,7 +576,13 @@ enum StatusColor {
         }
     }
 
+    /// メニューバーの警告ドット用。監視のみと、使い切りモードで意図的に
+    /// ペース超過になっているカードは警告に数えない。
     static func worstStatus(of cards: [StatusCard]) -> String? {
-        cards.min { rank(for: $0.status) < rank(for: $1.status) }?.status
+        cards.filter { card in
+            if card.monitorOnly == true { return false }
+            if card.burnMode == true && card.status == "over" { return false }
+            return true
+        }.min { rank(for: $0.status) < rank(for: $1.status) }?.status
     }
 }
