@@ -223,6 +223,7 @@
 "status.json を読めない" = "Cannot read status.json";
 "判定できない" = "Cannot judge";
 "使い切り %@ まで" = "Burn until %@";
+"使い切り（解除まで）" = "Burn (until cleared)";
 "使い切り（今日 23:59 まで）" = "Burn (until 23:59 today)";
 "ワーカーの設定" = "Workers";
 "ワーカーごとに判定に使う窓 id を決めます（上から順に判定に並びます）。ワーカーが無ければ、取得できているサービスごとに 1 ワーカーになります。" = "Pick the windows each worker is judged by (top to bottom = the order in the line). With no workers, every fetched provider becomes one worker.";

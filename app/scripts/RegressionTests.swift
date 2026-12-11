@@ -928,6 +928,52 @@ struct RegressionTests {
               && fallbackMenu.map(\.inLayout) == [true, false],
               "a fallback panel places its main_window card in the popover")
 
+        // 使い切り期限: 当日は HH:mm、別日（数日先のリセットを含む）は MM/dd HH:mm。
+        var burnCalendar = Calendar(identifier: .gregorian)
+        burnCalendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
+        let burnNow = burnCalendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 12, minute: 0))!
+        let sameDayBurn = burnCalendar.date(bySettingHour: 15, minute: 8, second: 0, of: burnNow)!
+        check(RoutingSettingsView.formatBurnUntil(sameDayBurn, now: burnNow, timeZone: burnCalendar.timeZone) == "15:08",
+              "same-day burn deadline uses HH:mm")
+        let honoluluTZ = TimeZone(secondsFromGMT: -10 * 3600)!
+        check(RoutingSettingsView.formatBurnUntil(sameDayBurn, now: burnNow, timeZone: honoluluTZ) == "20:08",
+              "changing time zone keeps same-day check and formatted time aligned")
+        let tokyoNight = burnCalendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 23, minute: 0))!
+        let crossDayInTokyo = burnCalendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 1, minute: 0))!
+        check(RoutingSettingsView.formatBurnUntil(crossDayInTokyo, now: tokyoNight, timeZone: burnCalendar.timeZone) == "12/12 01:00"
+              && RoutingSettingsView.formatBurnUntil(crossDayInTokyo, now: tokyoNight, timeZone: honoluluTZ) == "06:00",
+              "time zone boundary toggles between HH:mm and MM/dd HH:mm consistently")
+        var futureComponents = burnCalendar.dateComponents([.year, .month, .day],
+            from: burnCalendar.date(byAdding: .day, value: 6, to: burnNow)!)
+        futureComponents.hour = 16
+        futureComponents.minute = 34
+        let futureBurn = burnCalendar.date(from: futureComponents)!
+        let expectedFutureBurn = String(format: "%02d/%02d 16:34", futureComponents.month!, futureComponents.day!)
+        check(RoutingSettingsView.formatBurnUntil(futureBurn, now: burnNow, timeZone: burnCalendar.timeZone) == expectedFutureBurn,
+              "future burn deadline uses MM/dd HH:mm")
+
+        // routing mode の until: "until_reset" は解除まで保持、ISO 8601 は数日先も日付付きで表示する。
+        let burnModeEntries = try JSONDecoder().decode([RoutingModeEntry].self, from: Data(#"""
+        [{"name":"reset","mode":"burn","until":"until_reset"},
+         {"name":"future","mode":"burn","until":"2026-12-17T16:34:02+09:00"},
+         {"name":"open-ended","mode":"burn","until":null},
+         {"name":"standard","mode":"standard","until":null}]
+        """#.utf8))
+        check(burnModeEntries[0].isBurnUntilReset && burnModeEntries[0].untilDate == nil,
+              "until_reset decodes as a burn mode held until cleared")
+        check(!burnModeEntries[1].isBurnUntilReset && burnModeEntries[1].untilDate != nil,
+              "an ISO burn deadline does not use the until-reset sentinel")
+        check(RoutingSettingsView.burnUntilText(for: burnModeEntries[0]) == "使い切り（解除まで）"
+              && RoutingSettingsView.burnUntilText(for: burnModeEntries[2]) == "使い切り（解除まで）",
+              "until_reset and missing burn deadlines display as held until cleared")
+        let futureBurnNow = ISO8601Support.parse("2026-12-11T16:34:02+09:00")!
+        check(RoutingSettingsView.burnUntilText(for: burnModeEntries[1], now: futureBurnNow,
+                                                timeZone: burnCalendar.timeZone)
+              == "使い切り 12/17 16:34 まで",
+              "a multi-day ISO burn deadline displays its date and time")
+        check(RoutingSettingsView.burnUntilText(for: burnModeEntries[3]) == nil,
+              "non-burn modes have no burn deadline text")
+
         // RoutingModeModel（振り分けタブのモード切り替え）を偽のクライアントで動かす。
         let routingClient = FakeRoutingModeClient()
         var scheduledReloads = 0

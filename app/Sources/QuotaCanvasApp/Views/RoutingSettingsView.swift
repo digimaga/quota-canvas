@@ -325,8 +325,8 @@ struct RoutingSettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(name).font(.callout)
-                            if entry.mode == "burn", let until = entry.untilDate {
-                                Text(String(localized: "使い切り \(Self.hhmm(until)) まで"))
+                            if let burnText = Self.burnUntilText(for: entry) {
+                                Text(burnText)
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -404,8 +404,9 @@ struct RoutingSettingsView: View {
         }
         if let name = worker.name,
            let entry = model.modeEntries.first(where: { $0.name == name && $0.mode == "burn" }),
-           let until = entry.untilDate {
-            return reason + " · " + String(localized: "使い切り \(Self.hhmm(until)) まで")
+           let burnText = Self.burnUntilText(for: entry) {
+            if worker.reason == "burn" { return burnText }
+            return reason + " · " + burnText
         }
         return reason
     }
@@ -806,14 +807,26 @@ struct RoutingSettingsView: View {
 
     // MARK: - time helpers
 
-    private static let hhmmFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX") // 保存/パース用の固定書式
-        f.dateFormat = "HH:mm"
-        return f
-    }()
+    static func formatBurnUntil(_ date: Date, now: Date = Date(),
+                                timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX") // 固定書式
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        formatter.dateFormat = calendar.isDate(date, inSameDayAs: now) ? "HH:mm" : "MM/dd HH:mm"
+        return formatter.string(from: date)
+    }
 
-    private static func hhmm(_ date: Date) -> String { hhmmFormatter.string(from: date) }
+    static func burnUntilText(for entry: RoutingModeEntry, now: Date = Date(),
+                              timeZone: TimeZone = .autoupdatingCurrent) -> String? {
+        guard entry.mode == "burn" else { return nil }
+        guard let until = entry.untilDate else {
+            return String(localized: "使い切り（解除まで）")
+        }
+        return String(localized: "使い切り \(formatBurnUntil(until, now: now, timeZone: timeZone)) まで")
+    }
 }
 
 private extension View {
