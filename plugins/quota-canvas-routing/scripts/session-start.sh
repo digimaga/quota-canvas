@@ -22,5 +22,9 @@ if [ -z "$bin" ] || [ ! -x "$bin" ]; then
   exit 0
 fi
 
-"$bin" routing hook </dev/null 2>/dev/null
+buffer="$(mktemp)" || exit 0
+trap 'rm -f "$buffer"' EXIT
+if "$bin" routing hook </dev/null >"$buffer" 2>/dev/null; then
+  cat "$buffer"
+fi
 exit 0

@@ -1810,12 +1810,15 @@ struct RegressionTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stdinHolderScript.path)
         let bigStdin = Data(repeating: 0x61, count: 8 * 1024 * 1024)
         let stdinStartedAt = Date()
-        let stdinHolderOutput = try await EngineClient(enginePathOverride: stdinHolderScript.path)
-            .run(["ignored"], stdin: bigStdin, timeout: 5)
+        var stdinHolderFailed = false
+        do {
+            _ = try await EngineClient(enginePathOverride: stdinHolderScript.path)
+                .run(["ignored"], stdin: bigStdin, timeout: 5)
+        } catch { stdinHolderFailed = true }
         let stdinElapsed = Date().timeIntervalSince(stdinStartedAt)
         check(stdinElapsed < 20,
               "a large stdin write gives up when only a non-reading grandchild holds the pipe")
-        check(stdinHolderOutput.isEmpty, "giving up the stdin write still completes the run")
+        check(stdinHolderFailed, "giving up an incomplete stdin write fails the run")
 
         // 指摘 3: 子は stdin を一切読まずに終わる（孫なし）。読み口が全部閉じた
         // あとの write は SIGPIPE を出すが、F_SETNOSIGPIPE で EPIPE として受け、
@@ -1827,9 +1830,12 @@ struct RegressionTests {
         exit 0
         """#.utf8).write(to: exitScript)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exitScript.path)
-        _ = try await EngineClient(enginePathOverride: exitScript.path)
-            .run(["ignored"], stdin: bigStdin, timeout: 5)
-        check(true, "stdin writes survive a child that exits without reading (no SIGPIPE death)")
+        var unreadFailed = false
+        do {
+            _ = try await EngineClient(enginePathOverride: exitScript.path)
+                .run(["ignored"], stdin: bigStdin, timeout: 5)
+        } catch { unreadFailed = true }
+        check(unreadFailed, "unread stdin fails without SIGPIPE death")
 
         // 指摘 1: EOF を迎えた読み口は open から外れるだけで閉じられていなかった。
         // 通常終了・エラー終了・stdin あり・読み取り打ち切り・書き込み打ち切りの
@@ -2305,6 +2311,66 @@ struct RegressionTests {
         check(LayoutSettingsView.revertedStash(
             beforeEdit: srSplitStash, confirmedSlots: srOtherCol.slots).isEmpty,
               "a stash is not restored into a different column")
+
+        // 1 回の設定更新では実行先の解決を途中で繰り返さない。
+        let engineA = gcDir.appendingPathComponent("engine-a")
+        let engineB = gcDir.appendingPathComponent("engine-b")
+        let markerB = gcDir.appendingPathComponent("engine-b-called")
+        try Data("#!/bin/sh\nif [ \"$2\" = '--apply-json' ]; then cat >/dev/null; fi\nprintf '{}\\n'\n".utf8).write(to: engineA)
+        try Data("#!/bin/sh\ntouch '\(markerB.path)'\nprintf '{}\\n'\n".utf8).write(to: engineB)
+        for engine in [engineA, engineB] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: engine.path)
+        }
+        var pathResolutions = 0
+        let changingClient = EngineClient(enginePathResolver: {
+            pathResolutions += 1
+            return pathResolutions == 1 ? engineA.path : engineB.path
+        })
+        _ = try await changingClient.updateConfig { $0.paused = true }
+        check(pathResolutions == 1 && !FileManager.default.fileExists(atPath: markerB.path),
+              "a config update uses the same engine for read and write")
+
+        // 子の応答契約と出力上限を一時 CLI で確認する。
+        let emptyRefreshScript = gcDir.appendingPathComponent("empty-refresh")
+        try Data("#!/bin/sh\nprintf '{}\\n'\n".utf8).write(to: emptyRefreshScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: emptyRefreshScript.path)
+        var emptyRefreshFailed = false
+        do { try await EngineClient(enginePathOverride: emptyRefreshScript.path).refresh() }
+        catch { emptyRefreshFailed = true }
+        check(emptyRefreshFailed, "refresh requires the requested field")
+
+        let failedWaitClient = EngineClient(enginePathOverride: "/bin/sh", waitForChild: { pid, status, options in
+            _ = waitpid(pid, status, options)
+            errno = ECHILD
+            return -1
+        })
+        var waitFailed = false
+        do { _ = try await failedWaitClient.run(["-c", "exit 0"]) }
+        catch { waitFailed = true }
+        check(waitFailed, "a waitpid failure cannot become a successful exit")
+
+        var oversizedFailed = false
+        do {
+            _ = try await EngineClient(enginePathOverride: "/usr/bin/python3")
+                .run(["-c", "import sys; sys.stdout.write('x' * (9 * 1024 * 1024))"], timeout: 5)
+        } catch { oversizedFailed = true }
+        check(oversizedFailed, "oversized output fails the run")
+
+        let hookScript = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("plugins/quota-canvas-routing/scripts/session-start.sh")
+        let failedHook = gcDir.appendingPathComponent("failed-hook")
+        try Data("#!/bin/sh\nprintf partial\nexit 1\n".utf8).write(to: failedHook)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: failedHook.path)
+        let hook = Process()
+        hook.executableURL = URL(fileURLWithPath: "/bin/bash")
+        hook.arguments = [hookScript.path]
+        hook.environment = ["QUOTA_CANVAS_BIN": failedHook.path, "PATH": "/usr/bin:/bin"]
+        let hookOutput = Pipe()
+        hook.standardOutput = hookOutput
+        try hook.run()
+        hook.waitUntilExit()
+        check(hook.terminationStatus == 0 && hookOutput.fileHandleForReading.readDataToEndOfFile().isEmpty,
+              "failed session hook discards partial output")
 
         print("Regression checks: \(checks) passed")
     }
