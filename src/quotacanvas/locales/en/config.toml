@@ -53,3 +53,5 @@ hooks_argv_required = "{path}: when hooks.enabled = true, hooks.argv must contai
 hooks_absolute = "{path}: the first element of 'hooks.argv' must be the absolute path of the executable (current: {value!r})"
 
 tolerance_order = "{path}: pacing.end_tolerance must not exceed pacing.early_tolerance"
+
+loss = "Saving would discard keys: {keys}; comment lines: {count}. Use --accept-loss to continue and save a backup."

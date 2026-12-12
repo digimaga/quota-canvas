@@ -26,7 +26,7 @@ from .accounts import ApiAccount, account_identity
 from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
 from .providers._base import public_error
 from .config import (
-    DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, apply_config_changes, brightness_for, config_from_dict,
+    DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, ConfigLossError, _display_config_path, apply_config_changes, brightness_for, config_from_dict,
     config_to_dict, format_toml, load_config, save_config, sleep_for, wants_bedtime,
 )
 from .atomic import atomic_write, private_mode
@@ -1290,13 +1290,15 @@ def _cmd_config_set_json(args) -> int:
     except ConfigError as exc:
         return _fail(str(exc))
     try:
-        save_config(cfg, args.config)
+        save_config(cfg, args.config, accept_loss=args.accept_loss)
+    except ConfigLossError as exc:
+        return _fail_config_loss(exc)
     except ConfigError as exc:
         return _fail(str(exc))
     except OSError as exc:
         return _fail(t("cli.set_json.save_failed", path=args.config or DEFAULT_PATH,
                        detail=exc.strerror or exc))
-    _print_json(config_to_dict(cfg))
+    _print_saved_config(cfg)
     return 0
 
 
@@ -1306,14 +1308,28 @@ def _cmd_config_apply_json(args) -> int:
         data = json.loads(sys.stdin.read(), object_pairs_hook=_unique_config_keys)
         if not isinstance(data, dict) or not isinstance(data.get("original"), dict) or not isinstance(data.get("edited"), dict):
             raise ConfigError("original and edited must be JSON objects")
-        cfg = apply_config_changes(data["original"], data["edited"], args.config)
+        cfg = apply_config_changes(data["original"], data["edited"], args.config, accept_loss=args.accept_loss)
+    except ConfigLossError as exc:
+        return _fail_config_loss(exc)
     except (ValueError, ConfigError) as exc:
         return _fail(str(exc))
     except OSError as exc:
         return _fail(t("cli.set_json.save_failed", path=args.config or DEFAULT_PATH,
                        detail=exc.strerror or exc))
-    _print_json(config_to_dict(cfg))
+    _print_saved_config(cfg)
     return 0
+
+
+def _fail_config_loss(exc: ConfigLossError) -> int:
+    _print_json({"error": str(exc), "code": "config_loss", "lost": exc.lost})
+    return 1
+
+
+def _print_saved_config(cfg: Config) -> None:
+    result = config_to_dict(cfg)
+    if hasattr(cfg, "_backup_path"):
+        result["_backup_path"] = _display_config_path(cfg._backup_path)
+    _print_json(result)
 
 
 def _unique_config_keys(pairs: List[Tuple[str, Any]]) -> dict:
@@ -2255,6 +2271,7 @@ def main(argv=None) -> int:
                               help="read a full config object as JSON from stdin and save it")
     config_flags.add_argument("--apply-json", action="store_true", dest="apply_json",
                               help="merge original/edited JSON into the latest config")
+    p_config.add_argument("--accept-loss", action="store_true", help="accept discarded config data and save a backup")
     _add_config_arg(p_config)
     p_notifications = sub.add_parser("notifications-plan", help="read notification snapshot JSON from stdin")
     _add_config_arg(p_notifications)

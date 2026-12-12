@@ -526,7 +526,10 @@ output is the envelope so callers can judge freshness:
   value; arrays are replaced as a unit. Concurrent edits of the same value are resolved
   by the later save. `--set-json` remains a whole-config replacement. Manual writers that
   do not use this lock are not serialized. Unknown TOML keys retain their existing
-  warning/ignore behavior, and are not promised to survive a save.
+  warning/ignore behavior. If a save would discard unknown keys or comments, it returns
+  `{"error": "...", "code": "config_loss", "lost": {"unknown_keys": [...], "comment_lines": N}}`
+  without writing. Retry either command with `--accept-loss` to atomically save the original
+  as `config.toml.bak` first. The successful JSON includes `_backup_path` with `~` for home.
 - `quota-canvas notifications-plan` — reads `{previous, current, now, notified}` JSON on
   stdin; `previous` is null or the prior status object, `current` is the current status,
   `now` is a Unix timestamp in seconds (or an ISO 8601 timestamp), and `notified` is an
@@ -849,7 +852,7 @@ such as `glm-work = ["glm@work:*"]`.
 | `routing.stale_minutes` | 1 以上（既定 20） | 振り分け: 「古いとみなす（分）」Stepper。fetched_at がこれより古い窓を含むワーカーは stale |
 | `routing.workers` | ワーカー名 → 窓 id 配列（`config --set-json` は `[{"name", "windows"}]` の配列も可、`worker_order` でも順指定可）、空 = サービスごとの既定 | 振り分け: ワーカーエディタ（名前 + 窓 id のカンマ区切り、上下ボタンで並べ替え、「既定に戻す（サービスごと）」で空にする）。名前は `^[A-Za-z0-9._-]{1,40}$` |
 | `routing.models` | モデル名 → `{workers, roles, invoke?, edit?, note?, enabled?}`（TOML と同じ形。`config --json` は `model_order` も返す） | 振り分け: モデル台帳（`routing line` の `models:` 行と review 候補）。`enabled = false`（既定 `true`）のモデルは台帳・review 候補から除外し、`routing check` は判定を見ずに exit 3。`config --set-json` の往復でも保持される |
-| `providers.local` | `{<名前>: {enabled, base_url, capacity, label?, engine, metrics_path?, running_metric?, waiting_metric?, api_key_env?, timeout?, color?}}`（TOML と同じ形。config JSON に載る） | 配置: 主枠の候補に `local:<名前>`（表示名は `label`、無ければ名前）が出る。サブ窓の候補には出ない（窓を持たないカード 1 枚のため）。編集 UI は持たない。ローカル LLM サーバー（OpenAI 互換、Prometheus `/metrics`）の並列枠。`local:<名前>` の窓 id で routing.workers に結べる。アプリの設定ドキュメントは未知のキーを保持するので `config --set-json` で消えない |
+| `providers.local` | `{<名前>: {enabled, base_url, capacity, label?, engine, metrics_path?, running_metric?, waiting_metric?, api_key_env?, timeout?, color?}}`（TOML と同じ形。config JSON に載る） | 配置: 主枠の候補に `local:<名前>`（表示名は `label`、無ければ名前）が出る。サブ窓の候補には出ない（窓を持たないカード 1 枚のため）。編集 UI は持たない。ローカル LLM サーバー（OpenAI 互換、Prometheus `/metrics`）の並列枠。`local:<名前>` の窓 id で routing.workers に結べる。未知のキーが保存時に消える場合は `config_loss` で警告し、了承時は元ファイルを控えに残す |
 
 Strings the engine returns or draws — `advice`, `status_label`, `label`, `error`
 (in status.json and CLI `{"error"}`), panel text — are in the language chosen by

@@ -282,7 +282,7 @@ struct ServiceSettingsView: View {
         do {
             return (try await save(), nil)
         } catch {
-            if error is EngineSourceChanged { return (nil, error) }
+            if error is EngineSourceChanged || error is ConfigSaveCancelled { return (nil, error) }
             return (await reload(), error)
         }
     }

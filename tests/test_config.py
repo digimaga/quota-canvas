@@ -971,7 +971,7 @@ def test_save_config_writes_loadable_toml(tmp_path):
 
 def test_save_config_atomic_replace(tmp_path):
     target = tmp_path / "config.toml"
-    target.write_text("# old\n", encoding="utf-8")
+    target.write_text("[display]\npaused = false\n", encoding="utf-8")
     cfg = load_config(tmp_path / "none.toml")
     cfg.display.paused = True
     save_config(cfg, target)
@@ -1688,3 +1688,154 @@ def test_syntax_error_shows_home_relative_file_and_end_position(tmp_path, monkey
     assert str(tmp_path) not in message
     assert 'line 1' in message and 'column 22' in message
     assert 'private_marker' not in message
+
+
+def test_config_loss_requires_acceptance_and_preserves_backup(tmp_path):
+    from quotacanvas.config import ConfigLossError
+
+    target = tmp_path / "config.toml"
+    original = '[display]\nbrightness = 42 # note\nfuture_option = "# literal"\n'
+    target.write_text(original, encoding="utf-8")
+    target.chmod(0o600)
+    cfg = load_config(target)
+    with pytest.raises(ConfigLossError) as error:
+        save_config(cfg, target)
+    assert error.value.lost == {"unknown_keys": ["display.future_option"], "comment_lines": 1}
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_suffix(".toml.bak").exists()
+    save_config(cfg, target, accept_loss=True)
+    backup = target.with_suffix(".toml.bak")
+    assert backup.read_text(encoding="utf-8") == original
+    assert backup.stat().st_mode & 0o777 == 0o600
+
+
+def test_config_loss_comments_and_unknown_tables():
+    from quotacanvas.config_loss import detect_config_loss
+
+    source = '''# heading
+[display]
+separator = "#" # trailing
+[future]
+value = "secret example"
+'''
+    loss = detect_config_loss(source, '[display]\nseparator = "#"\n')
+    assert loss == {"unknown_keys": ["future"], "comment_lines": 2}
+    assert detect_config_loss('[display]\nseparator = "#"\n', '[display]\nseparator = "#"\n') == {
+        "unknown_keys": [], "comment_lines": 0}
+
+
+def test_config_loss_backup_failure_keeps_original(tmp_path, monkeypatch):
+    from quotacanvas import config
+    target = tmp_path / "config.toml"
+    original = '# custom\n[display]\nbrightness = 42\n'
+    target.write_text(original, encoding="utf-8")
+    cfg = load_config(target)
+    def fail(*args, **kwargs):
+        raise OSError("backup failed")
+    monkeypatch.setattr(config, "atomic_write", fail)
+    with pytest.raises(OSError, match="backup failed"):
+        save_config(cfg, target, accept_loss=True)
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_config_loss_ignores_unknown_keys_inside_intentionally_deleted_table(tmp_path):
+    from quotacanvas.config import apply_config_changes, config_to_dict
+    target = tmp_path / "config.toml"
+    target.write_text('[display.night]\nbrightness = 30\nfuture_option = true\n', encoding="utf-8")
+    original = config_to_dict(load_config(target))
+    import copy
+    edited = copy.deepcopy(original)
+    del edited["display"]["night"]
+    apply_config_changes(original, edited, target)
+    assert not target.with_suffix(".toml.bak").exists()
+
+
+def test_config_loss_free_repeated_save_has_no_backup(tmp_path):
+    target = tmp_path / "config.toml"
+    cfg = load_config(tmp_path / "missing.toml")
+    save_config(cfg, target)
+    save_config(cfg, target)
+    assert not target.with_suffix(".toml.bak").exists()
+
+
+def test_config_loss_comment_scanner_ignores_multiline_string_hashes():
+    from quotacanvas.config_loss import detect_config_loss
+    source = 'value = """first\n# inside\nlast""" # outside\n'
+    rewritten = 'value = """first\n# inside\nlast"""\n'
+    assert detect_config_loss(source, rewritten) == {"unknown_keys": [], "comment_lines": 1}
+
+
+def test_config_loss_ignores_generated_comments_in_baseline():
+    from quotacanvas.config_loss import detect_config_loss
+    original = '# generated\n[display]\nbrightness = 40\n'
+    assert detect_config_loss(original, original)["comment_lines"] == 0
+
+
+def test_config_fsync_order_for_primary_and_backup(tmp_path, monkeypatch):
+    import os
+    import stat
+    from quotacanvas import config
+    target = tmp_path / "config.toml"
+    target.write_text('# custom\n[display]\nbrightness = 42\n', encoding="utf-8")
+    cfg = load_config(target)
+    events = []
+    real_fsync, real_replace = os.fsync, os.replace
+    def record_fsync(fd):
+        events.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+        return real_fsync(fd)
+    def record_replace(source, destination):
+        events.append("replace:" + Path(destination).name)
+        return real_replace(source, destination)
+    monkeypatch.setattr(config.os, "fsync", record_fsync)
+    monkeypatch.setattr(config.os, "replace", record_replace)
+    save_config(cfg, target, accept_loss=True)
+    assert events == ["file", "replace:config.toml.bak", "directory",
+                      "file", "replace:config.toml", "directory"]
+
+
+def test_config_file_fsync_failure_does_not_replace(tmp_path, monkeypatch):
+    from quotacanvas import config
+    target = tmp_path / "config.toml"
+    original = '[display]\nbrightness = 42\n'
+    target.write_text(original, encoding="utf-8")
+    cfg = load_config(target)
+    def fail(_fd):
+        raise OSError("fsync failure")
+    monkeypatch.setattr(config.os, "fsync", fail)
+    with pytest.raises(OSError, match="fsync failure"):
+        save_config(cfg, target)
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_config_directory_fsync_failure_keeps_success(tmp_path, monkeypatch):
+    import os
+    import stat
+    from quotacanvas import config
+    target = tmp_path / "config.toml"
+    cfg = load_config(target)
+    real_fsync = os.fsync
+    calls = []
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            calls.append("directory")
+            raise OSError("directory fsync unavailable")
+        return real_fsync(fd)
+    monkeypatch.setattr(config.os, "fsync", fail_directory)
+    save_config(cfg, target)
+    assert target.exists()
+    assert calls == ["directory"]
+
+
+def test_config_backup_fsync_failure_preserves_original(tmp_path, monkeypatch):
+    from quotacanvas import config
+    target = tmp_path / "config.toml"
+    original = '# custom\n[display]\nbrightness = 42\n'
+    target.write_text(original, encoding="utf-8")
+    cfg = load_config(target)
+    def fail(_fd):
+        raise OSError("backup fsync failure")
+    monkeypatch.setattr(config.os, "fsync", fail)
+    with pytest.raises(OSError, match="backup fsync failure"):
+        save_config(cfg, target, accept_loss=True)
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_suffix(".toml.bak").exists()

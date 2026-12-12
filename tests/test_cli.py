@@ -1104,3 +1104,33 @@ def test_once_glob_off_reaches_recommendation_and_display(monkeypatch, tmp_path)
     assert rc == 0
     assert calls['recommendation'] is None
     assert 'codex' in calls['kwargs']['monitor_only']
+
+
+def test_config_loss_json_requires_acceptance(monkeypatch, capsys, tmp_path):
+    target = tmp_path / "config.toml"
+    original = '[display]\nbrightness = 42\nfuture_option = true # note\n'
+    target.write_text(original, encoding="utf-8")
+    args = ["--config", str(target), "config", "--set-json"]
+    rc, out = _run(monkeypatch, capsys, args, stdin="{}")
+    reply = json.loads(out)
+    assert rc != 0 and reply["code"] == "config_loss"
+    assert reply["lost"] == {"unknown_keys": ["display.future_option"], "comment_lines": 1}
+    assert target.read_text(encoding="utf-8") == original
+    rc, out = _run(monkeypatch, capsys, args + ["--accept-loss"], stdin="{}")
+    assert rc == 0 and json.loads(out)["_backup_path"].endswith("config.toml.bak")
+    assert target.with_suffix(".toml.bak").read_text(encoding="utf-8") == original
+
+
+def test_config_apply_json_loss_and_backup(monkeypatch, capsys, tmp_path):
+    target = tmp_path / "config.toml"
+    original = '[display]\nbrightness = 42\nfuture_option = true\n'
+    target.write_text(original, encoding="utf-8")
+    args = ["--config", str(target), "config", "--apply-json"]
+    payload = json.dumps({"original": {"display": {"brightness": 42}},
+                          "edited": {"display": {"brightness": 50}}})
+    rc, out = _run(monkeypatch, capsys, args, stdin=payload)
+    assert rc != 0 and json.loads(out)["code"] == "config_loss"
+    assert target.read_text(encoding="utf-8") == original
+    rc, out = _run(monkeypatch, capsys, args + ["--accept-loss"], stdin=payload)
+    assert rc == 0 and json.loads(out)["display"]["brightness"] == 50
+    assert target.with_suffix(".toml.bak").read_text(encoding="utf-8") == original

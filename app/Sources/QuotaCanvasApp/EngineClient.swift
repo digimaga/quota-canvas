@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import AppKit
 
 /// 1 回の子プロセス実行の共有状態。期限タイマー・waitpid・pipe 読み取りが
 /// 別スレッドで往復するので NSLock で守る。
@@ -51,6 +52,10 @@ actor ConfigSaveLock {
     func release() {
         if waiters.isEmpty { locked = false } else { waiters.removeFirst().resume() }
     }
+}
+
+struct ConfigSaveCancelled: LocalizedError {
+    var errorDescription: String? { String(localized: "設定の保存を取り消しました。") }
 }
 
 struct EngineSourceChanged: LocalizedError {
@@ -536,7 +541,7 @@ final class EngineClient: @unchecked Sendable {
 
     private static func engineError(stdout: Data, stderr: Data, status: Int32) -> EngineError {
         if let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: stdout), !envelope.error.isEmpty {
-            return EngineError(message: envelope.error)
+            return EngineError(message: envelope.error, lost: envelope.code == "config_loss" ? envelope.lost : nil)
         }
         let errText = String(data: stderr, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -590,7 +595,25 @@ final class EngineClient: @unchecked Sendable {
         guard let source = original.engineSource, source == currentPath,
               path == nil || path == source else { throw EngineSourceChanged() }
         let input = try JSONSerialization.data(withJSONObject: ["original": original.object, "edited": edited.object])
-        return try ConfigDocument(data: await run(["config", "--apply-json"], stdin: input, path: source), engineSource: source)
+        let data = try await retryConfigLoss(confirm: Self.confirmConfigLoss) { accepted in
+            guard self.resolvedEnginePath() == source else { throw EngineSourceChanged() }
+            var args = ["config", "--apply-json"]
+            if accepted { args.append("--accept-loss") }
+            return try await self.run(args, stdin: input, path: source)
+        }
+        var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+        object.removeValue(forKey: "_backup_path")
+        return try ConfigDocument(data: JSONSerialization.data(withJSONObject: object), engineSource: source)
+    }
+
+    @MainActor private static func confirmConfigLoss(_ loss: ConfigLoss) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "設定の保存で情報が失われます")
+        let keys = loss.unknown_keys.isEmpty ? String(localized: "なし") : loss.unknown_keys.joined(separator: "\n")
+        alert.informativeText = String(localized: "失われる設定項目:\n\(keys)\nコメント: \(loss.comment_lines) 行\n続けると元のファイルを config.toml.bak に残します。")
+        alert.addButton(withTitle: String(localized: "続ける"))
+        alert.addButton(withTitle: String(localized: "キャンセル"))
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func resolvedEnginePath() -> String {
@@ -708,3 +731,13 @@ final class EngineClient: @unchecked Sendable {
 extension EngineClient: RoutingModeClient {}
 
 private extension JSONDecoder {}
+
+func retryConfigLoss<T>(confirm: @MainActor (ConfigLoss) -> Bool,
+                        save: (Bool) async throws -> T) async throws -> T {
+    do { return try await save(false) }
+    catch let error as EngineError {
+        guard let loss = error.lost else { throw error }
+        guard await confirm(loss) else { throw ConfigSaveCancelled() }
+        return try await save(true)
+    }
+}
