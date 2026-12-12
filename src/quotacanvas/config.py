@@ -1059,8 +1059,11 @@ def _int_in(value: Any, key: str, path: Path, lo: int, hi: Optional[int] = None)
 
 
 def _float_in(value: Any, key: str, path: Path, lo: float, hi: Optional[float] = None) -> float:
-    bad = isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < lo \
-        or (hi is not None and value > hi)
+    try:
+        bad = isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < lo \
+            or (hi is not None and value > hi)
+    except OverflowError:
+        bad = True
     if bad:
         raise ConfigError(t("config.float_required", path=path, name=key,
                             range=_range_txt(lo, hi), value=value))

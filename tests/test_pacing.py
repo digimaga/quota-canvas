@@ -492,3 +492,26 @@ def test_pace_line_correction_not_applied_below_seven_days():
     assert pace.rate_per_day == pytest.approx(0.5 * (50.0 / (66 / 24)))
     assert pace.status is PaceStatus.SPARE
     assert pace.exhausts_at is None
+
+
+def test_tiny_burst_rate_cannot_overflow_datetime():
+    from quotacanvas.pacing import _burst_fields
+    burst, exhausted = _burst_fields(1e-300, None, 1.0, NOW, RESET)
+    assert burst == 1e-300
+    assert exhausted is None
+
+
+def test_burst_at_reset_is_not_before_reset():
+    from quotacanvas.pacing import _burst_fields
+    burst, exhausted = _burst_fields(20.0, None, 0.0, NOW, RESET)
+    assert burst == 20.0
+    assert exhausted is None
+
+
+def test_sleep_prediction_near_maximum_datetime():
+    from datetime import time
+    now = datetime(9999, 12, 31, 12, tzinfo=UTC)
+    reset = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+    window = Window('codex', 'short', 'Short', 80.0, reset, timedelta(days=1))
+    pace = compute_pace(window, [], now, tz=UTC, sleep=(time(0), time(6)))
+    assert pace.exhausts_at is None or now <= pace.exhausts_at < reset

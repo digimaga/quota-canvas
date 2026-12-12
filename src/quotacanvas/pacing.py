@@ -41,14 +41,19 @@ def _sleep_bands(a: datetime, b: datetime, sleep: Sleep, tz) -> List[Tuple[datet
     a, b = a.astimezone(timezone.utc), b.astimezone(timezone.utc)
     loc_a, loc_b = a.astimezone(zone), b.astimezone(zone)
     bands: List[Tuple[datetime, datetime]] = []
-    day = loc_a.date() - _DAY
+    day = loc_a.date() - _DAY if loc_a.date() > datetime.min.date() else loc_a.date()
     while day <= loc_b.date():
         begin = datetime.combine(day, band_start, tzinfo=zone).astimezone(timezone.utc)
-        finish = datetime.combine(day + (_DAY if band_start > band_end else timedelta(0)),
-                                  band_end, tzinfo=zone).astimezone(timezone.utc)
+        if day == datetime.max.date() and band_start > band_end:
+            finish = b
+        else:
+            finish = datetime.combine(day + (_DAY if band_start > band_end else timedelta(0)),
+                                      band_end, tzinfo=zone).astimezone(timezone.utc)
         lo, hi = max(a, begin), min(b, finish)
         if lo < hi:
             bands.append((lo, hi))
+        if day == loc_b.date():
+            break
         day += _DAY
     return bands
 
@@ -74,7 +79,8 @@ def _advance_active(at: datetime, days: float, sleep: Optional[Sleep], tz) -> da
     remaining = timedelta(days=max(days, 0.0))
     cur = at.astimezone(timezone.utc)
     while remaining > timedelta(0):
-        horizon = cur + remaining + 2 * _DAY
+        ceiling = datetime.max.replace(tzinfo=timezone.utc)
+        horizon = cur + min(remaining + 2 * _DAY, ceiling - cur)
         for s, e in _sleep_bands(cur, horizon, sleep, zone):
             lead = max(timedelta(0), s - cur)
             if lead >= remaining:
@@ -243,7 +249,7 @@ def _daily_used(
 
 def _burst_fields(
     burst_rate: Optional[float], baseline: Optional[float],
-    used: float, now: datetime, resets: datetime, advance=None
+    used: float, now: datetime, resets: datetime, advance=None, available_days=None
 ) -> Tuple[Optional[float], Optional[datetime]]:
     """F2 の 1.5 倍条件を適用し (加速後の) burst と尽きる時刻を返す。
 
@@ -256,7 +262,8 @@ def _burst_fields(
             and burst_rate < 1.5 * baseline:
         burst_rate = None
     exhausts_at = None
-    if burst_rate is not None and used < 100:
+    limit = _as_days(resets - now) if available_days is None else available_days
+    if burst_rate is not None and burst_rate > 0 and used < 100 and burst_rate * limit > 100.0 - used:
         days = (100.0 - used) / burst_rate
         reached = now + timedelta(days=days) if advance is None else advance(days)
         if reached < resets:
@@ -352,7 +359,7 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
         # 「不明」ではなく枠が開いている状態として FRESH を返す。
         # FRESH 判定の 3% も起きている時間どうしで比べる。
         burst_rate, burst_exhausts_at = _burst_fields(
-            burst_raw, rate_win, used, now, resets, advance)
+            burst_raw, rate_win, used, now, resets, advance, t_days)
         return Pace(
             window=window, status=PaceStatus.FRESH,
             elapsed_fraction=fraction, ideal_used_percent=ideal,
@@ -379,7 +386,7 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
     projected = used + rate * t_days if rate is not None else used
 
     exhausts_at = None
-    if (rate is not None and rate > 0 and used < 100
+    if (rate is not None and rate > 0 and used < 100 and rate * t_days > 100.0 - used
             and not suppress_exhausts_at):
         reached = advance((100.0 - used) / rate)
         if reached < resets:
@@ -389,7 +396,7 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
     # status の判定は変えず、加速のまま続けたときに 100% に届く時刻を
     # 併せて出す (リセット前のみ)。
     burst_rate, burst_exhausts_at = _burst_fields(
-        burst_raw, rate, used, now, resets, advance)
+        burst_raw, rate, used, now, resets, advance, t_days)
 
     sustainable = (100.0 - used) / t_days if t_days > 0 else None
     adjust = None
@@ -421,7 +428,7 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
             # used+1% の見込みにも本体と同じペース線補正を掛ける
             rate_hi, suppress_hi = _pace_line_correction(
                 used_hi, ideal, tolerance / 2, rate_hi, rate_win_hi, t_days)
-        if rate_hi > 0 and not suppress_hi:
+        if rate_hi > 0 and rate_hi * t_days > 100.0 - used_hi and not suppress_hi:
             reached = advance((100.0 - used_hi) / rate_hi)
             if reached < resets:
                 cautious_exhausts_at = reached

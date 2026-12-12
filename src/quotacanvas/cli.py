@@ -1209,7 +1209,7 @@ def _cmd_notifications_plan(args) -> int:
                 settings = None
         _print_json({"candidates": plan(previous, data["current"], now, set(keys), settings)})
         return 0
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         return _fail(str(exc))
 
 def _read_secret(prompt: str) -> str:
