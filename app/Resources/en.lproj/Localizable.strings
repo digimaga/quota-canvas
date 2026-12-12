@@ -343,3 +343,11 @@
 "設定の保存結果を確認できません。表示中の値は未確認です。" = "The save result could not be confirmed. The displayed values are unconfirmed.";
 "設定を再確認" = "Check settings again";
 "停止状態が変更されたため、最新の設定を表示しました。もう一度操作してください。" = "The pause state changed. The latest setting is displayed; please try again.";
+
+/* MARK: AppEngineAgent */
+"コマンド出力を保存できません。" = "Could not save command output.";
+"launchctl が時間切れになり、停止できませんでした。" = "The launchctl command timed out and could not be stopped.";
+"launchctl の実行が時間切れになりました。" = "The launchctl command timed out.";
+"以前の定義が見つからないため復旧できません: %@" = "Cannot restore the previous definition because it is missing: %@";
+"%@ コマンドが実行中の可能性があるため、復旧を見送りました。" = "%@ Restoration was skipped because the command may still be running.";
+"%@ 復旧にも失敗しました: %@" = "%@ Restoration also failed: %@";

@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import Darwin
+import os.log
 
 /// Manages only the app-specific LaunchAgents, never the repository agents.
 final class AppEngineAgent: ObservableObject {
@@ -17,15 +18,21 @@ final class AppEngineAgent: ObservableObject {
     private let logDir: URL
     private let runner: (([String]) throws -> (Int32, String))?
     private let writer: (Data, URL) throws -> Void
+    private let reportMissing: (String) -> Void
 
     init(agentsDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents"),
          logDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/quota-canvas"),
          runner: (([String]) throws -> (Int32, String))? = nil,
-         writer: @escaping (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
+         writer: @escaping (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) },
+         reportMissing: @escaping (String) -> Void = { label in
+             os_log("%{public}@", log: .default, type: .error,
+                    String(localized: "以前の定義が見つからないため復旧できません: \(label)"))
+         }) {
         self.agentsDir = agentsDir
         self.logDir = logDir
         self.runner = runner
         self.writer = writer
+        self.reportMissing = reportMissing
     }
     private func plist(_ label: String) -> URL { agentsDir.appendingPathComponent("\(label).plist") }
     private var domain: String { "gui/\(getuid())" }
@@ -41,7 +48,7 @@ final class AppEngineAgent: ObservableObject {
         process.arguments = arguments
         // A file avoids a full pipe blocking the child before it exits.
         let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        guard FileManager.default.createFile(atPath: output.path, contents: nil) else { throw AgentError("Cannot create command output") }
+        guard FileManager.default.createFile(atPath: output.path, contents: nil) else { throw AgentError(String(localized: "コマンド出力を保存できません。"), kind: .outputUnavailable) }
         defer { try? FileManager.default.removeItem(at: output) }
         let handle = try FileHandle(forWritingTo: output)
         defer { try? handle.close() }
@@ -53,9 +60,9 @@ final class AppEngineAgent: ObservableObject {
         if finished.wait(timeout: .now() + timeout) == .timedOut {
             kill(process.processIdentifier, SIGKILL)
             if finished.wait(timeout: .now() + 2) == .timedOut {
-                throw AgentError("launchctl timed out and could not be stopped", uncertain: true)
+                throw AgentError(String(localized: "launchctl が時間切れになり、停止できませんでした。"), kind: .timeoutUnstoppable, uncertain: true)
             }
-            throw AgentError("launchctl timed out", uncertain: true)
+            throw AgentError(String(localized: "launchctl の実行が時間切れになりました。"), kind: .timeout, uncertain: true)
         }
         let data = try Data(contentsOf: output)
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
@@ -143,15 +150,20 @@ final class AppEngineAgent: ObservableObject {
     }
     /// Save both definitions and registrations before changing either one.
     func install(screen: Bool, bundle: String) throws {
+        let label = screen ? labels[0] : labels[1]
         let snapshots = try labels.map { label -> (String, Data?, Bool) in
             let path = plist(label)
             let data = FileManager.default.fileExists(atPath: path.path) ? try Data(contentsOf: path) : nil
             let running = try launchctl(["print", "\(domain)/\(label)"]).0 == 0
-            if running && data == nil { throw AgentError("Previous agent definition is missing: \(label)") }
+            if running && data == nil {
+                guard label == (screen ? labels[0] : labels[1]) else {
+                    throw AgentError(String(localized: "以前の定義が見つからないため復旧できません: \(label)"), kind: .missingDefinition)
+                }
+                reportMissing(label)
+            }
             return (label, data, running)
         }
         do {
-            let label = screen ? labels[0] : labels[1]
             let other = screen ? labels[1] : labels[0]
             try remove(other)
             try FileManager.default.createDirectory(at: agentsDir, withIntermediateDirectories: true)
@@ -177,21 +189,26 @@ final class AppEngineAgent: ObservableObject {
         } catch {
             let original = error.localizedDescription
             if let failure = error as? AgentError, failure.uncertain {
-                throw AgentError("\(original); restoration skipped because the command may still be running")
+                throw AgentError(String(localized: "\(original) コマンドが実行中の可能性があるため、復旧を見送りました。"), kind: .restorationSkipped)
             }
             do {
                 // Never restore an old registration while a replacement may still run.
                 for label in labels { try remove(label) }
+                var missing: String?
                 for (label, data, running) in snapshots {
                     if let data { try data.write(to: plist(label), options: .atomic) }
                     if running {
-                        guard data != nil else { throw AgentError("Previous agent definition is missing: \(label)") }
+                        guard data != nil else { missing = label; continue }
                         let result = try launchctl(["bootstrap", domain, plist(label).path])
                         guard result.0 == 0 else { throw AgentError(result.1) }
                     }
                 }
+                if let missing {
+                    throw AgentError(String(localized: "以前の定義が見つからないため復旧できません: \(missing)"), kind: .missingDefinition)
+                }
             } catch {
-                throw AgentError("\(original); restoration failed: \(error.localizedDescription)")
+                let detail = error.localizedDescription
+                throw AgentError(String(localized: "\(original) 復旧にも失敗しました: \(detail)"), kind: .restorationFailed)
             }
             throw AgentError(original)
         }
@@ -199,9 +216,13 @@ final class AppEngineAgent: ObservableObject {
 
 }
 
-private struct AgentError: LocalizedError {
+struct AgentError: LocalizedError {
+    enum Kind { case commandFailed, outputUnavailable, timeout, timeoutUnstoppable, missingDefinition, restorationSkipped, restorationFailed }
     let message: String
+    let kind: Kind
     let uncertain: Bool
-    init(_ message: String, uncertain: Bool = false) { self.message = message; self.uncertain = uncertain }
+    init(_ message: String, kind: Kind = .commandFailed, uncertain: Bool = false) {
+        self.message = message; self.kind = kind; self.uncertain = uncertain
+    }
     var errorDescription: String? { message }
 }
