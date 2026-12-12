@@ -7,6 +7,7 @@ from pathlib import Path
 from . import detect_cache
 from .accounts import account_identity
 from .atomic import atomic_write, private_mode
+from .i18n import t
 from .platform_support.config_lock import file_lock
 
 log = logging.getLogger('quotacanvas')
@@ -76,3 +77,24 @@ def prune_caches(cfg, lastgood_path):
             prune(path, configured)
         except (OSError, ValueError) as exc:
             log.warning('Cache pruning failed for %s: %s', path.name, exc)
+
+
+class CachePruner:
+    """Prune only after the same successfully loaded file survives another cycle."""
+
+    def __init__(self):
+        self.pending = None
+
+    def schedule(self, cfg):
+        self.pending = cfg._state
+
+    def run_if_stable(self, cfg, lastgood_path):
+        state = self.pending
+        self.pending = None
+        if state is None or state != cfg._state or cfg.is_stale():
+            return False
+        if state[1] == 0:
+            log.warning('%s', t('cli.cache_pruning_empty_config'))
+            return False
+        prune_caches(cfg, lastgood_path)
+        return True
