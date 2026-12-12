@@ -339,16 +339,22 @@ test("release has a timeout", async () => withFixture(async (f) => {
   } finally { AbortSignal.timeout = oldTimeout; }
 }));
 
-test("successful heartbeat renews the lease through its original TTL", async () => withFixture(async (f) => {
-  f.setHandler(async (path: string) => {
-    if (path === "/gate/acquire") return Response.json({ lease_id: "lease", ttl: 0.15 });
-    return Response.json({ capacity: 1, in_use: 1, waiting: [] });
+test("successful heartbeat renews the lease through its original TTL", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
+  await withFixture(async (f) => {
+    f.setHandler(async (path: string) => {
+      if (path === "/gate/acquire") return Response.json({ lease_id: "lease", ttl: 0.15 });
+      return Response.json({ capacity: 1, in_use: 1, waiting: [] });
+    });
+    await f.handlers.before_provider_request({}, f.ctx);
+    for (let i = 0; i < 5; i++) {
+      t.mock.timers.tick(50);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(f.aborted, 0);
+    assert.ok(f.calls.filter((p: string) => p === "/gate/heartbeat").length >= 3);
   });
-  await f.handlers.before_provider_request({}, f.ctx);
-  await pause(230);
-  assert.equal(f.aborted, 0);
-  assert.ok(f.calls.filter((p: string) => p === "/gate/heartbeat").length >= 2);
-}));
+});
 
 test("fail-open warns on a lost lease and retries only at next request", async () => withFixture(async (f) => {
   process.env.PI_DS_GATE_FAIL_OPEN = "1";

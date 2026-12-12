@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -325,11 +327,21 @@ def _render_noparts(gauge):
 
 
 @pytest.mark.parametrize("gauge", ["remaining", "used"])
-def test_cards_without_parts_render_unchanged_pixels(gauge, _fixed_font):
+def test_cards_without_parts_render_unchanged_pixels(gauge, _fixed_font, monkeypatch):
     """parts を持たないカードの描画は導入前と同じピクセルになる。"""
     ref = REF_DIR / ("reference_noparts_%s.png" % gauge)
     assert ref.exists(), "基準画像が無い: .venv/bin/python tests/test_render_parts.py で作る"
-    assert _render_noparts(gauge).tobytes() == Image.open(ref).tobytes()
+    old_tz = os.environ.get("TZ")
+    try:
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        time.tzset()
+        assert _render_noparts(gauge).tobytes() == Image.open(ref).tobytes()
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        time.tzset()
 
 
 # --------------------------------------- review: メイン候補 / parts の絞り込み

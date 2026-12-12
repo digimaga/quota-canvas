@@ -145,3 +145,21 @@ test("nonzero exit and oversized output continue as unknown", async () => withFi
   writeFileSync(f.bin, "#!/bin/sh\nhead -c 70000 /dev/zero\n"); await f.run();
   assert.equal(f.aborted, 0); assert.equal(f.warnings.length, 1);
 }));
+
+test("synchronous process creation errors become unknown", async () => withFixture(async (f) => {
+  delete process.env.PI_QUOTA_WORKERS;
+  const configDir = join(f.dir, ".config/orca-agent-gate"); mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, "config.json"), JSON.stringify({ pi_providers: { provider: "bad\0worker" } }));
+  await f.run();
+  assert.equal(f.aborted, 0);
+  assert.match(f.warnings[0], /unknown/);
+}));
+
+test("timeout kills a process that ignores SIGTERM", async () => withFixture(async (f) => {
+  const pidFile = join(f.dir, "pid");
+  writeFileSync(f.bin, `#!/bin/sh\ntrap '' TERM\necho $$ > '${pidFile}'\nwhile :; do :; done\n`);
+  await f.run();
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.match(f.warnings[0], /unknown/);
+}));
