@@ -204,7 +204,7 @@ def _http_get_text(url: str, headers: Dict[str, str], timeout: float) -> str:
         try:
             body = _base.read_body(response, MAX_METRICS_BYTES,
                                    time.monotonic() + timeout, timeout,
-                                   check_length=False)
+                                   check_length=False, read_once_without_read1=True)
         except _base.ResponseTooLarge as exc:
             raise MetricsError(INVALID_METRICS) from exc
     return body.decode("utf-8")
