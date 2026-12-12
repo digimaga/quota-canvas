@@ -442,12 +442,20 @@ struct RoutingModeEntry: Decodable {
 
 // MARK: - error envelope ({"error": "..."})
 
+struct ConfigLoss: Decodable {
+    let unknown_keys: [String]
+    let comment_lines: Int
+}
+
 struct ErrorEnvelope: Decodable {
     var error: String
+    var code: String?
+    var lost: ConfigLoss?
 }
 
 struct EngineError: LocalizedError {
     let message: String
+    var lost: ConfigLoss? = nil
     var errorDescription: String? { message }
 }
 

@@ -31,6 +31,8 @@ from .i18n import LANGUAGE_CHOICES, t as _translate
 from .notifications import NOTIFICATION_KINDS
 from .platform_support.paths import config_path
 from .platform_support.config_lock import config_lock
+from .atomic import atomic_write, private_mode
+from .config_loss import detect_config_loss, removed_paths
 
 log = logging.getLogger("quotacanvas")
 
@@ -101,6 +103,13 @@ class ConfigError(Exception):
         super().__init__(*args)
         self.path = path
         self.state = state
+
+
+class ConfigLossError(ConfigError):
+    def __init__(self, lost: dict) -> None:
+        self.lost = lost
+        super().__init__(t("config.loss", keys=", ".join(lost["unknown_keys"]),
+                                    count=lost["comment_lines"]))
 
 
 # --------------------------------------------------------------- dataclasses
@@ -1694,12 +1703,28 @@ def config_from_dict(data: Any, source: str = JSON_SOURCE) -> Config:
     return _build(data, Path(source))
 
 
-def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None) -> Path:
+def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accept_loss: bool = False, removed: Optional[List[str]] = None) -> Path:
     """format_toml の内容を設定ファイルに原子的に書き込む（一時ファイル → rename）。
 
     書き込んだパスを返す。
     """
     target = Path(path).expanduser() if path is not None else DEFAULT_PATH
+    try:
+        original = target.read_bytes()
+    except FileNotFoundError:
+        original = None
+    if original is not None:
+        baseline = load_config(target)
+        lost = detect_config_loss(original.decode("utf-8"), format_toml(baseline), format_toml(cfg))
+        lost["unknown_keys"] = [key for key in lost["unknown_keys"]
+                                if not any(key == item or key.startswith(item + ".") or
+                                           key.startswith(item + "[") for item in (removed or []))]
+        if lost["unknown_keys"] or lost["comment_lines"]:
+            if not accept_loss:
+                raise ConfigLossError(lost)
+            backup = target.with_name(target.name + ".bak")
+            atomic_write(backup, lambda handle: handle.write(original), mode=private_mode(target))
+            cfg._backup_path = backup
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
     try:
@@ -1716,11 +1741,11 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None) -> Path:
     return target
 
 
-def save_config(cfg: Config, path: Optional[PathLike] = None) -> Path:
+def save_config(cfg: Config, path: Optional[PathLike] = None, *, accept_loss: bool = False) -> Path:
     """Serialize complete replacements with other cooperating config writers."""
     target = Path(path).expanduser() if path is not None else DEFAULT_PATH
     with config_lock(target):
-        return _save_config_unlocked(cfg, target)
+        return _save_config_unlocked(cfg, target, accept_loss=accept_loss)
 
 
 def merge_config_changes(original: dict, edited: dict, latest: dict) -> dict:
@@ -1745,11 +1770,11 @@ def merge_config_changes(original: dict, edited: dict, latest: dict) -> dict:
     return result
 
 
-def apply_config_changes(original: dict, edited: dict, path: Optional[PathLike] = None) -> Config:
+def apply_config_changes(original: dict, edited: dict, path: Optional[PathLike] = None, *, accept_loss: bool = False) -> Config:
     target = Path(path).expanduser() if path is not None else DEFAULT_PATH
     with config_lock(target):
         latest = config_to_dict(load_config(target))
         merged = merge_config_changes(original, edited, latest)
         cfg = config_from_dict(merged)
-        _save_config_unlocked(cfg, target)
+        _save_config_unlocked(cfg, target, accept_loss=accept_loss, removed=removed_paths(original, edited))
         return cfg

@@ -57,9 +57,35 @@ struct RegressionTests {
         guard condition() else { fatalError("Failed: \(message)") }
     }
 
+    @MainActor static func testConfigLossRetry() async throws {
+        let loss = ConfigLoss(unknown_keys: ["display.future"], comment_lines: 1)
+        var lossAttempts: [Bool] = []
+        let lossResult = try await retryConfigLoss(confirm: { _ in true }) { accepted in
+            lossAttempts.append(accepted)
+            if !accepted { throw EngineError(message: "loss", lost: loss) }
+            return 7
+        }
+        check(lossResult == 7 && lossAttempts == [false, true], "config loss retries only after acceptance")
+        lossAttempts = []
+        do {
+            _ = try await retryConfigLoss(confirm: { _ in false }) { accepted -> Int in
+                lossAttempts.append(accepted)
+                throw EngineError(message: "loss", lost: loss)
+            }
+            check(false, "config loss cancellation must fail")
+        } catch { check(lossAttempts == [false], "config loss cancellation does not retry") }
+        var reloaded = false
+        let cancelled = await ServiceSettingsView.saveAndResync(
+            save: { throw ConfigSaveCancelled() },
+            reload: { reloaded = true; return nil })
+        check(!reloaded && cancelled.doc == nil && cancelled.failure is ConfigSaveCancelled,
+              "config loss cancellation retains the draft without reloading")
+    }
+
     @MainActor static func main() async throws {
         check(FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"),
               "the Python executable required by the regression fixtures is available")
+        try await testConfigLossRetry()
         let museNow = Date(timeIntervalSince1970: 1_800_000_000)
         for status in [400, 404, 409, 410, 422, 499] {
             check(MuseUsagePoller.shouldRefreshActionId(status: status, lastFailedRefresh: nil, now: museNow), "muse refreshes action id on \(status)")

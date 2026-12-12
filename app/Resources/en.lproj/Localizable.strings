@@ -357,3 +357,8 @@
 "%@ 復旧にも失敗しました: %@" = "%@ Restoration also failed: %@";
 
 "通知候補 %@ を表示できません: %@" = "Cannot display notification candidate %@: %@";
+"設定の保存で情報が失われます" = "Saving settings will discard information";
+"なし" = "None";
+"失われる設定項目:\n%@\nコメント: %lld 行\n続けると元のファイルを config.toml.bak に残します。" = "Settings to be discarded:\n%@\nComment lines: %lld\nContinuing saves the original file as config.toml.bak.";
+"続ける" = "Continue";
+"設定の保存を取り消しました。" = "Saving settings was cancelled.";
