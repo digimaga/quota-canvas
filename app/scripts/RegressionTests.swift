@@ -85,10 +85,28 @@ struct RegressionTests {
     static func testRefreshConfirmation() {
         let museNow = Date(timeIntervalSince1970: 1_800_000_000)
         check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: nil, now: museNow) == .waiting, "refresh waits without a timestamp")
-        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow, now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh does not accept an equal timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow, now: museNow.addingTimeInterval(45)) == .unconfirmed, "refresh does not accept an equal timestamp")
         check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow.addingTimeInterval(1), now: museNow.addingTimeInterval(2)) == .current, "refresh confirms a newer timestamp")
-        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: nil, now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh times out without a timestamp")
-        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow.addingTimeInterval(20), now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh rejects a future timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: nil, now: museNow.addingTimeInterval(45)) == .unconfirmed, "refresh times out without a timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow.addingTimeInterval(50), now: museNow.addingTimeInterval(45)) == .unconfirmed, "refresh rejects a future timestamp")
+        let request = museNow.addingTimeInterval(0.3)
+        let decoder = JSONDecoder()
+        let deferred = try! decoder.decode(EngineStatus.self, from: Data(#"{"updated_at":"2027-01-15T08:00:01+00:00","refresh_handled_at":null}"#.utf8))
+        check(RefreshConfirmation.state(requestedAt: request, updatedAt: deferred.updatedAt,
+              refreshHandledAt: deferred.refreshHandledAt, hasRefreshHandledAt: deferred.hasRefreshHandledAt,
+              now: museNow.addingTimeInterval(10)) == .waiting, "deferred refresh ignores a newer redraw")
+        let completed = try! decoder.decode(EngineStatus.self, from: Data(#"{"updated_at":"2027-01-15T08:00:00+00:00","refresh_handled_at":"2027-01-15T08:00:00.800000+00:00"}"#.utf8))
+        check(RefreshConfirmation.state(requestedAt: request, updatedAt: completed.updatedAt,
+              refreshHandledAt: completed.refreshHandledAt, hasRefreshHandledAt: completed.hasRefreshHandledAt,
+              now: museNow.addingTimeInterval(1)) == .current, "refresh confirms completion within the same second")
+        let precise = try! decoder.decode(EngineStatus.self, from: Data(#"{"refresh_handled_at":"2027-01-15T08:00:00.300900+00:00"}"#.utf8))
+        check(RefreshConfirmation.state(requestedAt: museNow.addingTimeInterval(0.3001), updatedAt: nil,
+              refreshHandledAt: precise.refreshHandledAt, hasRefreshHandledAt: precise.hasRefreshHandledAt,
+              now: museNow.addingTimeInterval(1)) == .current, "refresh preserves submillisecond completion time")
+        let legacy = try! decoder.decode(EngineStatus.self, from: Data(#"{"updated_at":"2027-01-15T08:00:01+00:00"}"#.utf8))
+        check(RefreshConfirmation.state(requestedAt: request, updatedAt: legacy.updatedAt,
+              refreshHandledAt: legacy.refreshHandledAt, hasRefreshHandledAt: legacy.hasRefreshHandledAt,
+              now: museNow.addingTimeInterval(2)) == .current, "legacy refresh uses updated_at")
     }
 
     @MainActor static func testMuseReplacement() throws {
