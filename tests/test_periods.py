@@ -208,13 +208,13 @@ def test_history_periods_path_can_be_overridden(tmp_path):
 def test_history_never_touches_default_periods_when_path_given(tmp_path, monkeypatch):
     # history を tmp に置いたら periods も tmp に置かれる (本物の ~/Library は触らない)
     seen = []
-    real_record = Periods.record_closed
+    real_record = Periods._record_closed_unlocked
 
     def spy(self, window_id, resets_at, used, closed_at):
         seen.append(self.path)
-        real_record(self, window_id, resets_at, used, closed_at)
+        return real_record(self, window_id, resets_at, used, closed_at)
 
-    monkeypatch.setattr(Periods, "record_closed", spy)
+    monkeypatch.setattr(Periods, "_record_closed_unlocked", spy)
     history = History(tmp_path / "history.jsonl")
     r1 = T0 + timedelta(days=7)
     history.record([_win(used=64.0, resets=r1)], now=T0)

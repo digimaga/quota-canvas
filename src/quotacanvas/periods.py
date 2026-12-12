@@ -24,6 +24,7 @@ from typing import Any, Iterator, List, Optional
 
 from .atomic import atomic_write
 from .filecache import UNREAD, file_state, unchanged
+from .platform_support.config_lock import history_lock
 from .platform_support.paths import data_dir
 
 log = logging.getLogger("quotacanvas")
@@ -137,8 +138,17 @@ class Periods:
         """1 期間ぶんを追記する (同じ resets_at の期間は二重に記録しない)。
 
         戻り値は保存できたか。既存ファイルを読めなかったとき・書けなかった
-        ときは False を返し、呼び出し側 (History.record) が履歴を進めずに
-        再試行できるようにする。"""
+        ときは False を返す。"""
+        try:
+            with history_lock(self.path):
+                return self._record_closed_unlocked(window_id, resets_at, used, closed_at)
+        except OSError as exc:
+            log.warning("periods.jsonl の書き込みロックを使えません: %s", exc)
+            return False
+
+    def _record_closed_unlocked(self, window_id: str, resets_at: Optional[datetime],
+                                used: float, closed_at: datetime) -> bool:
+        """履歴と期間の共有ロックを保持している呼出元から記録する。"""
         # 取りこぼしを避けるため、書き込み前はキャッシュを使わず読み直す。
         self._cache_state = UNREAD
         entries = self._read_entries()
@@ -173,12 +183,19 @@ class Periods:
     # ----------------------------------------------------------- private
 
     def _ensure_cache(self) -> None:
-        state = file_state(self.path)
+        try:
+            state = file_state(self.path)
+        except OSError as exc:
+            log.warning("periods.jsonl の状態を確認できません: %s", exc)
+            self._cache_state = UNREAD
+            self.read_error = exc
+            return
         if unchanged(self._cache_state, state):
             return
         entries = self._read_entries()
         if entries is None:
             # 読めなかった: 空と偽らず、前回読めた内容があればそれを保つ。
+            self._cache_state = UNREAD
             return
         entries.sort(key=lambda p: (p.closed_at, p.window_id))
         self._cache = entries

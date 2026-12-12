@@ -1,14 +1,22 @@
-"""Inter-process lock for cooperating config writers."""
-from contextlib import contextmanager
+"""Inter-process locks for cooperating file writers.
+
+Config, last-good and rate-limit writers each lock a fixed sibling of their
+destination. History, pending and closed-period writers share one fixed lock
+per directory. History acquires the history and periods directories together
+in canonical path order when a custom periods path spans directories. Code
+inside that group calls only already-locked write helpers. Never nest lock
+groups, remove lock files, or perform network requests while holding a lock.
+"""
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 
 
 @contextmanager
-def config_lock(target: Path):
+def file_lock(target: Path):
     target = Path(target).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
-    # Lock a stable sibling, not the config inode replaced by os.replace.
+    # Lock a stable sibling, not the data inode replaced by os.replace.
     with target.with_name('.' + target.name + '.lock').open('a+b') as handle:
         if os.name == 'nt':
             import ctypes
@@ -41,3 +49,15 @@ def config_lock(target: Path):
                 yield
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+config_lock = file_lock
+
+
+@contextmanager
+def history_lock(*paths: Path):
+    directories = {path.expanduser().parent.resolve() for path in paths}
+    with ExitStack() as locks:
+        for directory in sorted(directories, key=os.path.normcase):
+            locks.enter_context(file_lock(directory / "history-storage"))
+        yield

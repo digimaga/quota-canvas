@@ -24,10 +24,10 @@ UNREAD: object = object()
 
 
 def file_state(path: Path) -> Optional[FileState]:
-    """ファイルの現在の状態。存在しない・stat できないときは None。"""
+    """ファイルの現在の状態。未作成なら None、ほかの I/O エラーは呼出元へ返す。"""
     try:
         info = path.stat()
-    except OSError:
+    except FileNotFoundError:
         return None
     return (info.st_mtime_ns, info.st_size, info.st_ino)
 
