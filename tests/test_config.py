@@ -392,7 +392,8 @@ def test_load_config_permission_error_records_pre_open_state(tmp_path, monkeypat
     with pytest.raises(ConfigError) as ei:
         load_config(p)
     assert ei.value.path == p
-    assert ei.value.state == (before.st_mtime_ns, before.st_size)
+    assert ei.value.state == (before.st_mtime_ns, before.st_size,
+                              before.st_dev, before.st_ino)
     cfg.mark_checked(ei.value)
     assert not cfg.is_stale()
     # 引数なしの既存の呼び出しでも、このスレッドの直近の失敗として同じ状態を使う
@@ -1596,3 +1597,21 @@ def test_notifications_custom_values_roundtrip_and_invalid_values(tmp_path):
                 '[notifications]\nleftover_min_percent = 101', 'notifications = 1'):
         with pytest.raises(ConfigError):
             config_from_dict(tomllib.loads(bad))
+
+
+@pytest.mark.parametrize("failed_load", [False, True])
+def test_same_size_same_time_replacement_is_stale(tmp_path, failed_load):
+    path = tmp_path / "config.toml"
+    path.write_text('[poll]\ninterval = 60\n', encoding="utf-8")
+    cfg = load_config(path)
+    if failed_load:
+        path.write_text('[poll]\ninterval = xx\n', encoding="utf-8")
+        with pytest.raises(ConfigError) as exc:
+            load_config(path)
+        cfg.mark_checked(exc.value)
+    st = path.stat()
+    replacement = tmp_path / "replacement.toml"
+    replacement.write_text('[poll]\ninterval = 90\n', encoding="utf-8")
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(replacement, path)
+    assert cfg.is_stale()

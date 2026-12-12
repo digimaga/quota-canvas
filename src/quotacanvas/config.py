@@ -49,13 +49,13 @@ class ConfigError(Exception):
     """設定ファイルが不正。メッセージはそのままユーザーに表示される。
 
     読み込みに失敗したときは、load_config が失敗の原因になったファイル
-    (path) と、その読み込みを試みた時点の状態 (state = (mtime_ns, size)) を
+    (path) と、その読み込みを試みた時点の状態 (state = (mtime_ns, size, st_dev, st_ino)) を
     入れる。呼び出し側はこれを mark_checked() に渡すことで、失敗の後に
     置き換わった未適用の内容を確認済みにせずに済む。
     """
 
     def __init__(self, *args: Any, path: Optional[Path] = None,
-                 state: Optional[Tuple[int, int]] = None) -> None:
+                 state: Optional[Tuple[int, int, int, int]] = None) -> None:
         super().__init__(*args)
         self.path = path
         self.state = state
@@ -355,7 +355,7 @@ class Config:
     hooks: Hooks = field(default_factory=Hooks)
     notifications: Notifications = field(default_factory=Notifications)
     path: Optional[Path] = None  # 読み込んだ（読もうとした）設定ファイル
-    _state: Optional[Tuple[int, int]] = field(default=None, repr=False, compare=False)
+    _state: Optional[Tuple[int, int, int, int]] = field(default=None, repr=False, compare=False)
 
     def is_stale(self) -> bool:
         """設定ファイルが読み込み時から変わっていれば True（run の再読み込み用）。"""
@@ -395,7 +395,7 @@ class Config:
 _FAILED_STATES = threading.local()
 
 
-def _failed_states() -> Dict[str, Optional[Tuple[int, int]]]:
+def _failed_states() -> Dict[str, Optional[Tuple[int, int, int, int]]]:
     states = getattr(_FAILED_STATES, "states", None)
     if states is None:
         states = {}
@@ -407,21 +407,21 @@ def _state_key(path: Path) -> str:
     return os.fspath(path)
 
 
-def _fd_state(fh) -> Tuple[int, int]:
-    """開いているファイル記述子から (mtime_ns, size) を取る。"""
+def _fd_state(fh) -> Tuple[int, int, int, int]:
+    """開いているファイル記述子から (mtime_ns, size, st_dev, st_ino) を取る。"""
     st = os.fstat(fh.fileno())
-    return (st.st_mtime_ns, st.st_size)
+    return (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino)
 
 
-def _file_state(path: Optional[Path]) -> Optional[Tuple[int, int]]:
-    """(mtime_ns, size)。ファイルが読めなければ None。"""
+def _file_state(path: Optional[Path]) -> Optional[Tuple[int, int, int, int]]:
+    """(mtime_ns, size, st_dev, st_ino)。ファイルが読めなければ None。"""
     if path is None:
         return None
     try:
         st = path.stat()
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    return (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino)
 
 
 def load_config(path: Optional[PathLike] = None) -> Config:
@@ -472,7 +472,7 @@ def load_config(path: Optional[PathLike] = None) -> Config:
 
 
 def _build(data: Dict[str, Any], path: Path,
-           state: Optional[Tuple[int, int]] = None) -> Config:
+           state: Optional[Tuple[int, int, int, int]] = None) -> Config:
     cfg = Config(path=path, _state=state)
     for key in data:
         if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing",
