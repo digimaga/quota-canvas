@@ -1124,3 +1124,27 @@ def test_sigterm_handler_raises_system_exit_for_run_cleanup():
     with pytest.raises(SystemExit) as excinfo:
         cli._sigterm_system_exit(signal.SIGTERM, None)
     assert excinfo.value.code == 128 + signal.SIGTERM
+
+
+def test_seen_keys_expire_at_ledger_boundary_without_refreshing(tmp_path, monkeypatch):
+    cfg, runner = _runner(tmp_path, _write_executable(tmp_path / "hook", "exit 0\n"))
+    candidate = {"kind": "status", "key": "synthetic", "card": OVER_CARD}
+    monkeypatch.setattr(hooks_mod, "plan", lambda *args: [candidate])
+    runner.handle_status(cfg, None, {}, NOW)
+    assert runner.dispatcher.wait_idle(2)
+    key = hooks_mod.prepare_event(candidate).key
+    runner.invalidate()
+    runner.handle_status(cfg, None, {}, NOW + hooks_mod.LEDGER_TTL - timedelta(seconds=1))
+    assert runner.dispatcher.wait_idle(2)
+    assert key in runner._seen_keys
+    runner.handle_status(cfg, None, {}, NOW + hooks_mod.LEDGER_TTL)
+    assert runner._seen_keys[key] == (NOW + hooks_mod.LEDGER_TTL).timestamp()
+    runner.close()
+
+
+def test_unexpired_seen_keys_uses_ledger_ttl_without_mutation():
+    now = NOW.timestamp()
+    seen = {"expired": now - hooks_mod.LEDGER_TTL.total_seconds(),
+            "fresh": now - hooks_mod.LEDGER_TTL.total_seconds() + 1}
+    assert hooks_mod._unexpired_seen_keys(seen, now) == {"fresh": seen["fresh"]}
+    assert len(seen) == 2

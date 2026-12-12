@@ -99,6 +99,36 @@ struct RegressionTests {
         check(ServiceSettingsView.replacingMuse(in: rows, with: rows[0]).count == 2, "non-muse result cannot replace rows")
     }
 
+    @MainActor static func testBoundedDeliveryFailures(dir: URL, now: Date) async throws {
+        let bulkScript = dir.appendingPathComponent("bulk-failed-notifications")
+        let bulkPython = #"""
+        #!/usr/bin/python3
+        import json, sys
+        payload = json.load(sys.stdin)
+        candidates = [{"key": f"k{i:03}", "kind": "relogin", "name": "Example"}
+                      for i in range(401)] if payload["current"].get("bulk") else []
+        print(json.dumps({"candidates": candidates}))
+        """#
+        try Data(bulkPython.utf8).write(to: bulkScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bulkScript.path)
+        var bulkEnabled = true
+        var bulkKeys = Set<String>()
+        let bulk = NotificationCoordinator(client: EngineClient(enginePathOverride: bulkScript.path),
+            enabled: { bulkEnabled }, available: { true }, readKeys: { bulkKeys },
+            recordKeys: { bulkKeys.formUnion($0) }, authorized: { true },
+            post: { throw EngineError(message: "failure \($0.key)") })
+        bulk.enqueue(previous: nil, current: Data(#"{"bulk":true}"#.utf8), now: now)
+        await bulk.waitUntilIdle()
+        check(bulk.error == "failure k001" && bulk.hasPendingWork,
+              "oldest failure and its error are evicted together")
+        bulkEnabled = false
+        bulk.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await bulk.waitUntilIdle()
+        check(bulkKeys.count == 400 && !bulkKeys.contains("k000") && bulk.error == nil && !bulk.hasPendingWork,
+              "disabling clears exactly the retained failure candidates and errors")
+
+    }
+
     @MainActor static func main() async throws {
         check(FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"),
               "the Python executable required by the regression fixtures is available")
@@ -121,6 +151,12 @@ struct RegressionTests {
         check(!RoutingSettingsView.isValidWorkerName("bad name"), "invalid worker name")
         check(!RoutingSettingsView.isValidWorkerName(String(repeating: "a", count: 41)), "41 characters")
         let freshnessNow = Date(timeIntervalSince1970: 1000)
+        let failureTimes = ["old": freshnessNow.addingTimeInterval(-2),
+                            "middle": freshnessNow.addingTimeInterval(-1), "new": freshnessNow]
+        check(NotificationCoordinator.excessFailureKeys(failureTimes, limit: 2) == ["old"],
+              "failure retention evicts oldest recorded key")
+        check(NotificationCoordinator.excessFailureKeys(failureTimes, limit: 3).isEmpty,
+              "failure retention keeps entries at the limit")
         check(!RoutingSettingsView.verdictIsStale(freshnessNow.addingTimeInterval(-300), now: freshnessNow), "fresh threshold")
         check(RoutingSettingsView.verdictIsStale(freshnessNow.addingTimeInterval(-301), now: freshnessNow), "stale threshold")
         check(RoutingSettingsView.verdictIsStale(nil, now: freshnessNow), "missing timestamp")
@@ -2560,6 +2596,8 @@ struct RegressionTests {
         disabledRetry.enqueue(previous: nil, current: Data("{}".utf8), now: now)
         await disabledRetry.waitUntilIdle()
         check(disabledPosts == 1, "re-enabling does not retry discarded notification")
+
+        try await testBoundedDeliveryFailures(dir: dir, now: now)
 
         let mixedScript = dir.appendingPathComponent("mixed-notifications")
         let mixedPython = #"""

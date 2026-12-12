@@ -21,7 +21,6 @@ final class NotificationCoordinator: ObservableObject {
     @Published private(set) var error: String?
     private var planningError: String?
     private var formattingErrors: [String: String] = [:]
-    private var deliveryErrors: [String: String] = [:]
     private let client: EngineClient
     private let enabled: () -> Bool
     private let available: () -> Bool
@@ -34,7 +33,19 @@ final class NotificationCoordinator: ObservableObject {
     private static let maxQueued = 30
     /// post に失敗して受理記録のない候補（キー単位）。同じ status の再読み取りでは
     /// 計画が候補を作り直さないので、ここから次の通常の読み取りで再送する。
-    private var undelivered: [String: NotificationPresentation.Planned] = [:]
+    private struct DeliveryFailure {
+        let notification: NotificationPresentation.Planned
+        let message: String
+        let recordedAt: Date
+    }
+    private var undelivered: [String: DeliveryFailure] = [:]
+
+    nonisolated static func excessFailureKeys(_ timestamps: [String: Date], limit: Int) -> [String] {
+        let ordered = timestamps.sorted {
+            $0.value == $1.value ? $0.key < $1.key : $0.value < $1.value
+        }
+        return ordered.prefix(max(0, ordered.count - max(0, limit))).map(\.key)
+    }
     private var processing = false
     private var authorizationRequested = false
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
@@ -93,7 +104,7 @@ final class NotificationCoordinator: ObservableObject {
 
     private func updateError() {
         error = planningError ?? formattingErrors.keys.sorted().first.flatMap { formattingErrors[$0] }
-            ?? deliveryErrors.keys.sorted().first.flatMap { deliveryErrors[$0] }
+            ?? undelivered.keys.sorted().first.flatMap { undelivered[$0]?.message }
     }
 
     private func drain() async {
@@ -153,7 +164,7 @@ final class NotificationCoordinator: ObservableObject {
                 return
             }
             for (_, item) in undelivered.sorted(by: { $0.key < $1.key }) {
-                await deliverOne(item)
+                await deliverOne(item.notification)
             }
             return
         }
@@ -183,7 +194,6 @@ final class NotificationCoordinator: ObservableObject {
         recordKeys(keys)
         for key in keys {
             undelivered.removeValue(forKey: key)
-            deliveryErrors.removeValue(forKey: key)
         }
         updateError()
     }
@@ -198,18 +208,21 @@ final class NotificationCoordinator: ObservableObject {
     private func deliverOne(_ notification: NotificationPresentation.Planned) async {
         if readKeys().contains(notification.key) {
             // 受理済み。過去の失敗が残っていれば解決済みとして掃除する。
-            deliveryErrors.removeValue(forKey: notification.key)
             undelivered.removeValue(forKey: notification.key)
             return
         }
         do {
             try await post(notification)
             recordKeys([notification.key])
-            deliveryErrors.removeValue(forKey: notification.key)
             undelivered.removeValue(forKey: notification.key)
         } catch {
-            deliveryErrors[notification.key] = error.localizedDescription
-            undelivered[notification.key] = notification
+            let recordedAt = undelivered[notification.key]?.recordedAt ?? Date()
+            undelivered[notification.key] = DeliveryFailure(
+                notification: notification, message: error.localizedDescription, recordedAt: recordedAt)
+            let timestamps = undelivered.mapValues(\.recordedAt)
+            for key in Self.excessFailureKeys(timestamps, limit: Self.maxStoredKeys) {
+                undelivered.removeValue(forKey: key)
+            }
         }
         updateError()
     }
