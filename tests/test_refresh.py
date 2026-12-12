@@ -1117,3 +1117,19 @@ def test_run_boundary_success_right_after_boundary_skips_30s_refetch(monkeypatch
     assert [mono for mono, _ in calls] == [0.0, 30.0]
     assert fetches is not None
     assert fetches.done_pairs() == [("claude", boundary)]
+
+
+def test_run_periodic_fetch_precedes_redraw(monkeypatch, tmp_path):
+    calls = _run_loop(monkeypatch, tmp_path, FakeClock(limit=65),
+                      config_text="[poll]\ninterval = 60\nredraw = 600\n")
+    assert [mono for mono, _ in calls] == [0.0, 60.0]
+
+
+@pytest.mark.parametrize("count", [1, 65])
+def test_run_initial_expired_boundaries_refetched_once(monkeypatch, tmp_path, count):
+    boundaries = [BOUNDARY_BASE - timedelta(seconds=120 + i) for i in range(count)]
+    calls, _, _ = _run_boundary_loop(
+        monkeypatch, tmp_path, FakeClock(limit=70), boundaries[0],
+        windows={"claude": boundaries},
+        config_text="[poll]\ninterval = 3600\nredraw = 600\n")
+    assert [mono for mono, _ in calls] == [0.0, 0.0]

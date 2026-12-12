@@ -86,6 +86,21 @@ def _boundary_usages(cfg: Config, usages: List[ProviderUsage]) -> List[ProviderU
             if u.provider in enabled or u.provider.startswith("local:")]
 
 
+def _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
+               deferred_fetch, local_deadline, reset_at):
+    """次の描画・延期取得・ローカル取得・境界までの待ち時間を返す。"""
+    if sleeping:
+        return redraw
+    waits = [redraw, max(0.0, next_draw - now_mono)]
+    if deferred_fetch is not None:
+        waits.append(max(0.0, deferred_fetch - now_mono))
+    if local_deadline is not None:
+        waits.append(max(0.0, local_deadline - now_mono))
+    if reset_at is not None:
+        waits.append(max(0.0, (reset_at - now).total_seconds() - (now_mono - mono)))
+    return min(waits)
+
+
 class ResetFetches:
     """リセット境界ごとの追加取得の予定と記録 (run ループ用)。
 
@@ -2513,20 +2528,12 @@ def main(argv=None) -> int:
             # 待ち時間を 1 秒刻みに分け、設定変更・反映要求・スリープ状態の変化を監視する。
             # 次の描画期限・次のローカル取得時刻・延期した取り直しの最も早いものまで待つ
             # (眠っている間はローカル取得も延期分も縮めない = 従来どおり redraw のまま)。
-            wait = redraw
-            if not sleeping:
-                now_mono = time.monotonic()
-                wait = min(wait, max(0.0, next_draw - now_mono))
-                if deferred_fetch is not None:
-                    wait = min(wait, max(0.0, deferred_fetch - now_mono))
-                if poller.local and last_local_fetch is not None:
-                    wait = min(wait, max(0.0, last_local_fetch + LOCAL_REFRESH - now_mono))
-                # 次のリセット境界の追加取得 (境界 + RESET_FETCH_DELAY) まで待つ。
-                # 境界は datetime なので、待ちはこの周回の経過時間 (now_mono - mono) を
-                # 引いて monotonic に直す (過去の境界なら 0 になり、次の周回で取得する)。
-                at = reset_fetches.next_at(_boundary_usages(cfg, usages))
-                if at is not None:
-                    wait = min(wait, max(0.0, (at - now).total_seconds() - (now_mono - mono)))
+            now_mono = time.monotonic() if not sleeping else mono
+            local_deadline = (last_local_fetch + LOCAL_REFRESH
+                              if poller.local and last_local_fetch is not None else None)
+            at = reset_fetches.next_at(_boundary_usages(cfg, usages)) if not sleeping else None
+            wait = _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
+                              deferred_fetch, local_deadline, at)
             wake = wait_for_wakeup(cfg, wait, _sleep_mismatch)
     finally:
         try:
