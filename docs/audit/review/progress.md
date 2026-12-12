@@ -60,7 +60,11 @@
   - M（24bb2e3 で取込済み）: plist 欠損かつ登録済みの状態から自己修復できない退行（O02）、AgentError の英語直書き → 依頼中。
   - 引き継ぎ: 起動・終了時の flock に期限がない、Process の pid 再利用の短い競合、requiresExplicitReload が残り得る点。
 
-## 引き継ぎ事項
+## 反映（2026-12-12 14:16）
+
+- main を origin/main へ通常 push（5b611ee..982f15b）し、`git ls-remote` でリモートとローカルの SHA の一致を確認した。
+- 常駐エンジン（LaunchAgent com.digimaga.quota-canvas-headless）を `launchctl kickstart -k` で再起動し、プロセスが入れ替わったこと（14:16:00 起動）、status.json が新しいプロセスで書き直されたこと（権限 0600）、`quota-canvas routing line` が応答することを確認した。取得エラー4件は API キー未設定3件と muse.ai 未ログイン1件で、設定に起因する。
+
 
 - 未着手の判定: 仕様確認待ち11件（D09 L01 O07 O10 S04 S05 X01 X02 X03 X04 X05）、要検証4件（B16 M05 P02 P03）。判断材料は ledger.md の各行。
 - 部分対応の残り: S01（HTTP 送信の既定拒否は現行構成を壊し得るため警告のみ）、O08（Pi・OpenCode の install.sh のみ。app/scripts/build.sh と DMG 作成の段階的切替は次回）。
@@ -72,7 +76,8 @@
   - D07 により状態ファイルが壊れていると `routing mode X standard` も止まる。場所と復旧手順は案内するようにした。
   - アプリ: 起動・終了時の `.app-state.json.lock` の flock に期限がない。AppEngineAgent の期限切れ時の SIGKILL に pid 再利用の短い競合が理論上残る。RoutingSettingsView の requiresExplicitReload が未確認項目なしで残り得る（自動再同期が止まるだけで警告は出る）。
 - WU-C（AR01）: Orca 送信側が `routing check --json` を呼ぶ所要時間の実測は未確認。
-- アプリ（Swift）の変更は再ビルドしないと利用中のアプリに反映されない。
+- S02 は新規作成時に 0600 とする方針のため、既存の history.jsonl は追記だけでは 0644 のまま残り、書き直し（atomic_write）時に 0600 になる。detect-cache.json と frame.png は S02 の対象外。
+- アプリ（Swift）の変更は再ビルドしないと利用中のアプリに反映されない。2026-12-12 時点でこの Mac ではメニューバーアプリは起動しておらず、常駐は画面なしのエンジンだけ。
 
 ## 再開方法
 
