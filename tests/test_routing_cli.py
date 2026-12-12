@@ -1019,7 +1019,7 @@ def test_burn_transition_keeps_off_when_clear_fails(tmp_path, monkeypatch, comma
     rc, out, err = _run(tmp_path, ["routing", command, "grok", "burn" if command == "mode" else "on"])
     assert rc == 2 and not out and len(err.splitlines()) == 1
     assert "grok" in gate.load_off(gate.OFF_PATH)
-    assert "grok" in gate.load_burn(gate.BURN_PATH)
+    assert "grok" not in gate.load_burn(gate.BURN_PATH)
 
 
 def test_off_transition_keeps_off_when_burn_clear_fails(tmp_path, monkeypatch):
@@ -1224,12 +1224,34 @@ def test_mode_rolls_back_first_write_on_second_failure(tmp_path, monkeypatch):
     assert gate.BURN_PATH.read_bytes() == before
 
 
-def test_off_mode_rolls_back_if_burn_save_fails(tmp_path, monkeypatch):
+def test_off_mode_preserves_existing_and_new_off_if_burn_save_fails(tmp_path, monkeypatch):
     gate.store_off(gate.OFF_PATH, 'glm')
-    before = gate.OFF_PATH.read_bytes()
     def fail(*args, **kwargs):
         raise OSError('injected failure')
     monkeypatch.setattr(gate, 'clear_burn', fail)
     rc, _, _ = _run(tmp_path, ['routing', 'mode', 'grok', 'off'])
     assert rc == 2
-    assert gate.OFF_PATH.read_bytes() == before
+    assert gate.load_off(gate.OFF_PATH) == {"glm", "grok"}
+
+
+def test_standard_restores_burn_if_off_clear_fails(tmp_path, monkeypatch):
+    gate.store_burn(gate.BURN_PATH, "grok", datetime.now().astimezone() + timedelta(hours=2))
+    before = gate.BURN_PATH.read_bytes()
+    def fail(*args, **kwargs):
+        raise OSError("clear off failed")
+    monkeypatch.setattr(gate, "clear_off", fail)
+    rc, out, err = _run(tmp_path, ["routing", "mode", "grok", "standard"])
+    assert rc == 2 and not out and len(err.splitlines()) == 1
+    assert gate.BURN_PATH.read_bytes() == before
+
+
+def test_mode_transition_preserves_error_when_rollback_fails(tmp_path, monkeypatch):
+    gate.BURN_PATH.write_text('{}', encoding='utf-8')
+    def fail_second():
+        raise OSError("second write failed")
+    def fail_rollback(*args, **kwargs):
+        raise OSError("rollback failed")
+    monkeypatch.setattr(gate, "atomic_write", fail_rollback)
+    with pytest.raises(OSError, match="second write failed") as caught:
+        cli._mode_transition(gate.BURN_PATH, lambda: None, fail_second)
+    assert str(caught.value.__cause__) == "rollback failed"

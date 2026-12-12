@@ -1657,7 +1657,8 @@ def _burn_payload(active: Dict[str, Any]) -> Dict[str, Any]:
                      for name in sorted(active)]}
 
 
-def _mode_transition(first_path, first, second):
+def _mode_transition(first_path, first, second, *, keep_off=False):
+    """失敗時は off を優先し、burn の変更は戻して off の追加は残す。"""
     gate._strict_state(gate.BURN_PATH, "burn")
     gate._strict_state(gate.OFF_PATH, "off")
     try:
@@ -1667,11 +1668,15 @@ def _mode_transition(first_path, first, second):
     first()
     try:
         second()
-    except Exception:
-        if original is None:
-            first_path.unlink(missing_ok=True)
-        else:
-            gate.atomic_write(first_path, lambda handle: handle.write(original))
+    except Exception as error:
+        if not keep_off:
+            try:
+                if original is None:
+                    first_path.unlink(missing_ok=True)
+                else:
+                    gate.atomic_write(first_path, lambda handle: handle.write(original))
+            except Exception as rollback_error:
+                raise error from rollback_error
         raise
 
 
@@ -1811,7 +1816,8 @@ def _cmd_routing_mode_locked(args, cfg: Config) -> int:
         elif args.mode == "off":
             _mode_transition(gate.OFF_PATH,
                              lambda: gate.store_off(gate.OFF_PATH, args.name),
-                             lambda: gate.clear_burn(gate.BURN_PATH, args.name, now))
+                             lambda: gate.clear_burn(gate.BURN_PATH, args.name, now),
+                             keep_off=True)
         else:
             _mode_transition(gate.BURN_PATH,
                              lambda: gate.clear_burn(gate.BURN_PATH, args.name, now),
