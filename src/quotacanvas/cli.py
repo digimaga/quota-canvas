@@ -24,6 +24,7 @@ from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, history_e
 from . import service_status
 from .accounts import ApiAccount, account_identity
 from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
+from .providers._base import public_error
 from .config import (
     DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, apply_config_changes, brightness_for, config_from_dict,
     config_to_dict, format_toml, load_config, save_config, sleep_for, wants_bedtime,
@@ -655,7 +656,7 @@ class Poller:
                     self._start_backoff(u, now)  # 警告は 1 回だけこちらで出す
                 else:
                     self._clear_backoff(pid, now)
-                    log.warning("%s: %s", u.provider, u.error)
+                    log.warning("%s: %s", u.provider, public_error(u.error, u.error_kind)[0])
                 prev = self.last_good.get(u.provider)
                 if prev is not None:
                     # 失敗中も最後の成功データを表示し続ける (経過時間は問わない)。

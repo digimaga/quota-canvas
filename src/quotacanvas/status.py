@@ -104,7 +104,7 @@ def _card(pu: ProviderUsage, pace: Optional[Pace], now: datetime,
     if pu.stale_error:
         # 取得失敗中も最後の成功データを表示しているとき、その失敗理由。
         # 成功していればキーごと省略する。
-        item["stale_error"] = pu.stale_error
+        item["stale_error"] = public_error(pu.stale_error, pu.error_kind)[0]
     if _finite(pace.previous_used):
         # 前回の期間の最終使用率 (F3)。無ければ省略。
         item["previous_used"] = round(pace.previous_used, 1)
@@ -156,7 +156,7 @@ def _window_item(pu: ProviderUsage, pace: Pace) -> Optional[Dict[str, Any]]:
     if pu.fetched_at is not None:
         item["fetched_at"] = _iso(pu.fetched_at)
     if pu.stale_error:
-        item["stale_error"] = pu.stale_error
+        item["stale_error"] = public_error(pu.stale_error, pu.error_kind)[0]
     return item
 
 
@@ -292,7 +292,7 @@ def _balance_dicts(usages: Sequence[ProviderUsage]) -> List[Dict[str, Any]]:
     return [dict(provider=u.provider, name=u.name, currency=b.currency,
                  amount=b.amount, label=b.label, text=b.text,
                  fetched_at=_iso(u.fetched_at),
-                 stale_error=u.stale_error)
+                 stale_error=public_error(u.stale_error, u.error_kind)[0])
             for u in usages for b in u.balances
             if _finite(b.amount)]
 
@@ -401,7 +401,7 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
         ] + local_items,
         "balances": _balance_dicts(usages),
         "errors": [
-            {"provider": u.provider, "name": u.name, "error": u.error}
+            {"provider": u.provider, "name": u.name, "error": public_error(u.error, u.error_kind)[0]}
             for u in usages if u.error
         ],
     }

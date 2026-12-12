@@ -1351,3 +1351,14 @@ def test_config_example_and_brand_color():
 
     from quotacanvas.render import BRAND_COLORS
     assert BRAND_COLORS["gemini"] == "#8E75F0"
+
+
+def test_gemini_refresh_documentation_describes_off_behavior():
+    from pathlib import Path
+    from quotacanvas.config import Config, format_toml
+    example = Path('config.example.toml').read_text(encoding='utf-8')
+    for text in (example, format_toml(Config())):
+        section = text.split('[providers.gemini]', 1)[1].split('[providers.', 1)[0]
+        assert 'agy 自身' in section
+        assert '"off"' in section
+        assert '停止を試み' in section

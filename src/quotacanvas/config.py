@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 # 列の組み立ては render と共通の規則 (1 列 = large 1 枚 or small 2 枚)。
 from .render import MAX_COLUMNS as MAX_PANEL_COLUMNS, group_columns
 from .accounts import API_KEY_PROVIDERS, ApiAccount, account_identity
-from .i18n import LANGUAGE_CHOICES, t
+from .i18n import LANGUAGE_CHOICES, t as _translate
 from .notifications import NOTIFICATION_KINDS
 from .platform_support.paths import config_path
 from .platform_support.config_lock import config_lock
@@ -43,6 +43,24 @@ REDRAW_MIN = 10    # poll.redraw の最小値 (秒)
 STALE_MINUTES_MAX = 7 * 24 * 60  # routing.stale_minutes の上限 (1 週間)
 
 PathLike = Union[str, Path]
+
+
+def t(key: str, **kwargs: Any) -> str:
+    """設定の診断では入力値と設定ファイルの場所を公開しない。"""
+    if key.startswith("config."):
+        if "path" in kwargs:
+            kwargs["path"] = ("config --set-json" if str(kwargs["path"]) == "config --set-json"
+                              else "config.toml")
+        if key in {"config.account_name", "config.local_name", "config.models_name",
+                   "config.workers_bad_name"}:
+            kwargs["name"] = "[redacted]"
+        if "source" in kwargs and kwargs["source"] != "config --set-json":
+            kwargs["source"] = "config"
+        if "value" in kwargs:
+            kwargs["value"] = "[redacted]"
+        if "detail" in kwargs:
+            kwargs["detail"] = "[redacted]"
+    return _translate(key, **kwargs)
 
 
 class ConfigError(Exception):
@@ -1444,8 +1462,9 @@ def format_toml(cfg: Config) -> str:
         elif name == "gemini":
             lines += [
                 "# 利用枠の取得は Antigravity CLI の `agy -p \"/usage\"`（モデルを呼ばない）で、",
-                "# トークンの更新も agy 自身が行うため、この設定は現在使われません。",
-                '# 過去の設定ファイルとの互換で "cli" / "off" を受け付けるだけです。',
+                "# トークンの更新は agy 自身が行います。",
+                '# "off" の適用時は実行中の取得用子プロセスの停止を試みます。',
+                '# 過去の設定ファイルとの互換で "cli" / "off" を受け付けます。',
                 'token_refresh = "%s"' % cfg.providers.gemini_token_refresh,
             ]
         lines += [
