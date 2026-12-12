@@ -58,6 +58,8 @@ struct RegressionTests {
     }
 
     @MainActor static func main() async throws {
+        check(FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"),
+              "the Python executable required by the regression fixtures is available")
         let museNow = Date(timeIntervalSince1970: 1_800_000_000)
         for status in [400, 404, 409, 410, 422, 499] {
             check(MuseUsagePoller.shouldRefreshActionId(status: status, lastFailedRefresh: nil, now: museNow), "muse refreshes action id on \(status)")
@@ -1725,6 +1727,10 @@ struct RegressionTests {
         check(defaultTimeoutError?.contains("打ち切りました") == true,
               "run applies the default timeout when none is passed")
 
+        EngineClient.readTimeout = savedReadTimeout
+        var reviewFailures: [String] = []
+        if EngineClient.readTimeout != savedReadTimeout { reviewFailures.append("default timeout was not restored") }
+
         // 指摘 1 (2 回目): 孫プロセスが stdout / stderr を握ったまま残っても、
         // 子の終了後 readGrace で読み取りを打ち切り、continuation が完了する。
         // （直し前は readDataToEndOfFile が EOF を待って止まり、run が戻らない）
@@ -1809,12 +1815,47 @@ struct RegressionTests {
         """#.utf8).write(to: stdinHolderScript)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stdinHolderScript.path)
         let bigStdin = Data(repeating: 0x61, count: 8 * 1024 * 1024)
+        // 未読 stdin があっても子自身の失敗理由を優先する。
+        let engineFailureScript = gcDir.appendingPathComponent("engine-failure")
+        try Data("#!/bin/sh\nprintf '%s' '{\"error\":\"specific engine failure\"}'\nexit 7\n".utf8).write(to: engineFailureScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: engineFailureScript.path)
+        var engineFailureMessage = ""
+        do { _ = try await EngineClient(enginePathOverride: engineFailureScript.path).run(["ignored"], stdin: bigStdin, timeout: 5) }
+        catch { engineFailureMessage = error.localizedDescription }
+        if engineFailureMessage != "specific engine failure" { reviewFailures.append("engine failure was hidden by stdin failure") }
+        let errorReplyScript = gcDir.appendingPathComponent("error-reply")
+        try Data("#!/bin/sh\nprintf '%s' '{\"error\":\"specific reply failure\"}'\nexit 0\n".utf8).write(to: errorReplyScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: errorReplyScript.path)
+        var errorReplyMessage = ""
+        do { _ = try await EngineClient(enginePathOverride: errorReplyScript.path).run(["ignored"], stdin: bigStdin, timeout: 5) }
+        catch { errorReplyMessage = error.localizedDescription }
+        if errorReplyMessage != "specific reply failure" { reviewFailures.append("error reply was hidden by stdin failure") }
+        let unreadTimeoutScript = gcDir.appendingPathComponent("unread-timeout")
+        try Data("#!/bin/sh\nexec 0<&-\nexec /bin/sleep 10\n".utf8).write(to: unreadTimeoutScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: unreadTimeoutScript.path)
+        var unreadTimeoutMessage = ""
+        do { _ = try await EngineClient(enginePathOverride: unreadTimeoutScript.path).run(["ignored"], stdin: bigStdin, timeout: 0.5) }
+        catch { unreadTimeoutMessage = error.localizedDescription }
+        if !unreadTimeoutMessage.contains("打ち切りました") { reviewFailures.append("timeout was hidden by stdin failure") }
+        let testRepo = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_CANVAS_TEST_REPO"]!)
+        let routingSource = try String(contentsOf: testRepo.appendingPathComponent("app/Sources/QuotaCanvasApp/Views/RoutingSettingsView.swift"), encoding: .utf8)
+        let workersSource = routingSource.components(separatedBy: "private func saveWorkersValue").last ?? ""
+        if !workersSource.contains("updateConfig(expectedSource: baseline") { reviewFailures.append("worker saves do not validate the source") }
+        for lang in ["en", "ja"] {
+            let translations = try String(contentsOf: testRepo.appendingPathComponent("app/Resources/\(lang).lproj/Localizable.strings"), encoding: .utf8)
+            for key in ["エンジンの出力が上限を超えました。", "エンジンの終了状態を確認できませんでした。", "エンジンに入力を送信できませんでした。"] {
+                if !translations.contains("\"\(key)\"") { reviewFailures.append("missing \(lang) translation: \(key)") }
+            }
+        }
+        if !reviewFailures.isEmpty { print("Review regressions: " + reviewFailures.joined(separator: "; ")) }
+        check(reviewFailures.isEmpty, "review regressions: \(reviewFailures.joined(separator: "; "))")
+
         let stdinStartedAt = Date()
         var stdinHolderFailed = false
         do {
             _ = try await EngineClient(enginePathOverride: stdinHolderScript.path)
                 .run(["ignored"], stdin: bigStdin, timeout: 5)
-        } catch { stdinHolderFailed = true }
+        } catch { stdinHolderFailed = error.localizedDescription.contains("入力を送信できません") }
         let stdinElapsed = Date().timeIntervalSince(stdinStartedAt)
         check(stdinElapsed < 20,
               "a large stdin write gives up when only a non-reading grandchild holds the pipe")
@@ -1834,7 +1875,7 @@ struct RegressionTests {
         do {
             _ = try await EngineClient(enginePathOverride: exitScript.path)
                 .run(["ignored"], stdin: bigStdin, timeout: 5)
-        } catch { unreadFailed = true }
+        } catch { unreadFailed = error.localizedDescription.contains("入力を送信できません") }
         check(unreadFailed, "unread stdin fails without SIGPIPE death")
 
         // 指摘 1: EOF を迎えた読み口は open から外れるだけで閉じられていなかった。
@@ -2338,7 +2379,7 @@ struct RegressionTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: emptyRefreshScript.path)
         var emptyRefreshFailed = false
         do { try await EngineClient(enginePathOverride: emptyRefreshScript.path).refresh() }
-        catch { emptyRefreshFailed = true }
+        catch { emptyRefreshFailed = error.localizedDescription.contains("応答を解釈できません") }
         check(emptyRefreshFailed, "refresh requires the requested field")
 
         let failedWaitClient = EngineClient(enginePathOverride: "/bin/sh", waitForChild: { pid, status, options in
@@ -2348,18 +2389,19 @@ struct RegressionTests {
         })
         var waitFailed = false
         do { _ = try await failedWaitClient.run(["-c", "exit 0"]) }
-        catch { waitFailed = true }
+        catch { waitFailed = error.localizedDescription.contains("終了状態を確認できません") }
         check(waitFailed, "a waitpid failure cannot become a successful exit")
 
         var oversizedFailed = false
         do {
             _ = try await EngineClient(enginePathOverride: "/usr/bin/python3")
                 .run(["-c", "import sys; sys.stdout.write('x' * (9 * 1024 * 1024))"], timeout: 5)
-        } catch { oversizedFailed = true }
+        } catch { oversizedFailed = error.localizedDescription.contains("出力が上限を超えました") }
         check(oversizedFailed, "oversized output fails the run")
 
-        let hookScript = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("plugins/quota-canvas-routing/scripts/session-start.sh")
+        let previousWorkingDirectory = FileManager.default.currentDirectoryPath
+        check(FileManager.default.changeCurrentDirectoryPath(gcDir.path), "test changes its working directory")
+        let hookScript = testRepo.appendingPathComponent("plugins/quota-canvas-routing/scripts/session-start.sh")
         let failedHook = gcDir.appendingPathComponent("failed-hook")
         try Data("#!/bin/sh\nprintf partial\nexit 1\n".utf8).write(to: failedHook)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: failedHook.path)
@@ -2374,6 +2416,7 @@ struct RegressionTests {
         check(hook.terminationStatus == 0 && hookOutput.fileHandleForReading.readDataToEndOfFile().isEmpty,
               "failed session hook discards partial output")
 
+        check(FileManager.default.changeCurrentDirectoryPath(previousWorkingDirectory), "test restores its working directory")
         let staleDir = gcDir.appendingPathComponent("stale-config")
         try FileManager.default.createDirectory(at: staleDir, withIntermediateDirectories: true)
         let staleA = staleDir.appendingPathComponent("a")

@@ -831,12 +831,13 @@ struct RoutingSettingsView: View {
     }
 
     private func saveWorkersValue(_ workers: [ConfigDocument.RoutingWorker]) {
-        guard doc != nil else { return }
+        guard let baseline = doc else { return }
         busy = true
         Task {
             defer { busy = false }
             do {
-                _ = try await client.updateConfig { $0.routingWorkers = workers }
+                let saved = try await client.updateConfig(expectedSource: baseline) { $0.routingWorkers = workers }
+                doc = saved
                 savedWorkers = workers
                 EngineClient.scheduleArtifactReload()
             } catch { alertMessage = error.localizedDescription }

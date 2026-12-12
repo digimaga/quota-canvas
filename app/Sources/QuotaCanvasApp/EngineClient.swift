@@ -392,17 +392,13 @@ final class EngineClient: @unchecked Sendable {
         let outputExceeded = child.outputExceeded
         child.lock.unlock()
 
-        if waitFailed || outputExceeded {
-            continuation.resume(throwing: EngineError(message: outputExceeded ? "エンジンの出力が上限を超えました。" : "エンジンの終了状態を確認できませんでした。"))
-            return
-        }
-        if let writeError {
-            continuation.resume(throwing: writeError)
-            return
-        }
         if child.didTimeOut {
             continuation.resume(throwing: EngineError(message: String(localized:
                 "エンジンが \(Int(timeout)) 秒で応答しないため打ち切りました: \(args.first ?? "コマンド")")))
+            return
+        }
+        if waitFailed || outputExceeded {
+            continuation.resume(throwing: EngineError(message: outputExceeded ? String(localized: "エンジンの出力が上限を超えました。") : String(localized: "エンジンの終了状態を確認できませんでした。")))
             return
         }
         if exitStatus != 0 {
@@ -412,6 +408,10 @@ final class EngineClient: @unchecked Sendable {
         if let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: outData) {
             // 成功でも {"error": ...} が返ったらエラー扱い
             continuation.resume(throwing: EngineError(message: envelope.error))
+            return
+        }
+        if let writeError {
+            continuation.resume(throwing: writeError)
             return
         }
         continuation.resume(returning: outData)
@@ -485,7 +485,9 @@ final class EngineClient: @unchecked Sendable {
         defer {
             if !completed {
                 child.lock.lock()
-                child.writeError = EngineError(message: "エンジンに入力を送信できませんでした。")
+                if child.writeError == nil {
+                    child.writeError = EngineError(message: String(localized: "エンジンに入力を送信できませんでした。"))
+                }
                 child.lock.unlock()
             }
         }
