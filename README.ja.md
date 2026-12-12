@@ -43,7 +43,7 @@ OpenRouter / DeepSeek / Kimi は公開 API 仕様に基づく実装で、実ア�
 
 Apple Silicon、macOS 14 以上に対応。Homebrew や Python のインストールは不要。
 
-1. [Releases](https://github.com/digimaga/quota-canvas/releases) から最新の `QuotaCanvas-<バージョン>.dmg` をダウンロードする。
+1. [最新リリース](https://github.com/digimaga/quota-canvas/releases/latest)から `QuotaCanvas-<バージョン>.dmg` をダウンロードする。
 2. DMG を開き、QuotaCanvas.app を隣の「Applications」フォルダにドラッグする。
 3. 「アプリケーション」フォルダから QuotaCanvas を開く。Apple の公証を受けていないため、初回は「開発元を確認できません」などと出て開けない。次の手順で許可する。
    - macOS 15 以降: 「システム設定 > プライバシーとセキュリティ」を開き、下の方にある QuotaCanvas の「このまま開く」を押す。
@@ -58,6 +58,17 @@ Apple Silicon、macOS 14 以上に対応。Homebrew や Python のインスト�
 DMG をビルドするには Swift Command Line Tools を用意し、`cd app && ./scripts/build.sh && ./scripts/make-dmg.sh` を実行する。成果物は `app/build/` に作られる。エンジンを同梱しない開発用ビルドは `./scripts/build.sh --no-engine`。
 
 アンインストールは、設定で「エンジンを常駐させる」をオフにしてからアプリを削除する。オフにせず削除した場合は `~/Library/LaunchAgents/com.digimaga.quota-canvas.app*.plist` の各ラベルを `launchctl bootout` で停止してから plist を削除する。
+
+### v0.5.1 の主な変更
+
+- 「今すぐ画面に反映」で、更新依頼の受付と利用量の反映完了を区別して表示する。
+- 自動取得と手動取得が重なると履歴の更新が失われる不具合を修正した。Claude や Codex から利用量が空で返った場合は、直前の正常な値を保持する。
+- 設定の保存で未対応の項目やコメントが消える場合は、保存前に確認を求め、元の設定をバックアップする。
+- OpenCode Go や Command Code Go などで、利用ペースの表示、振り分け、余り通知の判定を同じ 30 日枠の基準にそろえた。
+- Gemini も残量や利用ペースに応じて振り分け先になる。「使い切り」モードで期限を省略した場合は、対象枠の次回リセットまで有効になる。
+- Codex の利用枠を使い切った後も、有料クレジットの残高があれば振り分け先に含める設定を追加した。既定ではオフ。
+
+詳しくは [v0.5.1 のリリースノート](https://github.com/digimaga/quota-canvas/releases/tag/v0.5.1)を参照。
 
 ## TURZX 画面（任意）
 
@@ -140,6 +151,8 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 
 - `service_status`（既定 `enabled = true`）は公式 status ページ（Claude / OpenAI(Codex) / Gemini）の障害情報を、画面のサービス名の横の小さな印と `status.json` の `service_status` に添える。情報提供だけで、振り分け・推奨・`gate` の判定は変えない。認証なしで 30 分に 1 回まで読む（失敗したときは 5 分後に再試行）。2 時間更新できない値は `unknown` にして印を消す。
 - `providers.*.enabled` / `providers.*.windows` でプロバイダの有効・無効と表示する窓を指定する。窓が空の `[]` なら全部。`--only` / `--interval` / `--redraw` は設定ファイルより優先し、`--config PATH` で設定の場所を変えられる。
+
+設定を保存すると未対応の項目やコメントが消える場合、アプリが確認を求める。保存を続けると、設定ファイルと同じ場所に元のファイルを `config.toml.bak-YYYYmmdd-HHMMSS` のような日時付きの名前で保存し、新しい順に 5 件を残す。
 
 メニューバーアプリとの連携は [docs/app-contract.md](docs/app-contract.md) を参照。`run` は再描画のたびに `~/Library/Application Support/quota-canvas/` へ `status.json` と `frame.png` を原子的に書く。`display.paused = true` の間は画面に送らず、`status.json` だけを更新する。アプリは `detect --json` / `config --json` / `config --set-json` / `set-key` / `refresh` でエンジンを操作する。
 
@@ -274,7 +287,7 @@ gemini = ["gemini:weekly", "gemini:5h"]
 
 ワーカー名は 1〜40 文字の英数字、`.`、`_`、`-` を使う。`config --json` は表示順を `routing.worker_order` にも出力する。`config --set-json` では `routing.workers` に `{"name": ..., "windows": [...]}` の配列も使え、配列の順序が優先される。オブジェクト形式では `worker_order` で順序を指定できる。
 
-ワーカーは監視のみにもできる（`routing mode NAME off`、またはアプリの「振り分け」タブの「監視のみ」）。監視のみのワーカーも取得と表示は続くが、判定は `stop`（`routing line` では `monitor only` と出る）になり、`routing check` は使い切りと同じく exit 3。その provider を使うワーカーがすべて監視のみなら、カードはペースの状態語の代わりに中立色の「監視のみ」バッジを出し、「今使う先」の候補からも外れる（routing が有効なとき）。残高専用の OpenRouter・DeepSeek・Kimi は設定できない。Muse のワーカーは設定に関係なく自動で監視のみになり、変更はできない（アプリにはモード選択ではなく固定の説明が出る）。Gemini は逆の例で、利用規約上ほかの AI エージェントからの呼び出しが認められないため、Gemini だけをデータ元とするワーカーは残量があって常に `stop`（reason `no_agent`・`AI利用不可`）になる。カードのペース表示・使い切りモードなど利用者向けの設定と表示は今までどおり。
+ワーカーは監視のみにもできる（`routing mode NAME off`、またはアプリの「振り分け」タブの「監視のみ」）。監視のみのワーカーも取得と表示は続くが、判定は `stop`（`routing line` では `monitor only` と出る）になり、`routing check` は使い切りと同じく exit 3。その provider を使うワーカーがすべて監視のみなら、カードはペースの状態語の代わりに中立色の「監視のみ」バッジを出し、「今使う先」の候補からも外れる（routing が有効なとき）。残高専用の OpenRouter・DeepSeek・Kimi は設定できない。Muse のワーカーは設定に関係なく自動で監視のみになり、変更はできない（アプリにはモード選択ではなく固定の説明が出る）。Gemini は利用枠と設定に応じて振り分けを判定する。表示だけに使う場合は、対象ワーカーを「監視のみ」にする。
 
 任意で、モデル台帳を設定の順に書くと、モデルごとに使う枠・編集の可否・役割・呼び方をセッション開始時に出せる。
 
@@ -358,7 +371,7 @@ deepseek = ["local:myserver"]         # 空き = boost、待ちあり = stop、�
 .venv/bin/quota-canvas routing check gemini --json   # JSON で表示
 .venv/bin/quota-canvas routing burn                  # 有効な使い切りモードを一覧
 .venv/bin/quota-canvas routing burn --json           # 一覧を JSON で表示
-.venv/bin/quota-canvas routing burn gemini on        # 本日 23:59 まで有効
+.venv/bin/quota-canvas routing burn gemini on        # 次回リセットまで有効
 .venv/bin/quota-canvas routing burn gemini on --until 18:00  # HH:MM または ISO 8601
 .venv/bin/quota-canvas routing burn gemini off       # 解除
 .venv/bin/quota-canvas routing mode                  # ワーカーのモードを一覧
@@ -369,7 +382,7 @@ deepseek = ["local:myserver"]         # 空き = boost、待ちあり = stop、�
 
 `line` / `check` は `~/Library/Application Support/quota-canvas/status.json` を読み、サービスから取得しない。`run` が更新する `status.json` には有効時に `routing` とその `line` が書かれる。`line` は常に終了コード 0、無効時は無出力。`check` は `stop` で 3、それ以外は 0。通常は `stop` / `reserve` / `unknown` の注意を標準エラーに出し、`go` / `boost` は無出力。`--json` では判定を標準出力に出し、終了コードは同じ。無効時も無出力で 0。無効な名前は 2（有効な名前は既知のプロバイダ名・設定したワーカー名・モデル名。`enabled = false` のモデルは 3）。`QUOTA_GATE_FORCE=1` は `check` を無条件で通す。`--status PATH` / `QUOTA_STATUS_PATH` で主ファイル、`--fallback-status PATH` / `QUOTA_STATUS_FALLBACK` で主が使えないときの予備を指定できる。
 
-使い切りモードは期限内の `reserve` / `go` / `boost` を `boost` にするが、`stop` / `unknown` は変えない。状態は同ディレクトリの `routing-burn.json` に保存する。ワーカーを明示した場合、`on` で指定できるのはその名前のみ。設定から削除した名前でも、有効な使い切りモードが残っていれば `off` で解除できる。`--until` に HH:MM で過去の時刻を指定すると翌日のその時刻、ISO 8601 で過去を指定するとエラー（終了コード 2）。`burn --json` は一覧または変更後の有効な設定を JSON で返す。
+使い切りモードは期限内の `reserve` / `go` / `boost` を `boost` にするが、`stop` / `unknown` は変えない。状態は同ディレクトリの `routing-burn.json` に保存する。`--until` を省略すると、ワーカーの判定に使う代表枠の次回リセットが期限になる。リセット時刻が分からない間は、時刻が分かって期限が決まるか、手動で解除するまで有効。ワーカーを明示した場合、`on` で指定できるのはその名前のみ。設定から削除した名前でも、有効な使い切りモードが残っていれば `off` で解除できる。`--until` に HH:MM で過去の時刻を指定すると翌日のその時刻、ISO 8601 で過去を指定するとエラー（終了コード 2）。`burn --json` は一覧または変更後の有効な設定を JSON で返す。
 
 `routing mode` はワーカーごとのモード（`standard`・`burn`（期限つき）・`off`＝監視のみ。上記）を一覧し、同じ形で設定もできる。`--json` は `{"modes": [...]}` を返す。`standard` は使い切りと監視のみの両方を解除し、`burn` は監視のみを解除して期限を設定する。監視のみの名前は `routing-burn.json` と同じ場所の `routing-off.json` に保存する。Muse だけのワーカーは `"auto": true` 付きで一覧に出て、変更しようとすると exit 2。
 
@@ -450,5 +463,3 @@ Swift の検査には macOS と Swift Command Line Tools が必要で、アプ�
 ## ライセンス
 
 MIT（[LICENSE](LICENSE)）。TURZX 通信には [phstudy/turing-smart-screen-cli](https://github.com/phstudy/turing-smart-screen-cli)（MIT）を固定コミットの依存として使用する。利用枠表示は [nuitsjp/token-dashboard](https://github.com/nuitsjp/token-dashboard)（Windows 版）を参考にした。
-
-設定保存で未知の項目やコメントが消える場合は警告し、了承すると元のファイルを `config.toml.bak-YYYYmmdd-HHMMSS` に残し、新しい方から5個まで保存します。

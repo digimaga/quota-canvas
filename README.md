@@ -43,7 +43,7 @@ OpenRouter, DeepSeek, and Kimi follow public API specifications and have not bee
 
 Requires Apple Silicon and macOS 14 or later. No Homebrew or Python installation is needed.
 
-1. Download the latest `QuotaCanvas-<version>.dmg` from [Releases](https://github.com/digimaga/quota-canvas/releases).
+1. Download `QuotaCanvas-<version>.dmg` from the [latest release](https://github.com/digimaga/quota-canvas/releases/latest).
 2. Open the DMG and drag QuotaCanvas.app onto the Applications folder next to it.
 3. Open QuotaCanvas from Applications. The app is not notarized by Apple, so the first launch is blocked with a message such as "cannot verify the developer". Allow it as follows:
    - macOS 15 or later: open System Settings > Privacy & Security, scroll down, and click "Open Anyway" for QuotaCanvas.
@@ -58,6 +58,17 @@ In Display settings, control the bundled background engine and TURZX screen. If 
 To build the DMG, install Swift Command Line Tools, then run `cd app && ./scripts/build.sh && ./scripts/make-dmg.sh`. The output is in `app/build/`. For a development build without the engine, use `./scripts/build.sh --no-engine`.
 
 To uninstall, turn off “Run the engine in the background” in settings before deleting the app. If the app was deleted first, use `launchctl bootout` on each label in `~/Library/LaunchAgents/com.digimaga.quota-canvas.app*.plist`, then delete those plists.
+
+### What's new in v0.5.1
+
+- The refresh button distinguishes an accepted request from a completed usage update.
+- Fixed a bug that could drop history updates when automatic and manual fetches overlapped. Empty Claude or Codex responses now preserve the last valid readings.
+- The app warns before a settings save would discard unknown keys or comments. If you proceed, it keeps a timestamped backup of the original file.
+- For services such as OpenCode Go and Command Code Go, quota cards, routing, and alerts about unused quota now follow the same 30-day quota rule.
+- Gemini workers now follow the usual quota and pacing rules. Burn mode now defaults to the next reset of the selected quota window.
+- You can opt in to keeping Codex eligible for routing after reaching the quota limit if paid credits remain. This option is off by default.
+
+See the [v0.5.1 release notes](https://github.com/digimaga/quota-canvas/releases/tag/v0.5.1) for more details.
 
 ## TURZX screen (optional)
 
@@ -140,6 +151,8 @@ The config file is `~/.config/quota-canvas/config.toml`; see [config.example.tom
 
 - `service_status` (default `enabled = true`) adds incidents from the official status pages (Claude, OpenAI/Codex, Gemini) to the panel as a small mark beside the service name, and to `status.json` as `service_status`. It is informational only — routing, recommendations and `gate` never change because of it. Sources are read without credentials at most every 30 minutes (5 minutes after a failure); a value that cannot be refreshed for 2 hours becomes `unknown` and the mark disappears.
 - `providers.*.enabled` / `providers.*.windows` enable services and select their windows; an empty `[]` means all windows. `--only` / `--interval` / `--redraw` override the config, and `--config PATH` selects another config file.
+
+When saving settings would discard unknown keys or comments, the app asks for confirmation. If you proceed, the original file is backed up alongside the config with a timestamp, as in `config.toml.bak-YYYYmmdd-HHMMSS`. QuotaCanvas keeps the five newest backups.
 
 See [docs/app-contract.md](docs/app-contract.md) for menu bar app integration. On every redraw, `run` atomically writes `status.json` and `frame.png` under `~/Library/Application Support/quota-canvas/`. While `display.paused = true`, it sends nothing to the screen and updates only `status.json`. The app controls the engine via `detect --json` / `config --json` / `config --set-json` / `set-key` / `refresh`.
 
@@ -276,7 +289,7 @@ Each worker is a list of window IDs; a trailing `*` matches a prefix. Configurat
 
 Worker names use 1–40 ASCII letters, digits, `.`, `_`, or `-`. `config --json` also returns the display order in `routing.worker_order`. `config --set-json` accepts `routing.workers` as an array of `{"name": ..., "windows": [...]}` objects, whose order takes priority; for an object, `worker_order` can specify the order.
 
-A worker can be kept for monitoring only — still fetched and displayed, but excluded from routing — with `routing mode NAME off` or the "Monitor only" section of the app's Routing tab. Its verdict is `stop` (shown as `monitor only`), so `routing check` exits 3 as for an exhausted worker. When every worker using a provider is monitor only, that provider's cards show a neutral "Monitor only" badge instead of the pace status, and the service is dropped from the "use now" recommendation (while routing is enabled). Balance-only providers (OpenRouter, DeepSeek, Kimi) cannot be set. Muse workers are monitor-only automatically regardless of settings, and the app shows a fixed note instead of a mode picker for them. Gemini is the opposite case: its terms of use do not allow calling it from other AI agents, so workers fed only by Gemini are always judged `stop` (reason `no_agent`, shown as `not for AI agents`) even with quota left, while their cards, pacing display and burn/mode settings stay as they are.
+A worker can be kept for monitoring only — still fetched and displayed, but excluded from routing — with `routing mode NAME off` or the "Monitor only" section of the app's Routing tab. Its verdict is `stop` (shown as `monitor only`), so `routing check` exits 3 as for an exhausted worker. When every worker using a provider is monitor only, that provider's cards show a neutral "Monitor only" badge instead of the pace status, and the service is dropped from the "use now" recommendation (while routing is enabled). Balance-only providers (OpenRouter, DeepSeek, Kimi) cannot be set. Muse workers are monitor-only automatically regardless of settings, and the app shows a fixed note instead of a mode picker for them. Gemini workers follow the usual quota and routing rules. To keep a worker visible without routing tasks to it, select “Monitor only”.
 
 Optionally list models in configuration order to show their shared quota, capabilities and invocation at session start:
 
@@ -362,7 +375,7 @@ When a configured API key is sent to a non-loopback HTTP endpoint, the process l
 .venv/bin/quota-canvas routing check gemini --json   # JSON output
 .venv/bin/quota-canvas routing burn                  # list active burn modes
 .venv/bin/quota-canvas routing burn --json           # list as JSON
-.venv/bin/quota-canvas routing burn gemini on        # enable until 23:59 today
+.venv/bin/quota-canvas routing burn gemini on        # enable until the next reset
 .venv/bin/quota-canvas routing burn gemini on --until 18:00  # HH:MM or ISO 8601
 .venv/bin/quota-canvas routing burn gemini off       # disable
 .venv/bin/quota-canvas routing mode                  # list worker modes
@@ -373,7 +386,7 @@ When a configured API key is sent to a non-loopback HTTP endpoint, the process l
 
 `line` and `check` read `~/Library/Application Support/quota-canvas/status.json`; they do not fetch usage from services. When enabled, `run` writes `routing`, including its `line`, to `status.json`. `line` always exits 0 and is silent when disabled. `check` exits 3 for `stop` and 0 otherwise. Normally, `stop` / `reserve` / `unknown` print a note to stderr, while `go` / `boost` are silent. With `--json`, the verdict is printed to stdout with the same exit codes. It is also silent and exits 0 when disabled. An invalid name exits 2; valid names are known provider names, configured worker names or model names (a model with `enabled = false` exits 3). `QUOTA_GATE_FORCE=1` bypasses `check`. Use `--status PATH` / `QUOTA_STATUS_PATH` for the primary file and `--fallback-status PATH` / `QUOTA_STATUS_FALLBACK` for a backup when the primary cannot be used.
 
-While active, burn mode turns `reserve` / `go` / `boost` into `boost`, but leaves `stop` and `unknown` unchanged. Its state is saved in `routing-burn.json` in the same directory. When workers are explicitly configured, `on` accepts only their names. An active entry can still be cleared with `off` after its name has been removed from the configuration. A past `--until` time in HH:MM form means that time tomorrow; a past ISO 8601 time is an error (exit code 2). `burn --json` returns the active entries as JSON for both listing and after a change.
+While active, burn mode turns `reserve` / `go` / `boost` into `boost`, but leaves `stop` and `unknown` unchanged. Its state is saved in `routing-burn.json` in the same directory. Without `--until`, the next reset of the worker's representative quota window sets the deadline. If that time is unknown, the mode stays active until a deadline becomes known or you turn it off. When workers are explicitly configured, `on` accepts only their names. An active entry can still be cleared with `off` after its name has been removed from the configuration. A past `--until` time in HH:MM form means that time tomorrow; a past ISO 8601 time is an error (exit code 2). `burn --json` returns the active entries as JSON for both listing and after a change.
 
 `routing mode` lists each worker's mode — `standard`, `burn` (with its deadline), or `off` (monitor only, described above) — and sets it the same way; `--json` returns `{"modes": [...]}`. `standard` clears both burn and monitor-only, and `burn` clears monitor-only. Monitor-only names are kept in `routing-off.json` next to `routing-burn.json`. Workers whose data comes only from Muse are listed with `"auto": true` and cannot be changed (exit 2).
 
@@ -454,5 +467,3 @@ The Swift checks require macOS and Swift Command Line Tools; they do not build t
 ## License
 
 MIT ([LICENSE](LICENSE)). TURZX communication uses [phstudy/turing-smart-screen-cli](https://github.com/phstudy/turing-smart-screen-cli) (MIT), pinned to a commit. The quota display was inspired by [nuitsjp/token-dashboard](https://github.com/nuitsjp/token-dashboard) for Windows.
-
-Saving settings warns before discarding unknown keys or comments; accepting saves the original as `config.toml.bak-YYYYmmdd-HHMMSS` and retains the five newest backups.
