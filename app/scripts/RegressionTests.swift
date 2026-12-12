@@ -2306,6 +2306,28 @@ struct RegressionTests {
             beforeEdit: srSplitStash, confirmedSlots: srOtherCol.slots).isEmpty,
               "a stash is not restored into a different column")
 
+        // 初回配置は復元後も検出が終わるまで編集できない。
+        let initialLayout = try ConfigDocument(data: Data(#"{"layout":{"panels":[{"main":"alpha:week","size":"large"},{"main":"beta:day","size":"large"},{"main":"gamma:day","size":"large"}]}}"#.utf8))
+        let restoredLayout = LayoutSettingsView.controlState(confirmed: initialLayout, status: [])
+        check(LayoutSettingsView.panelsForSave(slots: restoredLayout.slots, splits: restoredLayout.splits).count == 3, "initial manual layout is restored")
+        check(!LayoutSettingsView.canEdit(loading: true, busy: false), "detection blocks editing")
+        check(LayoutSettingsView.canEdit(loading: false, busy: false), "detection completion permits editing")
+        check(!LayoutSettingsView.canEdit(loading: false, busy: true), "saving blocks editing")
+
+        let suiteName = "quota-canvas-regression-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        for language in ["ja", "en", "auto"] {
+            DisplaySettingsView.applyAppleLanguages(language, defaults: isolatedDefaults)
+            let expected: [String]? = language == "auto" ? nil : [language]
+            check(isolatedDefaults.stringArray(forKey: "AppleLanguages") == expected, "confirmed language is synchronized: \(language)")
+        }
+        DisplaySettingsView.applyAppleLanguages("ja", defaults: isolatedDefaults)
+        DisplaySettingsView.applyAppleLanguages(nil, defaults: isolatedDefaults)
+        check(isolatedDefaults.stringArray(forKey: "AppleLanguages") == ["ja"], "unconfirmed language does not replace confirmed language")
+        DisplaySettingsView.applyAppleLanguages("en", defaults: isolatedDefaults)
+        check(isolatedDefaults.stringArray(forKey: "AppleLanguages") == ["en"], "reloaded confirmed language replaces previous value")
+
         print("Regression checks: \(checks) passed")
     }
 }
