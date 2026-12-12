@@ -28,7 +28,7 @@ from .config import (
     DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, apply_config_changes, brightness_for, config_from_dict,
     config_to_dict, format_toml, load_config, save_config, sleep_for, wants_bedtime,
 )
-from .atomic import atomic_write
+from .atomic import atomic_write, private_mode
 from .history import History, _parse_iso
 from .hooks import HookRunner
 from .lastgood import LastGood
@@ -498,7 +498,8 @@ class Poller:
                     else:
                         saved[pid] = {"until": until.isoformat(), "count": count}
                     payload = (json.dumps(saved, ensure_ascii=False) + "\n").encode("utf-8")
-                    atomic_write(self._backoff_path, lambda handle: handle.write(payload))
+                    atomic_write(self._backoff_path, lambda handle: handle.write(payload),
+                                 mode=private_mode(self._backoff_path))
             self._local_backoff.discard(pid)
             return updated
         except OSError as exc:

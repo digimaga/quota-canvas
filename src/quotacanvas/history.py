@@ -28,7 +28,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from .atomic import atomic_write
+from .stored_datetime import _as_utc, _parse_iso, _to_iso
+from .atomic import atomic_write, private_mode
 from .filecache import UNREAD, file_state, unchanged
 from .platform_support.config_lock import history_lock
 from .platform_support.paths import data_dir
@@ -49,29 +50,6 @@ MIN_GAP = timedelta(minutes=10)       # always sample at least this often
 PRUNE_INTERVAL = timedelta(hours=1)   # rewrite the file at most this often
 MAX_PENDING_PERIODS = 32              # periods へ保存できず保持する閉期間の上限
 PENDING_FILENAME = "periods-pending.json"  # 保留中の閉期間の退避先 (history.jsonl と同じフォルダ)
-
-
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _to_iso(value: Optional[datetime]) -> Optional[str]:
-    return _as_utc(value).isoformat() if value is not None else None
-
-
-def _parse_iso(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except (ValueError, OverflowError):
-        return None
-    return _as_utc(parsed)
 
 
 def _same_reset(a: Optional[datetime], b: Optional[datetime]) -> bool:
@@ -104,15 +82,20 @@ def decode_line(line: str) -> Optional[Sample]:
         at = _parse_iso(obj["t"])
         if at is None:
             return None
+        if not isinstance(obj.get("w"), str) or isinstance(obj.get("u"), bool):
+            return None
         used = float(obj["u"])
         if not math.isfinite(used):
             return None  # NaN/inf は JSON としても表示値としても扱わない
         resets_raw = obj.get("r")
+        resets = _parse_iso(resets_raw)
+        if resets_raw is not None and resets is None:
+            return None
         return Sample(
-            str(obj["w"]),
+            obj["w"],
             at,
             used,
-            _parse_iso(resets_raw) if resets_raw else None,
+            resets,
         )
     except (KeyError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
         return None
@@ -410,7 +393,7 @@ class History:
         try:
             payload = json.dumps(entries, ensure_ascii=False,
                                  separators=(",", ":"), allow_nan=False)
-            atomic_write(self._pending_path, write)
+            atomic_write(self._pending_path, write, mode=private_mode(self._pending_path))
         except (OSError, ValueError) as exc:
             self._pending_dirty = True
             log.warning("保留ファイルに書けません: %s", exc)
@@ -430,7 +413,7 @@ class History:
         解析し直す (古い解析結果を返さない)。"""
         self._invalidate()
         try:
-            with self.path.open("a+b") as handle:
+            with os.fdopen(os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600), "a+b") as handle:
                 if handle.tell():
                     handle.seek(-1, os.SEEK_END)
                     if handle.read(1) != b"\n":
@@ -457,7 +440,7 @@ class History:
                     handle.write((encode_sample(sample) + "\n").encode("utf-8"))
 
             try:
-                atomic_write(self.path, write)
+                atomic_write(self.path, write, mode=private_mode(self.path))
             except OSError as exc:
                 # 次回また試せるよう _last_prune を進めない。
                 log.warning("history.jsonl を整理できません: %s", exc)

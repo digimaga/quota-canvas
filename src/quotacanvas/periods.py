@@ -22,7 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, List, Optional
 
-from .atomic import atomic_write
+from .stored_datetime import _as_utc, _parse_iso, _to_iso
+from .atomic import atomic_write, private_mode
 from .filecache import UNREAD, file_state, unchanged
 from .platform_support.config_lock import history_lock
 from .platform_support.paths import data_dir
@@ -43,29 +44,6 @@ class ClosedPeriod:
     resets_at: Optional[datetime]   # その期間のリセット時刻 (不明なら None)
     used: float                     # 期間終了時点の使用率 (%)
     closed_at: datetime             # 期間の終わり (次の期間の最初のサンプル時刻) を検知した時刻
-
-
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _to_iso(value: Optional[datetime]) -> Optional[str]:
-    return _as_utc(value).isoformat() if value is not None else None
-
-
-def _parse_iso(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except (ValueError, OverflowError):
-        return None
-    return _as_utc(parsed)
 
 
 def _same_reset(a: Optional[datetime], b: Optional[datetime]) -> bool:
@@ -95,12 +73,18 @@ def decode_entry(obj: Any) -> Optional[ClosedPeriod]:
     closed_at = _parse_iso(obj.get("closed_at"))
     if closed_at is None:
         return None
+    if not isinstance(obj.get("window_id"), str) or isinstance(obj.get("used"), bool):
+        return None
+    resets_raw = obj.get("resets_at")
+    resets = _parse_iso(resets_raw)
+    if resets_raw is not None and resets is None:
+        return None
     used = float(obj["used"])
     if not math.isfinite(used):
         return None  # NaN/inf は「前回の使用率」として扱わない
     return ClosedPeriod(
-        str(obj["window_id"]),
-        _parse_iso(obj.get("resets_at")),
+        obj["window_id"],
+        resets,
         used,
         closed_at,
     )
@@ -251,7 +235,7 @@ class Periods:
                 handle.write((encode_period(entry) + "\n").encode("utf-8"))
 
         try:
-            atomic_write(self.path, write)
+            atomic_write(self.path, write, mode=private_mode(self.path))
         except OSError as exc:
             log.warning("periods.jsonl に保存できません: %s", exc)
             return False

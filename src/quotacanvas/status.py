@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
-from .atomic import atomic_write as _atomic_write
+from .atomic import atomic_write as _atomic_write, private_mode
 from .platform_support.paths import data_dir
 from .config import Config
 from .gate import (burn_providers, credit_providers, evaluate, format_line, format_model_lines,
@@ -445,7 +445,7 @@ def write_status(payload: Dict[str, Any], path: Path = STATUS_PATH) -> None:
     allow_nan=False で ValueError にし、壊れたファイルは書かない。"""
     data = (json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
             + "\n").encode("utf-8")
-    _atomic_write(path, lambda handle: handle.write(data))
+    _atomic_write(path, lambda handle: handle.write(data), mode=private_mode(path))
 
 
 def write_frame(img: Any, path: Path = FRAME_PATH) -> None:

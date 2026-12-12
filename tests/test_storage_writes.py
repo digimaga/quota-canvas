@@ -165,11 +165,11 @@ def _run_transaction(kind, path, provider, connection, *, pause=False,
         module = periods_mod if kind in {"periods", "custom"} else history_mod
         replace = module.atomic_write
 
-        def paused_write(target, write):
+        def paused_write(target, write, **kwargs):
             if target == (periods_path or path):
                 connection.send("before-replace")
                 assert connection.recv() == "continue"
-            return replace(target, write)
+            return replace(target, write, **kwargs)
 
         module.atomic_write = paused_write
     else:
