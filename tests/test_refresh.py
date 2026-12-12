@@ -1117,3 +1117,61 @@ def test_run_boundary_success_right_after_boundary_skips_30s_refetch(monkeypatch
     assert [mono for mono, _ in calls] == [0.0, 30.0]
     assert fetches is not None
     assert fetches.done_pairs() == [("claude", boundary)]
+
+
+def test_run_periodic_fetch_precedes_redraw(monkeypatch, tmp_path):
+    calls = _run_loop(monkeypatch, tmp_path, FakeClock(limit=65),
+                      config_text="[poll]\ninterval = 60\nredraw = 600\n")
+    assert [mono for mono, _ in calls] == [0.0, 60.0]
+
+
+@pytest.mark.parametrize("count", [1, 65])
+def test_run_initial_expired_boundaries_refetched_once(monkeypatch, tmp_path, count):
+    boundaries = [BOUNDARY_BASE - timedelta(seconds=120 + i) for i in range(count)]
+    calls, _, _ = _run_boundary_loop(
+        monkeypatch, tmp_path, FakeClock(limit=70), boundaries[0],
+        windows={"claude": boundaries},
+        config_text="[poll]\ninterval = 3600\nredraw = 600\n")
+    assert [mono for mono, _ in calls] == [0.0, 0.0]
+
+
+def test_consume_request_deleted_by_other_consumer(monkeypatch, tmp_path):
+    target = tmp_path / "refresh-request"
+    target.touch()
+    unlink = Path.unlink
+    consumed = []
+
+    def racing_unlink(path, *args, **kwargs):
+        if path == target:
+            consumed.append(refresh.consume_refresh_request(target))
+        return unlink(path, *args, **kwargs)
+
+    def other_unlink(path, *args, **kwargs):
+        monkeypatch.setattr(Path, "unlink", unlink)
+        return racing_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", other_unlink)
+    assert refresh.consume_refresh_request(target) is False
+    assert consumed == [True]
+
+
+@pytest.mark.parametrize("first", ["refresh", "status"])
+def test_refresh_and_status_paths_match_across_import_order(tmp_path, first):
+    import os
+    import subprocess
+    import sys
+
+    script = '''
+import importlib
+import sys
+first = sys.argv[1]
+importlib.import_module("quotacanvas." + first)
+if first == "refresh":
+    assert "quotacanvas.status" not in sys.modules
+from quotacanvas import refresh, status
+assert refresh.DATA_DIR == status.DATA_DIR
+refresh.request_refresh()
+assert refresh.consume_refresh_request()
+'''
+    env = dict(os.environ, HOME=str(tmp_path))
+    subprocess.run([sys.executable, "-B", "-c", script, first], env=env, check=True)

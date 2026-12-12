@@ -86,6 +86,22 @@ def _boundary_usages(cfg: Config, usages: List[ProviderUsage]) -> List[ProviderU
             if u.provider in enabled or u.provider.startswith("local:")]
 
 
+def _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
+               deferred_fetch, local_deadline, reset_at, next_fetch):
+    """次の描画・延期取得・ローカル取得・境界までの待ち時間を返す。"""
+    if sleeping:
+        return redraw
+    waits = [redraw, max(0.0, next_draw - now_mono),
+             max(0.0, next_fetch - now_mono)]
+    if deferred_fetch is not None:
+        waits.append(max(0.0, deferred_fetch - now_mono))
+    if local_deadline is not None:
+        waits.append(max(0.0, local_deadline - now_mono))
+    if reset_at is not None:
+        waits.append(max(0.0, (reset_at - now).total_seconds() - (now_mono - mono)))
+    return min(waits)
+
+
 class ResetFetches:
     """リセット境界ごとの追加取得の予定と記録 (run ループ用)。
 
@@ -167,8 +183,11 @@ class ResetFetches:
         """
         fresh = {u.provider for u in results
                  if u.error is None and u.stale_error is None}
+        pairs = list(self._pairs(before))
+        # 一度に観測した境界はすべて保持し、上限から漏れた境界の連続取得を防ぐ。
+        self.limit = max(self.limit, len(pairs))
         seen = set()
-        for pair in self._pairs(before):
+        for pair in pairs:
             if pair[1] > now:
                 continue
             seen.add(pair)
@@ -580,11 +599,14 @@ class Poller:
         result = [providers.devin.with_free_limit(u, now) for u in result]
         # リセット時刻を過ぎた窓はリセット済みとして返す (保存済みの last-good・
         # 履歴は API の値のまま)。API が古い期間を返し続けても上限超過にしない。
+        self.boundary_usages = list(result)
         result = [_rolled_usage(u, now) for u in result]
         if self.local:
             # ローカル LLM サーバーは last-good (通信失敗時の前回値) を使わず、
             # 今の状態または失敗をそのまま返す。空きは分単位で変わるため。
-            result.extend(self.fetch_local(now))
+            local = self.fetch_local(now)
+            self.boundary_usages.extend(local)
+            result.extend(local)
         return result
 
     def fetch_local(self, now: datetime) -> List[ProviderUsage]:
@@ -2261,6 +2283,7 @@ def main(argv=None) -> int:
         return 0 if cards else 1
 
     usages: List[ProviderUsage] = []
+    boundary_usages: List[ProviderUsage] = []
     next_fetch = 0.0
     next_draw = 0.0  # 次の描画期限 (monotonic)。ローカル枠の変化時は待たずに描く
     last_fetch: Optional[float] = None  # 最後に利用量を取り直した monotonic 時刻
@@ -2365,7 +2388,7 @@ def main(argv=None) -> int:
             # 同じ境界では 1 回だけ (ResetFetches が記録する)。生の usages を使う
             # (rolled_over をかけた表示用の値だと、境界を過ぎた瞬間に次の期間へ
             # 繰り越されてしまい、境界を検出できないため)。
-            if reset_fetches.due(_boundary_usages(cfg, usages), now):
+            if reset_fetches.due(_boundary_usages(cfg, boundary_usages), now):
                 due = True
             if now_lang != lang:
                 # 表示言語が変わった周回: 取得済みの窓ラベルやエラー文が古い言語
@@ -2409,9 +2432,10 @@ def main(argv=None) -> int:
                 # 取得の結果を見てから provider ごとに完了にする。失敗 (429・
                 # stale_error 付きの last-good) やバックオフ中のスキップは完了に
                 # しないので、その provider は次の成功まで境界を残す。
-                reset_before = _boundary_usages(cfg, usages)
+                reset_before = _boundary_usages(cfg, boundary_usages)
                 usages = poller.fetch(now)
-                reset_fetches.mark_result(reset_before, usages, now)
+                boundary_usages = poller.boundary_usages
+                reset_fetches.mark_result(reset_before, boundary_usages, now)
                 last_fetch = time.monotonic()
                 last_local_fetch = last_fetch  # 全体取得にはローカル枠も含まれる
                 next_fetch = last_fetch + interval  # 取り直したら定期取得もそこから interval 後へ
@@ -2432,6 +2456,7 @@ def main(argv=None) -> int:
                 # provider が "local:" で始まるものだけを新しい結果に置き換える
                 # (全体取得と同じく末尾に並べる)。
                 usages = [u for u in usages if not u.provider.startswith("local:")] + fresh
+                boundary_usages = [u for u in boundary_usages if not u.provider.startswith("local:")] + fresh
                 local_changed = before != _local_state(usages)
             # local:<名前> は providers.<名前> の有効判定とは別 ([providers.local]
             # 側の enabled で fetch_all が既に絞っている) のでそのまま通す。
@@ -2539,20 +2564,12 @@ def main(argv=None) -> int:
             # 待ち時間を 1 秒刻みに分け、設定変更・反映要求・スリープ状態の変化を監視する。
             # 次の描画期限・次のローカル取得時刻・延期した取り直しの最も早いものまで待つ
             # (眠っている間はローカル取得も延期分も縮めない = 従来どおり redraw のまま)。
-            wait = redraw
-            if not sleeping:
-                now_mono = time.monotonic()
-                wait = min(wait, max(0.0, next_draw - now_mono))
-                if deferred_fetch is not None:
-                    wait = min(wait, max(0.0, deferred_fetch - now_mono))
-                if poller.local and last_local_fetch is not None:
-                    wait = min(wait, max(0.0, last_local_fetch + LOCAL_REFRESH - now_mono))
-                # 次のリセット境界の追加取得 (境界 + RESET_FETCH_DELAY) まで待つ。
-                # 境界は datetime なので、待ちはこの周回の経過時間 (now_mono - mono) を
-                # 引いて monotonic に直す (過去の境界なら 0 になり、次の周回で取得する)。
-                at = reset_fetches.next_at(_boundary_usages(cfg, usages))
-                if at is not None:
-                    wait = min(wait, max(0.0, (at - now).total_seconds() - (now_mono - mono)))
+            now_mono = time.monotonic() if not sleeping else mono
+            local_deadline = (last_local_fetch + LOCAL_REFRESH
+                              if poller.local and last_local_fetch is not None else None)
+            at = reset_fetches.next_at(_boundary_usages(cfg, boundary_usages)) if not sleeping else None
+            wait = _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
+                              deferred_fetch, local_deadline, at, next_fetch)
             wake = wait_for_wakeup(cfg, wait, _sleep_mismatch)
     finally:
         try:
