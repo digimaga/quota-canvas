@@ -53,6 +53,12 @@ actor ConfigSaveLock {
     }
 }
 
+struct EngineSourceChanged: LocalizedError {
+    var errorDescription: String? {
+        String(localized: "エンジンの実行先が変わりました。下書きを確認してから設定を再取得してください。")
+    }
+}
+
 /// Python エンジン（quota-canvas CLI）を Process で呼ぶクライアント。
 /// アプリは AI サービスや USB 画面と直接通信しない。
 final class EngineClient: @unchecked Sendable {
@@ -548,10 +554,11 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    func updateConfig(_ mutate: @escaping (inout ConfigDocument) -> Void) async throws -> ConfigDocument {
+    func updateConfig(expectedSource: ConfigDocument? = nil, _ mutate: @escaping (inout ConfigDocument) -> Void) async throws -> ConfigDocument {
         await Self.configLock.acquire()
         do {
-            let path = URL(fileURLWithPath: enginePath).resolvingSymlinksInPath().path
+            let path = resolvedEnginePath()
+            if let expectedSource, expectedSource.engineSource != path { throw EngineSourceChanged() }
             let original = try await getConfig(path: path)
             var edited = original
             mutate(&edited)
@@ -577,8 +584,15 @@ final class EngineClient: @unchecked Sendable {
     }
 
     private func applyChanges(from original: ConfigDocument, to edited: ConfigDocument, path: String? = nil) async throws -> ConfigDocument {
+        let currentPath = resolvedEnginePath()
+        guard let source = original.engineSource, source == currentPath,
+              path == nil || path == source else { throw EngineSourceChanged() }
         let input = try JSONSerialization.data(withJSONObject: ["original": original.object, "edited": edited.object])
-        return try ConfigDocument(data: await run(["config", "--apply-json"], stdin: input, path: path ?? enginePathRaw))
+        return try ConfigDocument(data: await run(["config", "--apply-json"], stdin: input, path: source), engineSource: source)
+    }
+
+    private func resolvedEnginePath() -> String {
+        URL(fileURLWithPath: enginePath).resolvingSymlinksInPath().path
     }
 
     func notificationCandidates(previous: Data?, current: Data, now: Date, notified: Set<String>) async throws -> [NotificationCandidate] {
@@ -605,11 +619,11 @@ final class EngineClient: @unchecked Sendable {
 
     /// `quota-canvas config --json`
     func getConfig() async throws -> ConfigDocument {
-        try await getConfig(path: enginePathRaw)
+        try await getConfig(path: resolvedEnginePath())
     }
 
     private func getConfig(path: String) async throws -> ConfigDocument {
-        try ConfigDocument(data: try await run(["config", "--json"], path: path))
+        try ConfigDocument(data: try await run(["config", "--json"], path: path), engineSource: path)
     }
 
     /// `quota-canvas set-key <provider>`（キーは stdin で渡す。引数に載せない）

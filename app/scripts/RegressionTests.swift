@@ -2326,9 +2326,11 @@ struct RegressionTests {
             pathResolutions += 1
             return pathResolutions == 1 ? engineA.path : engineB.path
         })
-        _ = try await changingClient.updateConfig { $0.paused = true }
-        check(pathResolutions == 1 && !FileManager.default.fileExists(atPath: markerB.path),
-              "a config update uses the same engine for read and write")
+        var changedDuringUpdate = false
+        do { _ = try await changingClient.updateConfig { $0.paused = true } }
+        catch is EngineSourceChanged { changedDuringUpdate = true }
+        check(changedDuringUpdate && pathResolutions == 2 && !FileManager.default.fileExists(atPath: markerB.path),
+              "a config update rejects an engine change before writing")
 
         // 子の応答契約と出力上限を一時 CLI で確認する。
         let emptyRefreshScript = gcDir.appendingPathComponent("empty-refresh")
@@ -2371,6 +2373,52 @@ struct RegressionTests {
         hook.waitUntilExit()
         check(hook.terminationStatus == 0 && hookOutput.fileHandleForReading.readDataToEndOfFile().isEmpty,
               "failed session hook discards partial output")
+
+        let staleDir = gcDir.appendingPathComponent("stale-config")
+        try FileManager.default.createDirectory(at: staleDir, withIntermediateDirectories: true)
+        let staleA = staleDir.appendingPathComponent("a")
+        let staleB = staleDir.appendingPathComponent("b")
+        let writesA = staleDir.appendingPathComponent("a-writes")
+        let writesB = staleDir.appendingPathComponent("b-writes")
+        for (executable, marker) in [(staleA, writesA), (staleB, writesB)] {
+            let script = "#!/bin/sh\nif [ \"$2\" = '--apply-json' ]; then cat >/dev/null; touch '\(marker.path)'; fi\nprintf '{}\\n'\n"
+            try Data(script.utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        }
+        var currentEngine = staleA.path
+        let staleClient = EngineClient(enginePathResolver: { currentEngine })
+        let staleBaseline = try await staleClient.getConfig()
+        var staleDraft = staleBaseline
+        staleDraft.paused = true
+        currentEngine = staleB.path
+        var staleRejected = false
+        var reloadedStale = false
+        let staleOutcome = await ServiceSettingsView.saveAndResync(
+            save: { try await staleClient.saveChanges(from: staleBaseline, to: staleDraft) },
+            reload: { reloadedStale = true; return try? await staleClient.getConfig() })
+        staleRejected = staleOutcome.failure is EngineSourceChanged
+        let staleDocuments = ServiceSettingsView.nextDocumentsAfterSave(
+            edited: staleDraft, baseline: staleBaseline, outcome: staleOutcome)
+        check(!reloadedStale && staleOutcome.doc == nil && staleDocuments.doc.paused,
+              "an engine switch keeps the draft and does not automatically reload")
+        check(staleRejected && !FileManager.default.fileExists(atPath: writesB.path),
+              "a draft read from another engine is rejected before writing")
+        check(staleDraft.paused, "a rejected draft retains its edits")
+        var staleUpdateRejected = false
+        do { _ = try await staleClient.updateConfig(expectedSource: staleBaseline) { $0.paused = true } }
+        catch is EngineSourceChanged { staleUpdateRejected = true }
+        check(staleUpdateRejected && !FileManager.default.fileExists(atPath: writesB.path),
+              "a routing update rejects a baseline from another engine")
+        var routingReloaded = false
+        let routingError = await RoutingSettingsView.runRoutingSave(
+            tracker: RoutingSettingsView.RoutingSyncTracker(), field: .floor,
+            save: { throw EngineSourceChanged() }, reload: { _ in routingReloaded = true })
+        check(routingError is EngineSourceChanged && !routingReloaded,
+              "a routing draft survives an engine switch without an automatic reload")
+        currentEngine = staleA.path
+        _ = try await staleClient.saveChanges(from: staleBaseline, to: staleDraft)
+        check(FileManager.default.fileExists(atPath: writesA.path),
+              "a draft can be saved to its original engine")
 
         print("Regression checks: \(checks) passed")
     }

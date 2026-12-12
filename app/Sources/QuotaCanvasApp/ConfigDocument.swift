@@ -4,16 +4,18 @@ import Foundation
 /// 知らないキーを保持する設定ドキュメント。
 struct ConfigDocument {
     private(set) var object: [String: Any]
+    private(set) var engineSource: String?
 
     init(object: [String: Any]) {
         self.object = object
     }
 
-    init(data: Data) throws {
+    init(data: Data, engineSource: String? = nil) throws {
         guard let obj = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
             throw EngineError(message: String(localized: "設定 JSON の形式が不正です（オブジェクトではありません）"))
         }
         self.object = obj
+        self.engineSource = engineSource
     }
 
     // MARK: - display

@@ -705,7 +705,7 @@ struct RoutingSettingsView: View {
 
     // 変更した項目だけを、アプリ共通の直列化された保存経路に渡す。
     private func saveRouting(_ field: RoutingField, _ mutate: @escaping (inout ConfigDocument) -> Void) {
-        guard doc != nil else { return }
+        guard let baseline = doc else { return }
         // 保存の世代は、画面を先に書き換えたのと同じ同期の流れで取る。Task の中で
         // 取ると、その隙間に失敗した保存の読み直しが割り込み、画面の変更を
         // 古い値で上書きしうる。
@@ -713,7 +713,7 @@ struct RoutingSettingsView: View {
         Task {
             let failure = await Self.runRoutingSave(
                 tracker: sync, field: field, saveGeneration: saveGeneration,
-                save: { _ = try await client.updateConfig(mutate) },
+                save: { _ = try await client.updateConfig(expectedSource: baseline, mutate) },
                 reload: { await resyncRoutingState(reloadGeneration: $0) })
             if let failure {
                 alertMessage = failure.localizedDescription
@@ -741,7 +741,9 @@ struct RoutingSettingsView: View {
             return nil
         } catch {
             tracker.saveLanded(field: field, generation: saveGeneration)
-            await reload(tracker.generation) // 読み直しの世代は取得を始める前に控える
+            if !(error is EngineSourceChanged) {
+                await reload(tracker.generation) // 読み直しの世代は取得を始める前に控える
+            }
             return error
         }
     }
