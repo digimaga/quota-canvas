@@ -1126,6 +1126,7 @@ def _reset_plan_cache(monkeypatch):
     """プラン名のキャッシュをテスト間で持ち越さない。"""
     monkeypatch.setattr(gemini, "_plan_cache", None)
     monkeypatch.setattr(gemini, "_plan_fetched_at", None)
+    monkeypatch.setattr(gemini, "_plan_fingerprint", None)
 
 
 @pytest.fixture(autouse=True)
@@ -1159,6 +1160,58 @@ def test_plan_name_failure_is_not_cached(real_keychain, fake_agy, monkeypatch):
     assert gemini.fetch(NOW).name == "Gemini"
     assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"
     assert len(http.calls) == 2
+
+
+def test_plan_cache_rechecks_changed_credential(real_keychain, fake_agy, monkeypatch):
+    FakeKeychain(monkeypatch, [_raw(token="dummy-a", expiry=FRESH_ISO),
+                              _raw(token="dummy-b", expiry=FRESH_ISO)])
+    http = FakeHttp(monkeypatch, [ASSIST, {"paidTier": {"name": "Other plan"}}])
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"
+    assert gemini.fetch(NOW).name == "Gemini Other plan"
+    assert len(http.calls) == 2
+
+
+def test_plan_cache_does_not_hide_unavailable_credential(real_keychain, fake_agy, monkeypatch):
+    FakeKeychain(monkeypatch, [_raw(expiry=FRESH_ISO), None])
+    http = FakeHttp(monkeypatch, [ASSIST])
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"
+    assert gemini.fetch(NOW).name == "Gemini"
+    assert len(http.calls) == 1
+
+
+def test_plan_cache_does_not_hide_expired_credential(real_keychain, fake_agy, monkeypatch):
+    FakeKeychain(monkeypatch, [_raw(expiry=FRESH_ISO),
+                              _raw(expiry="2026-10-25T11:00:00+00:00")])
+    http = FakeHttp(monkeypatch, [ASSIST])
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"
+    assert gemini.fetch(NOW).name == "Gemini"
+    assert len(http.calls) == 1
+
+
+def test_plan_cache_changed_credential_failure_falls_back(real_keychain, fake_agy, monkeypatch):
+    FakeKeychain(monkeypatch, [_raw(token="dummy-a", expiry=FRESH_ISO),
+                              _raw(token="dummy-b", expiry=FRESH_ISO)])
+    http = FakeHttp(monkeypatch, [ASSIST, urllib.error.URLError("boom")])
+    assert gemini.fetch(NOW).name == "Gemini Google AI Ultra"
+    assert gemini.fetch(NOW).name == "Gemini"
+    assert len(http.calls) == 2
+
+
+def test_plan_cache_uses_only_matching_fingerprint_within_ttl():
+    usable = gemini._plan_cache_usable
+    assert usable("Plan", 100.0, b"a", b"a", 101.0)
+    assert not usable("Plan", 100.0, b"a", b"b", 101.0)
+    assert not usable("Plan", 100.0, b"a", None, 101.0)
+    assert not usable("Plan", 100.0, None, b"a", 101.0)
+    assert not usable("Plan", 100.0, b"a", b"a", 100.0 + gemini._PLAN_TTL)
+    assert not usable("Plan", 100.0, b"a", b"a", 99.0)
+
+
+def test_credential_fingerprint_changes_without_storing_credential():
+    first = gemini._credential_fingerprint("dummy-a")
+    assert first == gemini._credential_fingerprint("dummy-a")
+    assert first != gemini._credential_fingerprint("dummy-b")
+    assert b"dummy-a" not in first
 
 
 # ------------------------------------------------------------------- detect
