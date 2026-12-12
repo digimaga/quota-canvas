@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Callable, Optional, Union
 
 from .config import Config
-from .status import DATA_DIR
+from .platform_support.paths import data_dir
+
+DATA_DIR = data_dir()
 
 log = logging.getLogger("quotacanvas")
 

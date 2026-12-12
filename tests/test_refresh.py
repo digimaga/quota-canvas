@@ -1153,3 +1153,25 @@ def test_consume_request_deleted_by_other_consumer(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "unlink", other_unlink)
     assert refresh.consume_refresh_request(target) is False
     assert consumed == [True]
+
+
+@pytest.mark.parametrize("first", ["refresh", "status"])
+def test_refresh_and_status_paths_match_across_import_order(tmp_path, first):
+    import os
+    import subprocess
+    import sys
+
+    script = '''
+import importlib
+import sys
+first = sys.argv[1]
+importlib.import_module("quotacanvas." + first)
+if first == "refresh":
+    assert "quotacanvas.status" not in sys.modules
+from quotacanvas import refresh, status
+assert refresh.DATA_DIR == status.DATA_DIR
+refresh.request_refresh()
+assert refresh.consume_refresh_request()
+'''
+    env = dict(os.environ, HOME=str(tmp_path))
+    subprocess.run([sys.executable, "-B", "-c", script, first], env=env, check=True)
