@@ -331,6 +331,7 @@
 "Codex の上限到達後もクレジットを使う（有料）" = "Keep using credits after the Codex limit is reached (paid)";
 "オンにすると、Codex の利用枠が 0% でもクレジット残高があれば stop にせず go にします。" = "When on, Codex workers stay go instead of stop while a credit balance remains, even after the plan limit is used up.";
 
+"エンジンの実行先が変わりました。下書きを確認してから設定を再取得してください。" = "The engine location changed. Review your draft, then reload the settings.";
 "未検出の窓: %@" = "Undetected windows: %@";
 "すべての窓を表示" = "Show all windows";
 "削除処理が実行中です。" = "Deletion is already in progress.";

@@ -38,6 +38,7 @@ struct RoutingSettingsView: View {
         private(set) var editGeneration: [RoutingField: Int] = [:]
         private(set) var pendingSave: [RoutingField: Int] = [:]
         private(set) var unconfirmed: Set<RoutingField> = []
+        private(set) var requiresExplicitReload = false
 
         /// 保存の発行: 世代を進めて、項目を「編集済み・保存が未着地」にする。
         func beginSave(field: RoutingField) -> Int {
@@ -66,8 +67,11 @@ struct RoutingSettingsView: View {
             else if isLatest { unconfirmed.remove(field) }
         }
 
+        func requireExplicitReload() { requiresExplicitReload = true }
+
         func confirmReload(generation: Int) {
             unconfirmed = Set(unconfirmed.filter { !shouldApplyReload($0, reloadGeneration: generation) })
+            if unconfirmed.isEmpty { requiresExplicitReload = false }
         }
 
         /// 読み直しの結果をその項目の表示に反映してよいか。
@@ -115,7 +119,7 @@ struct RoutingSettingsView: View {
                             Text("設定の保存結果を確認できません。表示中の値は未確認です。")
                                 .foregroundStyle(.orange)
                             Button("設定を再確認") {
-                                Task { await resyncRoutingState(reloadGeneration: sync.generation) }
+                                Task { await resyncRoutingState(reloadGeneration: sync.generation, explicit: true) }
                             }
                         }
                     }
@@ -723,14 +727,14 @@ struct RoutingSettingsView: View {
             window.partOf == nil ? window.id : nil
         }
         await model.reloadModes()
-        if !sync.unconfirmed.isEmpty {
+        if !sync.unconfirmed.isEmpty && !sync.requiresExplicitReload {
             await resyncRoutingState(reloadGeneration: sync.generation)
         }
     }
 
     // 変更した項目だけを、アプリ共通の直列化された保存経路に渡す。
     private func saveRouting(_ field: RoutingField, _ mutate: @escaping (inout ConfigDocument) -> Void) {
-        guard doc != nil else { return }
+        guard let baseline = doc else { return }
         // 保存の世代は、画面を先に書き換えたのと同じ同期の流れで取る。Task の中で
         // 取ると、その隙間に失敗した保存の読み直しが割り込み、画面の変更を
         // 古い値で上書きしうる。
@@ -739,7 +743,7 @@ struct RoutingSettingsView: View {
             let failure = await Self.runRoutingSave(
                 tracker: sync, field: field, saveGeneration: saveGeneration,
                 save: {
-                    let saved = try await client.updateConfig(mutate)
+                    let saved = try await client.updateConfig(expectedSource: baseline, mutate)
                     if sync.pendingSave[field] == saveGeneration { doc = saved }
                 },
                 reload: {
@@ -770,11 +774,15 @@ struct RoutingSettingsView: View {
         do {
             try await save()
             tracker.finishSave(field: field, generation: saveGeneration, succeeded: true)
-            if !tracker.unconfirmed.isEmpty { await reload(tracker.generation) }
+            if !tracker.unconfirmed.isEmpty && !tracker.requiresExplicitReload { await reload(tracker.generation) }
             return nil
         } catch {
             tracker.finishSave(field: field, generation: saveGeneration, succeeded: false)
-            await reload(tracker.generation) // 読み直しの世代は取得を始める前に控える
+            if error is EngineSourceChanged {
+                tracker.requireExplicitReload()
+            } else {
+                await reload(tracker.generation)
+            }
             return error
         }
     }
@@ -785,8 +793,10 @@ struct RoutingSettingsView: View {
     /// よく、保存が成功すれば表示どおりになる）。
     /// ワーカー行（rows・savedWorkers）は編集中の下書きと保存済みの
     /// 基準値なので読み直さない（「元に戻す」が効くよう baseline を壊さない）。
-    private func resyncRoutingState(reloadGeneration: Int) async {
+    private func resyncRoutingState(reloadGeneration: Int, explicit: Bool = false) async {
+        guard explicit || !sync.requiresExplicitReload else { return }
         guard let fetched = try? await client.getConfig() else { return }
+        guard explicit || !sync.requiresExplicitReload else { return }
         doc = fetched
         if sync.shouldApplyReload(.enabled, reloadGeneration: reloadGeneration) {
             routingOn = fetched.routingEnabled

@@ -8,6 +8,8 @@ private final class ChildRun: @unchecked Sendable {
     var out = Data()
     var err = Data()
     var writeError: Error?
+    var outputExceeded = false
+    var waitFailed = false
     var exited = false           // waitpid が戻った
     var reaping = false          // 子の終了を見た（ここから先はシグナルを送らない。回収はこの後）
     var exitStatus: Int32 = -1   // WEXITSTATUS 相当（シグナル死はシグナル番号）
@@ -19,12 +21,6 @@ private final class ChildRun: @unchecked Sendable {
         exited = true
         exitStatus = status
         exitAt = time
-        lock.unlock()
-    }
-
-    func markTimedOut() {
-        lock.lock()
-        timedOut = true
         lock.unlock()
     }
 
@@ -57,19 +53,32 @@ actor ConfigSaveLock {
     }
 }
 
+struct EngineSourceChanged: LocalizedError {
+    var errorDescription: String? {
+        String(localized: "エンジンの実行先が変わりました。下書きを確認してから設定を再取得してください。")
+    }
+}
+
 /// Python エンジン（quota-canvas CLI）を Process で呼ぶクライアント。
 /// アプリは AI サービスや USB 画面と直接通信しない。
 final class EngineClient: @unchecked Sendable {
     private static let configLock = ConfigSaveLock()
     private let decoder = JSONDecoder()
     private let enginePathOverride: String?
+    private let enginePathResolver: (() -> String)?
+    private let waitForChild: (pid_t, UnsafeMutablePointer<Int32>?, Int32) -> pid_t
 
-    init(enginePathOverride: String? = nil) { self.enginePathOverride = enginePathOverride }
+    init(enginePathOverride: String? = nil, enginePathResolver: (() -> String)? = nil,
+         waitForChild: @escaping (pid_t, UnsafeMutablePointer<Int32>?, Int32) -> pid_t = Darwin.waitpid) {
+        self.enginePathOverride = enginePathOverride
+        self.enginePathResolver = enginePathResolver
+        self.waitForChild = waitForChild
+    }
 
     // MARK: - engine path
 
     var enginePathRaw: String {
-        enginePathOverride ?? UserDefaults.standard.string(forKey: AppDefaults.enginePathKey).flatMap { $0.isEmpty ? nil : $0 } ?? AppDefaults.enginePath
+        enginePathResolver?() ?? enginePathOverride ?? UserDefaults.standard.string(forKey: AppDefaults.enginePathKey).flatMap { $0.isEmpty ? nil : $0 } ?? AppDefaults.enginePath
     }
 
     var enginePath: String {
@@ -163,8 +172,13 @@ final class EngineClient: @unchecked Sendable {
     /// EOF が来なければ readGrace で読み取りを打ち切るので、continuation はどんな
     /// 場合でも一度だけ完了する。
     func run(_ args: [String], stdin: Data? = nil, timeout: TimeInterval? = nil) async throws -> Data {
-        let exe = enginePath
         let displayPath = enginePathRaw
+        return try await run(args, stdin: stdin, timeout: timeout, path: displayPath)
+    }
+
+    private func run(_ args: [String], stdin: Data? = nil, timeout: TimeInterval? = nil, path: String) async throws -> Data {
+        let displayPath = path
+        let exe = (path as NSString).expandingTildeInPath
         guard FileManager.default.isExecutableFile(atPath: exe) else {
             throw EngineError(message: String(localized: "エンジンが見つかりません: \(displayPath)\n設定タブでパスを確認してください。"))
         }
@@ -176,7 +190,7 @@ final class EngineClient: @unchecked Sendable {
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 Self.runChild(exe: trustedExe, args: args, stdin: stdin,
-                              timeout: effectiveTimeout, continuation: continuation)
+                              timeout: effectiveTimeout, waitForChild: self.waitForChild, continuation: continuation)
             }
         }
     }
@@ -184,7 +198,9 @@ final class EngineClient: @unchecked Sendable {
     /// 子を新しいプロセスグループで起動し、pipe の読み書き・終了待ち・期限まで
     /// 面倒を見る。どの経路でも continuation を必ず一度だけ resume する。
     private static func runChild(exe: String, args: [String], stdin: Data?,
-                                 timeout: TimeInterval, continuation: CheckedContinuation<Data, Error>) {
+                                 timeout: TimeInterval,
+                                 waitForChild: @escaping (pid_t, UnsafeMutablePointer<Int32>?, Int32) -> pid_t,
+                                 continuation: CheckedContinuation<Data, Error>) {
         // 親側が持つ pipe の fd の所有者は 1 つに決め、どの経路（通常終了・期限・
         // readGrace の打ち切り・エラー）でもちょうど 1 回だけ閉じる:
         // - inRead / outWrite / errWrite（子側の口。inRead は spawn の dup2 用）
@@ -201,7 +217,8 @@ final class EngineClient: @unchecked Sendable {
         let inPipe = stdin != nil ? makePipe() : nil
         let outPipe = makePipe()
         let errPipe = makePipe()
-        guard let outRead = outPipe?.read, let outWrite = outPipe?.write,
+        guard (stdin == nil || inPipe != nil),
+              let outRead = outPipe?.read, let outWrite = outPipe?.write,
               let errRead = errPipe?.read, let errWrite = errPipe?.write else {
             // pipe が作れない（fd の枯渇など）。作れた分だけ閉じて continuation を
             // 完了させる（呼び出し側が設定ロックを握ったまま止まらないように）。
@@ -309,12 +326,18 @@ final class EngineClient: @unchecked Sendable {
             // まず回収せずに終了を待ち（WNOWAIT）、シグナルを送らない印を立ててから
             // 回収する。回収と期限のシグナル送信を同じロックで直列にするため。
             var info = siginfo_t()
-            while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) == -1 && errno == EINTR {}
+            var waitResult: Int32
+            repeat { waitResult = waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) } while waitResult == -1 && errno == EINTR
+            let waitIDFailed = waitResult == -1
             child.lock.lock()
             child.reaping = true
             child.lock.unlock()
             var status: Int32 = 0
-            while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+            var waited: pid_t
+            repeat { waited = waitForChild(pid, &status, 0) } while waited == -1 && errno == EINTR
+            child.lock.lock()
+            child.waitFailed = waitIDFailed || waited != pid
+            child.lock.unlock()
             // WIFEXITED / WEXITSTATUS / WTERMSIG は関数型マクロで Swift から
             // 見えないので wait ステータスを直接解読する。
             //   終了: 下位 7 ビット 0, 終了コードは上位 8 ビット
@@ -335,8 +358,7 @@ final class EngineClient: @unchecked Sendable {
         // stdin は専用スレッドで書き切る。読み口を握ったまま読まない孫が残っても
         // group.wait() が必ず戻るよう、書き込みにも期限（子の生存中は timeout +
         // killGrace、子の終了後は終了時刻 + stdinWriteGrace）を設け、期限を過ぎたら
-        // 書き込みを諦めて書き口を閉じる。子が先に死んで EPIPE になっても終了
-        // ステータスで分かるのでエラーにしない。それ以外の書き込みエラーは伝える。
+        // 書き込みを諦めて書き口を閉じる。未完了の入力はエラーとして伝える。
         if let stdin, inWrite >= 0 {
             group.enter()
             DispatchQueue.global().async {
@@ -351,7 +373,7 @@ final class EngineClient: @unchecked Sendable {
         // 必ず完了させるため）。子が生きている間の上限は timeout + killGrace + readGrace。
         group.enter()
         DispatchQueue.global().async {
-            let data = Self.readPipes([outRead, errRead], child: child,
+            let data = Self.readPipes([outRead, errRead], child: child, pid: pid,
                                       startedAt: startedAt, timeout: timeout)
             child.lock.lock()
             child.out = data[outRead] ?? Data()
@@ -366,8 +388,14 @@ final class EngineClient: @unchecked Sendable {
         let errData = child.err
         let writeError = child.writeError
         let exitStatus = child.exitStatus
+        let waitFailed = child.waitFailed
+        let outputExceeded = child.outputExceeded
         child.lock.unlock()
 
+        if waitFailed || outputExceeded {
+            continuation.resume(throwing: EngineError(message: outputExceeded ? "エンジンの出力が上限を超えました。" : "エンジンの終了状態を確認できませんでした。"))
+            return
+        }
         if let writeError {
             continuation.resume(throwing: writeError)
             return
@@ -391,7 +419,7 @@ final class EngineClient: @unchecked Sendable {
 
     /// pipe を EOF か期限まで poll + read で読む。blocking read を使わないのは、
     /// 孫が書き口を握ったまま残って EOF が来ないときに自力で抜けるため。
-    private static func readPipes(_ fds: [Int32], child: ChildRun,
+    private static func readPipes(_ fds: [Int32], child: ChildRun, pid: pid_t,
                                   startedAt: TimeInterval, timeout: TimeInterval) -> [Int32: Data] {
         var buffers = Dictionary(uniqueKeysWithValues: fds.map { ($0, Data()) })
         var open = fds
@@ -419,6 +447,14 @@ final class EngineClient: @unchecked Sendable {
                 var chunk = [UInt8](repeating: 0, count: 65536)
                 let n = read(p.fd, &chunk, chunk.count)
                 if n > 0 {
+                    if (buffers.values.reduce(0) { $0 + $1.count }) + n > 8 * 1024 * 1024 {
+                        child.lock.lock()
+                        child.outputExceeded = true
+                        if !child.reaping { kill(-pid, SIGKILL); kill(pid, SIGKILL) }
+                        child.lock.unlock()
+                        for fd in open { close(fd) }
+                        return buffers
+                    }
                     buffers[p.fd]?.append(contentsOf: chunk[0..<n])
                 } else if n == 0 || errno != EINTR {
                     done.append(p.fd)  // EOF か復旧できない口
@@ -445,6 +481,14 @@ final class EngineClient: @unchecked Sendable {
     private static func writeStdin(_ data: Data, to fd: Int32, child: ChildRun,
                                    startedAt: TimeInterval, timeout: TimeInterval) {
         defer { close(fd) }
+        var completed = false
+        defer {
+            if !completed {
+                child.lock.lock()
+                child.writeError = EngineError(message: "エンジンに入力を送信できませんでした。")
+                child.lock.unlock()
+            }
+        }
         data.withUnsafeBytes { raw in
             var written = 0
             while written < raw.count, let base = raw.baseAddress {
@@ -484,6 +528,7 @@ final class EngineClient: @unchecked Sendable {
                     return
                 }
             }
+            completed = written == raw.count
         }
     }
 
@@ -509,13 +554,15 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    func updateConfig(_ mutate: @escaping (inout ConfigDocument) throws -> Void) async throws -> ConfigDocument {
+    func updateConfig(expectedSource: ConfigDocument? = nil, _ mutate: @escaping (inout ConfigDocument) throws -> Void) async throws -> ConfigDocument {
         await Self.configLock.acquire()
         do {
-            let original = try await getConfig()
+            let path = resolvedEnginePath()
+            if let expectedSource, expectedSource.engineSource != path { throw EngineSourceChanged() }
+            let original = try await getConfig(path: path)
             var edited = original
             try mutate(&edited)
-            let saved = try await applyChanges(from: original, to: edited)
+            let saved = try await applyChanges(from: original, to: edited, path: path)
             await Self.configLock.release()
             return saved
         } catch {
@@ -536,9 +583,16 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    private func applyChanges(from original: ConfigDocument, to edited: ConfigDocument) async throws -> ConfigDocument {
+    private func applyChanges(from original: ConfigDocument, to edited: ConfigDocument, path: String? = nil) async throws -> ConfigDocument {
+        let currentPath = resolvedEnginePath()
+        guard let source = original.engineSource, source == currentPath,
+              path == nil || path == source else { throw EngineSourceChanged() }
         let input = try JSONSerialization.data(withJSONObject: ["original": original.object, "edited": edited.object])
-        return try ConfigDocument(data: await run(["config", "--apply-json"], stdin: input))
+        return try ConfigDocument(data: await run(["config", "--apply-json"], stdin: input, path: source), engineSource: source)
+    }
+
+    private func resolvedEnginePath() -> String {
+        URL(fileURLWithPath: enginePath).resolvingSymlinksInPath().path
     }
 
     func notificationCandidates(previous: Data?, current: Data, now: Date, notified: Set<String>) async throws -> [NotificationCandidate] {
@@ -565,7 +619,11 @@ final class EngineClient: @unchecked Sendable {
 
     /// `quota-canvas config --json`
     func getConfig() async throws -> ConfigDocument {
-        try ConfigDocument(data: try await run(["config", "--json"]))
+        try await getConfig(path: resolvedEnginePath())
+    }
+
+    private func getConfig(path: String) async throws -> ConfigDocument {
+        try ConfigDocument(data: try await run(["config", "--json"], path: path), engineSource: path)
     }
 
     /// `quota-canvas set-key <provider>`（キーは stdin で渡す。引数に載せない）
@@ -613,7 +671,7 @@ final class EngineClient: @unchecked Sendable {
     /// 失敗（プロセス異常終了・{"error": ...}・応答を解釈できない）ときはエラーを投げる。
     func refresh() async throws {
         struct RefreshReply: Decodable {
-            var requested: Bool?
+            var requested: Bool
         }
         let reply = try decode(RefreshReply.self, from: try await run(["refresh", "--json"]))
         if reply.requested == false {

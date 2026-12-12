@@ -1810,12 +1810,15 @@ struct RegressionTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stdinHolderScript.path)
         let bigStdin = Data(repeating: 0x61, count: 8 * 1024 * 1024)
         let stdinStartedAt = Date()
-        let stdinHolderOutput = try await EngineClient(enginePathOverride: stdinHolderScript.path)
-            .run(["ignored"], stdin: bigStdin, timeout: 5)
+        var stdinHolderFailed = false
+        do {
+            _ = try await EngineClient(enginePathOverride: stdinHolderScript.path)
+                .run(["ignored"], stdin: bigStdin, timeout: 5)
+        } catch { stdinHolderFailed = true }
         let stdinElapsed = Date().timeIntervalSince(stdinStartedAt)
         check(stdinElapsed < 20,
               "a large stdin write gives up when only a non-reading grandchild holds the pipe")
-        check(stdinHolderOutput.isEmpty, "giving up the stdin write still completes the run")
+        check(stdinHolderFailed, "giving up an incomplete stdin write fails the run")
 
         // 指摘 3: 子は stdin を一切読まずに終わる（孫なし）。読み口が全部閉じた
         // あとの write は SIGPIPE を出すが、F_SETNOSIGPIPE で EPIPE として受け、
@@ -1827,9 +1830,12 @@ struct RegressionTests {
         exit 0
         """#.utf8).write(to: exitScript)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: exitScript.path)
-        _ = try await EngineClient(enginePathOverride: exitScript.path)
-            .run(["ignored"], stdin: bigStdin, timeout: 5)
-        check(true, "stdin writes survive a child that exits without reading (no SIGPIPE death)")
+        var unreadFailed = false
+        do {
+            _ = try await EngineClient(enginePathOverride: exitScript.path)
+                .run(["ignored"], stdin: bigStdin, timeout: 5)
+        } catch { unreadFailed = true }
+        check(unreadFailed, "unread stdin fails without SIGPIPE death")
 
         // 指摘 1: EOF を迎えた読み口は open から外れるだけで閉じられていなかった。
         // 通常終了・エラー終了・stdin あり・読み取り打ち切り・書き込み打ち切りの
@@ -2306,6 +2312,116 @@ struct RegressionTests {
             beforeEdit: srSplitStash, confirmedSlots: srOtherCol.slots).isEmpty,
               "a stash is not restored into a different column")
 
+        // 1 回の設定更新では実行先の解決を途中で繰り返さない。
+        let engineA = gcDir.appendingPathComponent("engine-a")
+        let engineB = gcDir.appendingPathComponent("engine-b")
+        let markerB = gcDir.appendingPathComponent("engine-b-called")
+        try Data("#!/bin/sh\nif [ \"$2\" = '--apply-json' ]; then cat >/dev/null; fi\nprintf '{}\\n'\n".utf8).write(to: engineA)
+        try Data("#!/bin/sh\ntouch '\(markerB.path)'\nprintf '{}\\n'\n".utf8).write(to: engineB)
+        for engine in [engineA, engineB] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: engine.path)
+        }
+        var pathResolutions = 0
+        let changingClient = EngineClient(enginePathResolver: {
+            pathResolutions += 1
+            return pathResolutions == 1 ? engineA.path : engineB.path
+        })
+        var changedDuringUpdate = false
+        do { _ = try await changingClient.updateConfig { $0.paused = true } }
+        catch is EngineSourceChanged { changedDuringUpdate = true }
+        check(changedDuringUpdate && pathResolutions == 2 && !FileManager.default.fileExists(atPath: markerB.path),
+              "a config update rejects an engine change before writing")
+
+        // 子の応答契約と出力上限を一時 CLI で確認する。
+        let emptyRefreshScript = gcDir.appendingPathComponent("empty-refresh")
+        try Data("#!/bin/sh\nprintf '{}\\n'\n".utf8).write(to: emptyRefreshScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: emptyRefreshScript.path)
+        var emptyRefreshFailed = false
+        do { try await EngineClient(enginePathOverride: emptyRefreshScript.path).refresh() }
+        catch { emptyRefreshFailed = true }
+        check(emptyRefreshFailed, "refresh requires the requested field")
+
+        let failedWaitClient = EngineClient(enginePathOverride: "/bin/sh", waitForChild: { pid, status, options in
+            _ = waitpid(pid, status, options)
+            errno = ECHILD
+            return -1
+        })
+        var waitFailed = false
+        do { _ = try await failedWaitClient.run(["-c", "exit 0"]) }
+        catch { waitFailed = true }
+        check(waitFailed, "a waitpid failure cannot become a successful exit")
+
+        var oversizedFailed = false
+        do {
+            _ = try await EngineClient(enginePathOverride: "/usr/bin/python3")
+                .run(["-c", "import sys; sys.stdout.write('x' * (9 * 1024 * 1024))"], timeout: 5)
+        } catch { oversizedFailed = true }
+        check(oversizedFailed, "oversized output fails the run")
+
+        let hookScript = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("plugins/quota-canvas-routing/scripts/session-start.sh")
+        let failedHook = gcDir.appendingPathComponent("failed-hook")
+        try Data("#!/bin/sh\nprintf partial\nexit 1\n".utf8).write(to: failedHook)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: failedHook.path)
+        let hook = Process()
+        hook.executableURL = URL(fileURLWithPath: "/bin/bash")
+        hook.arguments = [hookScript.path]
+        hook.environment = ["QUOTA_CANVAS_BIN": failedHook.path, "PATH": "/usr/bin:/bin"]
+        let hookOutput = Pipe()
+        hook.standardOutput = hookOutput
+        try hook.run()
+        hook.waitUntilExit()
+        check(hook.terminationStatus == 0 && hookOutput.fileHandleForReading.readDataToEndOfFile().isEmpty,
+              "failed session hook discards partial output")
+
+        let staleDir = gcDir.appendingPathComponent("stale-config")
+        try FileManager.default.createDirectory(at: staleDir, withIntermediateDirectories: true)
+        let staleA = staleDir.appendingPathComponent("a")
+        let staleB = staleDir.appendingPathComponent("b")
+        let writesA = staleDir.appendingPathComponent("a-writes")
+        let writesB = staleDir.appendingPathComponent("b-writes")
+        for (executable, marker) in [(staleA, writesA), (staleB, writesB)] {
+            let script = "#!/bin/sh\nif [ \"$2\" = '--apply-json' ]; then cat >/dev/null; touch '\(marker.path)'; fi\nprintf '{}\\n'\n"
+            try Data(script.utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        }
+        var currentEngine = staleA.path
+        let staleClient = EngineClient(enginePathResolver: { currentEngine })
+        let staleBaseline = try await staleClient.getConfig()
+        var staleDraft = staleBaseline
+        staleDraft.paused = true
+        currentEngine = staleB.path
+        var staleRejected = false
+        var reloadedStale = false
+        let staleOutcome = await ServiceSettingsView.saveAndResync(
+            save: { try await staleClient.saveChanges(from: staleBaseline, to: staleDraft) },
+            reload: { reloadedStale = true; return try? await staleClient.getConfig() })
+        staleRejected = staleOutcome.failure is EngineSourceChanged
+        let staleDocuments = ServiceSettingsView.nextDocumentsAfterSave(
+            edited: staleDraft, baseline: staleBaseline, outcome: staleOutcome)
+        check(!reloadedStale && staleOutcome.doc == nil && staleDocuments.doc.paused,
+              "an engine switch keeps the draft and does not automatically reload")
+        check(staleRejected && !FileManager.default.fileExists(atPath: writesB.path),
+              "a draft read from another engine is rejected before writing")
+        check(staleDraft.paused, "a rejected draft retains its edits")
+        var staleUpdateRejected = false
+        do { _ = try await staleClient.updateConfig(expectedSource: staleBaseline) { $0.paused = true } }
+        catch is EngineSourceChanged { staleUpdateRejected = true }
+        check(staleUpdateRejected && !FileManager.default.fileExists(atPath: writesB.path),
+              "a routing update rejects a baseline from another engine")
+        var routingReloaded = false
+        let changedSourceTracker = RoutingSettingsView.RoutingSyncTracker()
+        let routingError = await RoutingSettingsView.runRoutingSave(
+            tracker: changedSourceTracker, field: .floor,
+            save: { throw EngineSourceChanged() }, reload: { _ in routingReloaded = true })
+        check(routingError is EngineSourceChanged && !routingReloaded && changedSourceTracker.unconfirmed.contains(.floor) && changedSourceTracker.requiresExplicitReload,
+              "a routing draft remains unconfirmed after an engine switch without an automatic reload")
+        changedSourceTracker.confirmReload(generation: changedSourceTracker.generation)
+        check(!changedSourceTracker.requiresExplicitReload, "manual confirmation enables automatic reloads again")
+        currentEngine = staleA.path
+        _ = try await staleClient.saveChanges(from: staleBaseline, to: staleDraft)
+        check(FileManager.default.fileExists(atPath: writesA.path),
+              "a draft can be saved to its original engine")
         // WU-L1: freshness must agree with the Python engine in both views.
         for (offset, stale) in [(120.0, false), (120.1, true), (86400.0, true), (-300.0, false), (-300.1, true)] {
             let stamp = now.addingTimeInterval(offset)
