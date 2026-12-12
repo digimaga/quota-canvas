@@ -360,3 +360,5 @@
 "更新依頼を受け付けました。確認中…" = "Refresh request accepted. Checking…";
 "状態の更新を確認しました" = "Status update confirmed";
 "更新依頼を受け付けましたが、更新は未確認です" = "Refresh request accepted, but the update is unconfirmed";
+
+"Muse の検出結果を読み取れませんでした" = "Could not read Muse detection result";

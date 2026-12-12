@@ -29,6 +29,19 @@ def _run(monkeypatch, capsys, argv, stdin=""):
 
 # ------------------------------------------------------------- detect --json
 
+def test_detect_service_only_fetches_requested_provider(monkeypatch, capsys):
+    calls = []
+    original = providers.REGISTRY
+    monkeypatch.setattr(providers, "REGISTRY", {
+        "muse": original["muse"], "claude": original["claude"],
+    })
+    monkeypatch.setattr(providers, "_detection", lambda provider: calls.append(provider.id) or providers.Detection(False, None, "test"))
+    monkeypatch.setattr(cli.detect_cache, "write_cache", lambda *args: calls.append("cache"))
+    rc, out = _run(monkeypatch, capsys, ["detect", "--json", "--service", "muse"])
+    assert rc == 0
+    assert [entry["provider"] for entry in json.loads(out)] == ["muse"]
+    assert calls == ["muse"]
+
 def test_detect_json_output(monkeypatch, capsys):
     win = Window("codex", "weekly", "週間", 3.0, NOW + timedelta(days=7), timedelta(days=7))
 
