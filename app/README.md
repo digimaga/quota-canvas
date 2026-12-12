@@ -1,10 +1,9 @@
 # QuotaCanvas.app（メニューバー常駐アプリ）
 
-quota-canvas エンジン（Python CLI / LaunchAgent）のフロントエンド。SwiftUI + SwiftPM、
-配布ビルドには Command Line Tools が必要。アプリは AI サービスや USB 画面と直接通信しない。
-やり取りは `docs/app-contract.md` の CLI（`detect --json` / `config --json` /
-`config --set-json` / `set-key`）と `~/Library/Application Support/quota-canvas/` の
-`status.json`・`frame.png` の 2 ファイルのみ。
+quota-canvas エンジン（Python CLI / LaunchAgent）の SwiftUI フロントエンド。配布ビルドには
+Command Line Tools が必要。USB 画面はエンジンが操作し、アプリは [契約](../docs/app-contract.md)
+に記載した CLI と共有ファイルを通じて連携する。Muse は例外で、アプリ内 WebKit でログイン・取得し、
+応答を `muse-ingest` に渡す。
 
 ## DMG からインストール
 
@@ -69,7 +68,7 @@ SwiftPM で実行ファイルをビルドし、リソースと Info.plist を .a
     同じ WebKit セッションで Server Action を呼び、応答を `muse-ingest` に渡す
     （「削除」でログインと `muse-usage.json` を消す）。「再検出」ボタン。
   - 表示: ゲージ方式（remaining/used）、明るさ 0-100、夜間減光（開始/終了/明るさ）、
-    通知を出す（F4）、エンジンのパス（UserDefaults、既定
+    Mac のスリープに合わせる、通知を出す（F4）、エンジンのパス（UserDefaults、既定
     同梱エンジン、無ければ `~/dev/quota-canvas/.venv/bin/quota-canvas`）、ログイン時に起動（SMAppService.mainApp）。
   - 振り分け: AI ワーカー振り分け判定（config.toml の `[routing]`、既定オフ）。
     「AI ワーカーの振り分け判定を使う」トグル（`routing.enabled`）、

@@ -77,9 +77,13 @@ TURZX 9.2 インチ USB セカンダリースクリーン（1920×462 IPS）。U
 
 ### 手動セットアップ
 
+前提: macOS、Homebrew、Python 3.11 以上（`python3`）。既存の `.venv` を使う場合も Python 3.11 以上が必要。
+
 ```bash
 ./scripts/setup.sh
 ```
+
+Muse はメニューバーアプリの「設定 → サービス → Muse」からログインする。
 
 Homebrew の `libusb` を入れ、`.venv` にこのパッケージをインストールする。sudo は不要。
 
@@ -119,7 +123,6 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 .venv/bin/quota-canvas set-key kimi             # Moonshot の API キー
 .venv/bin/quota-canvas set-key opencode         # OpenCode Go の API キー
 .venv/bin/quota-canvas set-key devin            # Devin（Windsurf）の API キー
-.venv/bin/quota-canvas set-key muse             # muse.ai のログイン Cookie（Cookie ヘッダー）
 .venv/bin/quota-canvas pick                     # 今使う先を 1 行で表示（--json も可）
 .venv/bin/quota-canvas export --output history.csv   # 保存済みの履歴を CSV で書き出す（--format json|csv）
 .venv/bin/quota-canvas summary                   # 直近 7 日の窓ごとの履歴サマリ（--days N、--json も可）
@@ -140,7 +143,7 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 
 メニューバーアプリとの連携は [docs/app-contract.md](docs/app-contract.md) を参照。`run` は再描画のたびに `~/Library/Application Support/quota-canvas/` へ `status.json` と `frame.png` を原子的に書く。`display.paused = true` の間は画面に送らず、`status.json` だけを更新する。アプリは `detect --json` / `config --json` / `config --set-json` / `set-key` / `refresh` でエンジンを操作する。
 
-`quota-canvas refresh` は同ディレクトリに `refresh-request` を作る。`run` が 1 秒以内に検知して再描画し、前回の取得から 30 秒以上経過していれば利用量も取り直す。設定の保存も 1〜2 秒で画面に反映される。窓がリセットした直後は、その resets_at の 30 秒後に通常の取得間隔を待たずに 1 回取り直す（429 のバックオフ中とスリープ中は除く）。取得が HTTP 502/503/504 や接続の一時的な失敗で終わったときは 1 回だけ短く再試行する。429 と本文を読み切れなかった失敗は再試行しない。
+`quota-canvas refresh` は同ディレクトリに `refresh-request` を作る。`run` が 1 秒以内に検知して再描画し、前回の取得から 30 秒以上経過していれば利用量も取り直し、30 秒未満なら前回取得の 30 秒後に延期する。設定の保存も 1〜2 秒で画面に反映される。窓がリセットした直後は、その resets_at の 30 秒後に通常の取得間隔を待たずに 1 回取り直す（429 のバックオフ中とスリープ中は除く）。取得が HTTP 502/503/504 や接続の一時的な失敗で終わったときは 1 回だけ短く再試行する。429 と本文を読み切れなかった失敗は再試行しない。
 
 #### 取得失敗の診断
 
@@ -429,6 +432,20 @@ fi
 ## 開発について
 
 このプロジェクトは AI コーディングエージェントの Claude Code（Claude）・Codex・GLM を使って開発している。これらが書いた commit には `Co-Authored-By` 行を付けている。
+
+開発用の依存を追加し、リポジトリ直下から各検査を実行する（互いに独立）。Node.js は TypeScript を直接実行できる 22.18 以上を使う。
+
+```bash
+.venv/bin/python -m pip install pytest
+.venv/bin/python -m pytest
+node --test integrations/pi/*.test.ts
+node --test integrations/opencode/*.test.js
+bash app/scripts/test.sh
+```
+
+.venv に pip モジュールがない場合は、代わりに `uv pip install --python .venv/bin/python pytest` を使う。
+
+Swift の検査には macOS と Swift Command Line Tools が必要で、アプリ全体のビルドではない。配布ビルドの前提と手順は [app/README.md](app/README.md) を参照。
 
 ## ライセンス
 
