@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator, List, Optional
 
 from .stored_datetime import _as_utc, _parse_iso, _to_iso
-from .atomic import atomic_write
+from .atomic import atomic_write, private_mode
 from .filecache import UNREAD, file_state, unchanged
 from .platform_support.config_lock import history_lock
 from .platform_support.paths import data_dir
@@ -235,7 +235,7 @@ class Periods:
                 handle.write((encode_period(entry) + "\n").encode("utf-8"))
 
         try:
-            atomic_write(self.path, write)
+            atomic_write(self.path, write, mode=private_mode(self.path))
         except OSError as exc:
             log.warning("periods.jsonl に保存できません: %s", exc)
             return False

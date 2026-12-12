@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .stored_datetime import _as_utc, _parse_iso, _to_iso
-from .atomic import atomic_write
+from .atomic import atomic_write, private_mode
 from .filecache import UNREAD, file_state, unchanged
 from .platform_support.config_lock import history_lock
 from .platform_support.paths import data_dir
@@ -393,7 +393,7 @@ class History:
         try:
             payload = json.dumps(entries, ensure_ascii=False,
                                  separators=(",", ":"), allow_nan=False)
-            atomic_write(self._pending_path, write)
+            atomic_write(self._pending_path, write, mode=private_mode(self._pending_path))
         except (OSError, ValueError) as exc:
             self._pending_dirty = True
             log.warning("保留ファイルに書けません: %s", exc)
@@ -413,7 +413,7 @@ class History:
         解析し直す (古い解析結果を返さない)。"""
         self._invalidate()
         try:
-            with self.path.open("a+b") as handle:
+            with os.fdopen(os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600), "a+b") as handle:
                 if handle.tell():
                     handle.seek(-1, os.SEEK_END)
                     if handle.read(1) != b"\n":
@@ -440,7 +440,7 @@ class History:
                     handle.write((encode_sample(sample) + "\n").encode("utf-8"))
 
             try:
-                atomic_write(self.path, write)
+                atomic_write(self.path, write, mode=private_mode(self.path))
             except OSError as exc:
                 # 次回また試せるよう _last_prune を進めない。
                 log.warning("history.jsonl を整理できません: %s", exc)

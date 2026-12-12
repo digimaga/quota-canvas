@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .stored_datetime import _as_utc, _parse_iso, _to_iso
-from .atomic import atomic_write
+from .atomic import atomic_write, private_mode
 from .platform_support.config_lock import file_lock
 from .platform_support.paths import data_dir
 from .models import Balance, ProviderUsage, ResetCredit, Window
@@ -269,7 +269,7 @@ class LastGood:
                     return
                 payload = {pid: _encode_usage(u) for pid, u in current.items()}
                 data = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
-                atomic_write(self.path, lambda handle: handle.write(data))
+                atomic_write(self.path, lambda handle: handle.write(data), mode=private_mode(self.path))
         except (OSError, ValueError) as exc:
             log.warning("last-good.json に保存できません: %s", exc)
             self._merge(self.data, updates)

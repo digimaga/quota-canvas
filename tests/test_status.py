@@ -427,11 +427,12 @@ def test_atomic_write_fsync_and_failed_replace_cleanup(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o664])
 def test_atomic_write_preserves_existing_permissions(tmp_path, mode):
     import stat
+    from quotacanvas.atomic import atomic_write
 
     path = tmp_path / "status.json"
     path.write_text("{}", encoding="utf-8")
     path.chmod(mode)
-    write_status({"updated": True}, path)
+    atomic_write(path, lambda handle: handle.write(b"{}"))
     assert stat.S_IMODE(path.stat().st_mode) == mode
 
 
@@ -444,9 +445,9 @@ def test_new_atomic_file_uses_process_umask(tmp_path, mask, expected):
     # umask is process-wide, so set it only in an isolated child process.
     program = (
         "import os, pathlib, sys; "
-        "from quotacanvas.status import write_status; "
+        "from quotacanvas.atomic import atomic_write; "
         "os.umask(int(sys.argv[2], 8)); "
-        "write_status({}, pathlib.Path(sys.argv[1]))"
+        "atomic_write(pathlib.Path(sys.argv[1]), lambda handle: handle.write(b'{}'))"
     )
     subprocess.run([sys.executable, "-c", program, str(path), oct(mask)], check=True)
     assert path.stat().st_mode & 0o777 == expected
