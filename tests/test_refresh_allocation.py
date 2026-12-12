@@ -10,4 +10,3 @@ def test_refresh_allocations_do_not_remove_each_other(tmp_path, monkeypatch):
     assert first != second
     assert (first / 'in-use').read_text() == 'active'
     assert second.is_dir()
-
