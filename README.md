@@ -346,6 +346,8 @@ capacity = 4                          # parallel slots (required; not reported b
 deepseek = ["local:myserver"]         # free = boost, queued = stop, full = reserve
 ```
 
+When a configured API key is sent to a non-loopback HTTP endpoint, the process logs a warning once per destination because HTTP does not encrypt the key. Use HTTPS when possible. Loopback addresses and unauthenticated requests do not trigger this warning.
+
 `quota-canvas routing local-check myserver` fetches `/metrics` directly (no cache) for wrapper pre-launch checks: exit 0 for free / full, exit 3 for queued / unreachable, with a one-line reason on stderr.
 
 #### Commands

@@ -14,12 +14,16 @@ ProviderUsage.slots に LocalSlots を載せ、失敗時は error に短い理�
 
 from __future__ import annotations
 
+import ipaddress
+import logging
 import math
 import os
 import re
 import time
+import threading
 import urllib.error
 import urllib.request
+import urllib.parse
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -28,6 +32,30 @@ from ..i18n import t
 from ..models import LocalSlots, ProviderUsage
 from . import _base
 from ._base import USER_AGENT, _short_reason
+
+log = logging.getLogger("quotacanvas")
+_warned_origins: Set[Tuple[str, Optional[int]]] = set()
+_warning_lock = threading.Lock()
+
+
+def _warn_plaintext_key(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        return
+    host = parsed.hostname.lower()
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if loopback:
+        return
+    origin = (host, parsed.port or 80)
+    with _warning_lock:
+        if origin in _warned_origins:
+            return
+        _warned_origins.add(origin)
+    log.warning("API credentials are sent over unencrypted HTTP; use HTTPS")
+
 
 # エンジンごとの指標名の既定 (running, waiting)。
 # tensorfold のみ実測例あり。ほかは各エンジンの公開指標名。
@@ -173,9 +201,12 @@ def _http_get_text(url: str, headers: Dict[str, str], timeout: float) -> str:
     """
     request = urllib.request.Request(url, headers=dict(headers), method="GET")
     with _base._open(request, timeout) as response:
-        body = response.read(MAX_METRICS_BYTES + 1)
-    if len(body) > MAX_METRICS_BYTES:
-        raise MetricsError(INVALID_METRICS)
+        try:
+            body = _base.read_body(response, MAX_METRICS_BYTES,
+                                   time.monotonic() + timeout, timeout,
+                                   check_length=False)
+        except _base.ResponseTooLarge as exc:
+            raise MetricsError(INVALID_METRICS) from exc
     return body.decode("utf-8")
 
 
@@ -218,6 +249,8 @@ def fetch_one(name: str, entry: Any, now: datetime) -> ProviderUsage:
             headers["Authorization"] = "Bearer " + key
         url = metrics_url(entry)
         timeout = float(entry.timeout)
+        if key:
+            _warn_plaintext_key(url)
 
         def read_slots(timeout: float) -> Tuple[int, int]:
             """1 回ぶん取得して (running, waiting) を返す。失敗は例外のまま。"""
