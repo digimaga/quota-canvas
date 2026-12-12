@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from .stored_datetime import _as_utc, _parse_iso, _to_iso
 from .atomic import atomic_write
 from .platform_support.config_lock import file_lock
 from .platform_support.paths import data_dir
@@ -29,29 +30,6 @@ DEFAULT_PATH = data_dir() / "last-good.json"
 # 窓の長さとして受け入れる上限 (約 10 年)。これを超える値は壊れたファイル
 # とみなして、その窓だけ捨てる (datetime の加減算が OverflowError になるため)。
 MAX_WINDOW_LENGTH = timedelta(days=3660)
-
-
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _to_iso(value: Optional[datetime]) -> Optional[str]:
-    return _as_utc(value).isoformat() if value is not None else None
-
-
-def _parse_iso(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except (ValueError, OverflowError):
-        return None
-    return _as_utc(parsed)
 
 
 def _encode_usage(usage: ProviderUsage) -> Dict[str, Any]:

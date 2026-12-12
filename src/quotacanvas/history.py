@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from .stored_datetime import _as_utc, _parse_iso, _to_iso
 from .atomic import atomic_write
 from .filecache import UNREAD, file_state, unchanged
 from .platform_support.config_lock import history_lock
@@ -49,29 +50,6 @@ MIN_GAP = timedelta(minutes=10)       # always sample at least this often
 PRUNE_INTERVAL = timedelta(hours=1)   # rewrite the file at most this often
 MAX_PENDING_PERIODS = 32              # periods へ保存できず保持する閉期間の上限
 PENDING_FILENAME = "periods-pending.json"  # 保留中の閉期間の退避先 (history.jsonl と同じフォルダ)
-
-
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _to_iso(value: Optional[datetime]) -> Optional[str]:
-    return _as_utc(value).isoformat() if value is not None else None
-
-
-def _parse_iso(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except (ValueError, OverflowError):
-        return None
-    return _as_utc(parsed)
 
 
 def _same_reset(a: Optional[datetime], b: Optional[datetime]) -> bool:
