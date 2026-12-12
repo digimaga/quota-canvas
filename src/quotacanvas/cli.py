@@ -24,16 +24,18 @@ from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, history_e
 from . import service_status
 from .accounts import ApiAccount, account_identity
 from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
+from .providers._base import public_error
 from .config import (
     DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, apply_config_changes, brightness_for, config_from_dict,
     config_to_dict, format_toml, load_config, save_config, sleep_for, wants_bedtime,
 )
-from .atomic import atomic_write
+from .atomic import atomic_write, private_mode
 from .history import History, _parse_iso
 from .hooks import HookRunner
 from .lastgood import LastGood
 from .models import ROUTING_ONLY_WINDOWS, Pace, PaceStatus, ProviderUsage, monthly_base_map
 from .notifications import is_auto_refresh_message
+from .platform_support.config_lock import file_lock
 from . import refresh as refresh_mod
 from .refresh import REFRESH_MIN_GAP, request_refresh, wait_for_wakeup
 from .pacing import compute_pace
@@ -84,6 +86,22 @@ def _boundary_usages(cfg: Config, usages: List[ProviderUsage]) -> List[ProviderU
     enabled = cfg.providers.enabled()
     return [u for u in usages
             if u.provider in enabled or u.provider.startswith("local:")]
+
+
+def _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
+               deferred_fetch, local_deadline, reset_at, next_fetch):
+    """次の描画・延期取得・ローカル取得・境界までの待ち時間を返す。"""
+    if sleeping:
+        return redraw
+    waits = [redraw, max(0.0, next_draw - now_mono),
+             max(0.0, next_fetch - now_mono)]
+    if deferred_fetch is not None:
+        waits.append(max(0.0, deferred_fetch - now_mono))
+    if local_deadline is not None:
+        waits.append(max(0.0, local_deadline - now_mono))
+    if reset_at is not None:
+        waits.append(max(0.0, (reset_at - now).total_seconds() - (now_mono - mono)))
+    return min(waits)
 
 
 class ResetFetches:
@@ -167,8 +185,11 @@ class ResetFetches:
         """
         fresh = {u.provider for u in results
                  if u.error is None and u.stale_error is None}
+        pairs = list(self._pairs(before))
+        # 一度に観測した境界はすべて保持し、上限から漏れた境界の連続取得を防ぐ。
+        self.limit = max(self.limit, len(pairs))
         seen = set()
-        for pair in self._pairs(before):
+        for pair in pairs:
             if pair[1] > now:
                 continue
             seen.add(pair)
@@ -356,6 +377,7 @@ class Poller:
                  accounts: Optional[Dict[str, ApiAccount]] = None,
                  status_path: Optional[Path] = None):
         self.history = history
+        self.boundary_usages: List[ProviderUsage] = []  # 表示用推定を適用する前の取得結果
         self.enabled = enabled  # None なら全部、集合ならその provider だけ取得
         self.accounts = dict(accounts or {})
         # ローカル LLM サーバー ([providers.local.<名前>] の {名前: 設定})。
@@ -381,6 +403,8 @@ class Poller:
         self._next_attempt: Dict[str, datetime] = {}
         self._rate_limited: Dict[str, int] = {}
         self._last_429: Dict[str, ProviderUsage] = {}
+        self._local_backoff: Set[str] = set()
+        self._backoff_caps: Dict[str, Tuple[datetime, datetime]] = {}
         self._failure_since: Dict[str, datetime] = {}
         self._last_failure_attempt: Dict[str, datetime] = {}
         self._auto_refresh_since: Dict[str, datetime] = {}
@@ -450,36 +474,106 @@ class Poller:
             self._next_attempt[pid] = until
             self._rate_limited[pid] = count
 
-    def _save_backoff(self) -> None:
-        """バックオフ状態を rate-limit.json に原子的に書く (読み取り専用では書かない)。
-        書けなくても常駐は止めない (メモリ上の待ちは有効なまま)。"""
+    def _save_backoff(
+        self, pid: str, now: datetime, usage: Optional[ProviderUsage] = None,
+    ) -> Tuple[Optional[datetime], int]:
+        """Merge one provider with the latest file and return its resulting wait."""
+        local = (self._next_attempt.get(pid), self._rate_limited.get(pid, 0))
         if not self.record:
-            return
-        payload = (json.dumps(
-            {pid: {"until": until.isoformat(), "count": self._rate_limited.get(pid, 1)}
-             for pid, until in self._next_attempt.items()},
-            ensure_ascii=False) + "\n").encode("utf-8")
+            self._local_backoff.add(pid)
+            return self._update_backoff(local, now, usage)
+        updated = None
         try:
-            atomic_write(self._backoff_path, lambda handle: handle.write(payload))
+            with file_lock(self._backoff_path):
+                saved = self._read_backoff_file()
+                current = self._backoff_entry(saved.get(pid))
+                previous = current
+                if pid in self._local_backoff or local[0] is None:
+                    if current[0] is None or (local[0] is not None and local[0] > current[0]):
+                        previous = local
+                updated = self._update_backoff(previous, now, usage)
+                until, count = updated
+                if updated != current:
+                    if until is None:
+                        saved.pop(pid, None)
+                    else:
+                        saved[pid] = {"until": until.isoformat(), "count": count}
+                    payload = (json.dumps(saved, ensure_ascii=False) + "\n").encode("utf-8")
+                    atomic_write(self._backoff_path, lambda handle: handle.write(payload),
+                                 mode=private_mode(self._backoff_path))
+            self._local_backoff.discard(pid)
+            return updated
         except OSError as exc:
-            log.warning("rate-limit.json を書けません: %s", exc)
+            log.warning("rate-limit.json を更新できません: %s", exc)
+            self._local_backoff.add(pid)
+            return updated if updated is not None else self._update_backoff(local, now, usage)
+
+    def _read_backoff_file(self) -> Dict[str, Any]:
+        try:
+            saved = json.loads(self._backoff_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return {}
+        return saved if isinstance(saved, dict) else {}
+
+    @staticmethod
+    def _backoff_entry(entry: Any) -> Tuple[Optional[datetime], int]:
+        if isinstance(entry, dict):
+            try:
+                until = _parse_iso(entry.get("until"))
+            except OverflowError:
+                until = None
+            if until is not None:
+                count = entry.get("count")
+                return until, count if isinstance(count, int) and count >= 1 else 1
+        return None, 0
 
     def _backing_off(self, pid: str, now: datetime) -> bool:
+        # Atomic replacement gives a complete snapshot. A request that has
+        # already started in another process cannot be stopped by this check.
         until = self._next_attempt.get(pid)
-        return until is not None and now < until
+        try:
+            saved, count = self._backoff_entry(self._read_backoff_file().get(pid))
+        except OSError as exc:
+            log.warning("rate-limit.json を読めません: %s", exc)
+            return until is not None and now < until
+        # Apply the cap once for this deadline. Re-reading a hand-edited
+        # deadline each poll must not keep postponing the end of the wait.
+        raw, capped = self._backoff_caps.get(pid, (None, None))
+        if saved is not None and saved == raw:
+            saved = capped
+        elif saved is not None and saved > now + BACKOFF_MAX:
+            self._backoff_caps[pid] = saved, now + BACKOFF_MAX
+            saved = now + BACKOFF_MAX
+        else:
+            self._backoff_caps.pop(pid, None)
+        if (pid in self._local_backoff and until is not None
+                and (saved is None or saved < until)):
+            return now < until
+        if saved is None:
+            self._next_attempt.pop(pid, None)
+            self._rate_limited.pop(pid, None)
+            self._last_429.pop(pid, None)
+            return False
+        self._next_attempt[pid], self._rate_limited[pid] = saved, count
+        return now < saved
 
-    def _clear_backoff(self, pid: str) -> None:
-        next_attempt = self._next_attempt.pop(pid, None)
-        rate_limited = self._rate_limited.pop(pid, None)  # or 短絡で残さないよう両方 pop
-        self._last_429.pop(pid, None)
-        if next_attempt is not None or rate_limited is not None:
-            self._save_backoff()  # 解除も保存しないと起き直したとき待ちが復活する
+    def _clear_backoff(self, pid: str, now: datetime) -> None:
+        until, count = self._save_backoff(pid, now)
+        if until is None:
+            self._next_attempt.pop(pid, None)
+            self._rate_limited.pop(pid, None)
+            self._last_429.pop(pid, None)
+        else:
+            self._next_attempt[pid], self._rate_limited[pid] = until, count
 
-    def _start_backoff(self, usage: ProviderUsage, now: datetime) -> None:
-        """429 を受けたら Retry-After (または倍々) で次回取得を延期する。"""
-        pid = usage.provider
-        count = self._rate_limited.get(pid, 0) + 1
-        self._rate_limited[pid] = count
+    @staticmethod
+    def _update_backoff(previous: Tuple[Optional[datetime], int], now: datetime,
+                        usage: Optional[ProviderUsage]) -> Tuple[Optional[datetime], int]:
+        until, count = previous
+        if usage is None:
+            # Clear only a wait that had expired when this request started.
+            return previous if until is not None and until > now else (None, 0)
+        count += 1
         max_seconds = BACKOFF_MAX.total_seconds()
         if usage.retry_after is not None and usage.retry_after > 0:
             delay_seconds = max(BACKOFF_MIN.total_seconds(),
@@ -490,12 +584,18 @@ class Poller:
             while remaining and delay_seconds < max_seconds:
                 delay_seconds = min(delay_seconds * 2, max_seconds)
                 remaining -= 1
-        delay = timedelta(seconds=delay_seconds)
-        self._next_attempt[pid] = now + delay
+        deadline = now + timedelta(seconds=delay_seconds)
+        return max(until, deadline) if until is not None else deadline, count
+
+    def _start_backoff(self, usage: ProviderUsage, now: datetime) -> None:
+        """429 を受けたら Retry-After (または倍々) で次回取得を延期する。"""
+        pid = usage.provider
+        until, count = self._save_backoff(pid, now, usage)
+        assert until is not None
+        self._next_attempt[pid], self._rate_limited[pid] = until, count
         self._last_429[pid] = usage
-        minutes = max(1, round(delay.total_seconds() / 60))
+        minutes = max(1, round((until - now).total_seconds() / 60))
         log.warning("%s: HTTP 429、%d 分後に再取得します", pid, minutes)
-        self._save_backoff()
 
     def _deferred_usage(self, pid: str) -> ProviderUsage:
         """バックオフ中の provider の代役: last_good があれば経過時間に関係なく
@@ -541,6 +641,8 @@ class Poller:
         fetched = providers.fetch_all(now, enabled=fetch_enabled, **account_options)
         by_pid = {u.provider: u for u in fetched}
         result: List[ProviderUsage] = []
+        history_windows = []
+        record_history = False
         for pid in order:
             if pid in deferred:
                 result.append(deferred[pid])
@@ -553,8 +655,8 @@ class Poller:
                 if u.error == "HTTP 429":
                     self._start_backoff(u, now)  # 警告は 1 回だけこちらで出す
                 else:
-                    self._clear_backoff(pid)
-                    log.warning("%s: %s", u.provider, u.error)
+                    self._clear_backoff(pid, now)
+                    log.warning("%s: %s", u.provider, public_error(u.error, u.error_kind)[0])
                 prev = self.last_good.get(u.provider)
                 if prev is not None:
                     # 失敗中も最後の成功データを表示し続ける (経過時間は問わない)。
@@ -564,15 +666,19 @@ class Poller:
                                 last_attempt_at=u.last_attempt_at,
                                 auto_refresh_started_at=u.auto_refresh_started_at)
             else:
-                self._clear_backoff(pid)
+                self._clear_backoff(pid, now)
                 self.last_good[u.provider] = u
                 if self.record:
                     self.store.set(u)
+                    self.last_good.update(self.store.data)
+                    record_history = True
                     # 内訳窓 (part_of 付き) は親窓の表示の一部なので履歴は取らない。
                     # 判定専用の窓 (devin:free / opencode:free) もペースの材料ではないので取らない
-                    self.history.record([w for w in u.windows if w.part_of is None
-                                         and w.id not in ROUTING_ONLY_WINDOWS], now)
+                    history_windows.extend(w for w in u.windows if w.part_of is None
+                                           and w.id not in ROUTING_ONLY_WINDOWS)
             result.append(u)
+        if record_history:
+            self.history.record(history_windows, now)
         # Devin / OpenCode の無料枠の利用制限の窓 (devin:free / opencode:free) は
         # API ではなくローカルのファイル由来なので、取得失敗で前回値 (last-good) を
         # 出すときも毎回今のファイルから作り直す (延びた戻る時刻・明けた制限をすぐ反映する)
@@ -580,11 +686,14 @@ class Poller:
         result = [providers.devin.with_free_limit(u, now) for u in result]
         # リセット時刻を過ぎた窓はリセット済みとして返す (保存済みの last-good・
         # 履歴は API の値のまま)。API が古い期間を返し続けても上限超過にしない。
+        self.boundary_usages = list(result)
         result = [_rolled_usage(u, now) for u in result]
         if self.local:
             # ローカル LLM サーバーは last-good (通信失敗時の前回値) を使わず、
             # 今の状態または失敗をそのまま返す。空きは分単位で変わるため。
-            result.extend(self.fetch_local(now))
+            local = self.fetch_local(now)
+            self.boundary_usages.extend(local)
+            result.extend(local)
         return result
 
     def fetch_local(self, now: datetime) -> List[ProviderUsage]:
@@ -740,25 +849,26 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
                     cards, now, cfg, layout,
                     recommendation=recommendation.text if recommendation else None,
                     offset=offset, scale=scale, service_status=service_status,
-                    burn_mode=_burn_providers(cfg, now, burn=burn or {})))
+                    burn_mode=_burn_providers(cfg, now, burn=burn or {},
+                                              available={pu.provider for pu, _ in cards})))
             except Exception as exc:
                 log.warning("desktop.png を更新できません: %s", exc)
 
 
-def _monitor_providers(cfg: Config) -> frozenset:
+def _monitor_providers(cfg: Config, available=None) -> frozenset:
     """振り分けで「監視のみ」にした provider 名 (routing 無効・読めないときは空)。
     「今使う先」から外し、カードに「監視のみ」を出すのに使う。
     自動で監視のみの provider (Muse) は routing 無効でも常に入る。"""
     try:
         off = gate.load_off(gate.OFF_PATH) if cfg.routing.enabled else None
-        return frozenset(gate.off_providers(cfg.routing, off))
+        return frozenset(gate.off_providers(cfg.routing, off, available))
     except Exception as exc:  # routing の失敗で表示・常駐は落とさない
         log.warning("routing: %s", exc)
         return frozenset()
 
 
 def _burn_providers(cfg: Config, now: datetime,
-                    burn: Optional[Dict[str, Any]] = None) -> frozenset:
+                    burn: Optional[Dict[str, Any]] = None, available=None) -> frozenset:
     """使い切りモードのワーカーに紐づく provider 名 (routing 無効・読めないときは空)。
     burn を渡したときはそのスナップショットを使い、渡さないときだけ読む。"""
     if not cfg.routing.enabled:
@@ -766,7 +876,7 @@ def _burn_providers(cfg: Config, now: datetime,
     try:
         if burn is None:
             burn = gate.load_burn(gate.BURN_PATH, now)
-        return frozenset(gate.burn_providers(cfg.routing, burn, now=now))
+        return frozenset(gate.burn_providers(cfg.routing, burn, now=now, available=available))
     except Exception as exc:  # routing の失敗で表示・常駐は落とさない
         log.warning("routing: %s", exc)
         return frozenset()
@@ -800,7 +910,7 @@ def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
                   percent_colors=cfg.display.percent_colors,
                   separator=cfg.display.separator or default_separator(),
                   week_start=cfg.display.week_start, scale=scale,
-                  monitor_only=_monitor_providers(cfg),
+                  monitor_only=_monitor_providers(cfg, {pu.provider for pu, _ in cards}),
                   credit_in_use=_credit_in_use(cfg, cards),
                   service_status=service_status, burn_mode=burn_mode)
 
@@ -859,13 +969,9 @@ def _render_layout(cfg: Config, cards: Optional[List[Card]] = None):
             subs = []  # main がサービス全体 (エラーパネル) か small: 自動配置と同様サブなし
         else:
             provider = p.main.split(":", 1)[0]
-            subs = []
-            for wid in shown:
-                if len(subs) >= 3:
-                    break
-                if wid.split(":", 1)[0] == provider and wid not in used:
-                    subs.append(wid)
-            subs.sort(key=lambda wid: not wid.endswith(":5h"))  # 5 時間枠を先頭に
+            from .render import _select_subs
+            subs = _select_subs([wid for wid in shown
+                                 if wid.split(":", 1)[0] == provider and wid not in used])
             used.update(subs)
         specs.append(PanelSpec(main=p.main, subs=subs, size=p.size,
                                second_bar=p.second_bar,
@@ -1209,7 +1315,7 @@ def _cmd_notifications_plan(args) -> int:
                 settings = None
         _print_json({"candidates": plan(previous, data["current"], now, set(keys), settings)})
         return 0
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         return _fail(str(exc))
 
 def _read_secret(prompt: str) -> str:
@@ -1272,7 +1378,7 @@ def _cmd_pick(args, cfg: Config) -> int:
         usages = poller.fetch(now)
         found = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                           end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                          exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now))
+                          exclude=_monitor_providers(cfg, {u.provider for u in usages}), burn=_burn_providers(cfg, now, available={u.provider for u in usages}))
         rec = found.payload() if found is not None else None
     if args.json:
         _print_json(rec if rec is not None else {"recommendation": None})
@@ -1656,6 +1762,29 @@ def _burn_payload(active: Dict[str, Any]) -> Dict[str, Any]:
                      for name in sorted(active)]}
 
 
+def _mode_transition(first_path, first, second, *, keep_off=False):
+    """失敗時は off を優先し、burn の変更は戻して off の追加は残す。"""
+    gate._strict_state(gate.BURN_PATH, "burn")
+    gate._strict_state(gate.OFF_PATH, "off")
+    try:
+        original = first_path.read_bytes()
+    except FileNotFoundError:
+        original = None
+    first()
+    try:
+        second()
+    except Exception as error:
+        if not keep_off:
+            try:
+                if original is None:
+                    first_path.unlink(missing_ok=True)
+                else:
+                    gate.atomic_write(first_path, lambda handle: handle.write(original))
+            except Exception as rollback_error:
+                raise error from rollback_error
+        raise
+
+
 def _cmd_routing_burn_locked(args, cfg: Config) -> int:
     """routing burn: 使い切りモード。期限内はそのワーカーの reserve / go / boost を
     boost とみなす (stop と unknown はそのまま)。--json のときは一覧も on / off の
@@ -1716,8 +1845,9 @@ def _cmd_routing_burn_locked(args, cfg: Config) -> int:
             return 2
         until = parsed
     if action == "on":
-        gate.store_burn(gate.BURN_PATH, args.name, until, now)
-        gate.clear_off(gate.OFF_PATH, args.name)
+        _mode_transition(gate.BURN_PATH,
+                         lambda: gate.store_burn(gate.BURN_PATH, args.name, until, now),
+                         lambda: gate.clear_off(gate.OFF_PATH, args.name))
         if not args.json:
             if until == gate.BURN_UNTIL_RESET:
                 print(t("routing.burn.set_until_reset", name=args.name))
@@ -1785,14 +1915,18 @@ def _cmd_routing_mode_locked(args, cfg: Config) -> int:
                 print(message, file=sys.stderr)
             return 2
         if args.mode == "burn":
-            gate.store_burn(gate.BURN_PATH, args.name, until, now)
-            gate.clear_off(gate.OFF_PATH, args.name)
+            _mode_transition(gate.BURN_PATH,
+                             lambda: gate.store_burn(gate.BURN_PATH, args.name, until, now),
+                             lambda: gate.clear_off(gate.OFF_PATH, args.name))
         elif args.mode == "off":
-            gate.store_off(gate.OFF_PATH, args.name)
-            gate.clear_burn(gate.BURN_PATH, args.name, now)
+            _mode_transition(gate.OFF_PATH,
+                             lambda: gate.store_off(gate.OFF_PATH, args.name),
+                             lambda: gate.clear_burn(gate.BURN_PATH, args.name, now),
+                             keep_off=True)
         else:
-            gate.clear_burn(gate.BURN_PATH, args.name, now)
-            gate.clear_off(gate.OFF_PATH, args.name)
+            _mode_transition(gate.BURN_PATH,
+                             lambda: gate.clear_burn(gate.BURN_PATH, args.name, now),
+                             lambda: gate.clear_off(gate.OFF_PATH, args.name))
         burn = gate.load_burn(gate.BURN_PATH, now)
         off = gate.load_off(gate.OFF_PATH)
     names = {name for name in (known | set(burn) | off) - excluded
@@ -2227,16 +2361,18 @@ def main(argv=None) -> int:
         except Exception as exc:
             log.warning("routing: %s", exc)
             burn = {}
-        burning = _burn_providers(cfg, now, burn=burn)
+        burning = _burn_providers(cfg, now, burn=burn,
+                                  available={u.provider for u in usages})
         rec = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                         end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                        exclude=_monitor_providers(cfg), burn=burning)
+                        exclude=_monitor_providers(cfg, {u.provider for u in usages}), burn=burning)
         img = _render_frame(cards, now, cfg, _render_layout(cfg, cards),
                             recommendation=rec.text if rec else None, burn_mode=burning)
         _output(img, screen, args.out)
         return 0 if cards else 1
 
     usages: List[ProviderUsage] = []
+    boundary_usages: List[ProviderUsage] = []
     next_fetch = 0.0
     next_draw = 0.0  # 次の描画期限 (monotonic)。ローカル枠の変化時は待たずに描く
     last_fetch: Optional[float] = None  # 最後に利用量を取り直した monotonic 時刻
@@ -2341,7 +2477,7 @@ def main(argv=None) -> int:
             # 同じ境界では 1 回だけ (ResetFetches が記録する)。生の usages を使う
             # (rolled_over をかけた表示用の値だと、境界を過ぎた瞬間に次の期間へ
             # 繰り越されてしまい、境界を検出できないため)。
-            if reset_fetches.due(_boundary_usages(cfg, usages), now):
+            if reset_fetches.due(_boundary_usages(cfg, boundary_usages), now):
                 due = True
             if now_lang != lang:
                 # 表示言語が変わった周回: 取得済みの窓ラベルやエラー文が古い言語
@@ -2385,9 +2521,10 @@ def main(argv=None) -> int:
                 # 取得の結果を見てから provider ごとに完了にする。失敗 (429・
                 # stale_error 付きの last-good) やバックオフ中のスキップは完了に
                 # しないので、その provider は次の成功まで境界を残す。
-                reset_before = _boundary_usages(cfg, usages)
+                reset_before = _boundary_usages(cfg, boundary_usages)
                 usages = poller.fetch(now)
-                reset_fetches.mark_result(reset_before, usages, now)
+                boundary_usages = poller.boundary_usages
+                reset_fetches.mark_result(reset_before, boundary_usages, now)
                 last_fetch = time.monotonic()
                 last_local_fetch = last_fetch  # 全体取得にはローカル枠も含まれる
                 next_fetch = last_fetch + interval  # 取り直したら定期取得もそこから interval 後へ
@@ -2408,6 +2545,7 @@ def main(argv=None) -> int:
                 # provider が "local:" で始まるものだけを新しい結果に置き換える
                 # (全体取得と同じく末尾に並べる)。
                 usages = [u for u in usages if not u.provider.startswith("local:")] + fresh
+                boundary_usages = [u for u in boundary_usages if not u.provider.startswith("local:")] + fresh
                 local_changed = before != _local_state(usages)
             # local:<名前> は providers.<名前> の有効判定とは別 ([providers.local]
             # 側の enabled で fetch_all が既に絞っている) のでそのまま通す。
@@ -2450,7 +2588,8 @@ def main(argv=None) -> int:
                         log.warning("routing: %s", exc)
             rec = recommend(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                             end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                            exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now, burn=burn))
+                            exclude=_monitor_providers(cfg, {u.provider for u in visible_usages}), burn=_burn_providers(cfg, now, burn=burn,
+                                                 available={u.provider for u in visible_usages}))
             layout = _render_layout(cfg, cards)
             # 描画・送画・status.json は redraw 秒ごと。ただしローカル枠が変わった
             # 周回は redraw を待たずに描き直す。wake で起きた周回 (設定変更・反映
@@ -2479,7 +2618,8 @@ def main(argv=None) -> int:
                     img = _render_frame(cards, now, cfg, layout,
                                         recommendation=rec.text if rec else None,
                                         offset=shift, service_status=service_entries,
-                                        burn_mode=_burn_providers(cfg, now, burn=burn or {}))
+                                        burn_mode=_burn_providers(cfg, now, burn=burn or {},
+                                                                  available={pu.provider for pu, _ in cards}))
                     sent = img
                     with guard.lock:
                         # ロックを取る直前に眠り始めたかもしれない: もう一度取り直して
@@ -2513,20 +2653,12 @@ def main(argv=None) -> int:
             # 待ち時間を 1 秒刻みに分け、設定変更・反映要求・スリープ状態の変化を監視する。
             # 次の描画期限・次のローカル取得時刻・延期した取り直しの最も早いものまで待つ
             # (眠っている間はローカル取得も延期分も縮めない = 従来どおり redraw のまま)。
-            wait = redraw
-            if not sleeping:
-                now_mono = time.monotonic()
-                wait = min(wait, max(0.0, next_draw - now_mono))
-                if deferred_fetch is not None:
-                    wait = min(wait, max(0.0, deferred_fetch - now_mono))
-                if poller.local and last_local_fetch is not None:
-                    wait = min(wait, max(0.0, last_local_fetch + LOCAL_REFRESH - now_mono))
-                # 次のリセット境界の追加取得 (境界 + RESET_FETCH_DELAY) まで待つ。
-                # 境界は datetime なので、待ちはこの周回の経過時間 (now_mono - mono) を
-                # 引いて monotonic に直す (過去の境界なら 0 になり、次の周回で取得する)。
-                at = reset_fetches.next_at(_boundary_usages(cfg, usages))
-                if at is not None:
-                    wait = min(wait, max(0.0, (at - now).total_seconds() - (now_mono - mono)))
+            now_mono = time.monotonic() if not sleeping else mono
+            local_deadline = (last_local_fetch + LOCAL_REFRESH
+                              if poller.local and last_local_fetch is not None else None)
+            at = reset_fetches.next_at(_boundary_usages(cfg, boundary_usages)) if not sleeping else None
+            wait = _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
+                              deferred_fetch, local_deadline, at, next_fetch)
             wake = wait_for_wakeup(cfg, wait, _sleep_mismatch)
     finally:
         try:

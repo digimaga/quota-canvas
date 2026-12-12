@@ -53,6 +53,7 @@ from ..atomic import atomic_write
 from ..i18n import t
 from ..models import Balance, ProviderUsage, Window
 from ..platform_support.paths import data_dir
+from . import _base
 from ._base import (
     TIMEOUT, USER_AGENT, CredentialError, Detection, Provider,
     _from_epoch, _open, _window_identity, finite_number,
@@ -177,46 +178,12 @@ def _mark_action_verified() -> None:
 
 # ------------------------------------------------------------------- HTTP
 
-def _set_sock_timeout(response, seconds: float) -> None:
-    """可能なら下の socket の受信タイムアウトを seconds にする。
-
-    http.client の応答は fp.raw._sock に生 socket を持つが、取れない実装
-    (テストの fake など) でも落ちないよう全部握りつぶす。"""
-    try:
-        sock = getattr(getattr(getattr(response, "fp", None), "raw", None),
-                       "_sock", None)
-        if sock is not None:
-            sock.settimeout(max(seconds, 0.1))
-    except (AttributeError, OSError):
-        pass
-
-
 def _read_bounded(response, deadline: Optional[float] = None,
                   io_timeout: float = TIMEOUT) -> bytes:
-    """本文を READ_CHUNK ずつ読む。READ_LIMIT を超えたら ValueError、
-    deadline (time.monotonic の期限) を超えたら TimeoutError で打ち切る。
-
-    response.read() は内部で受信を繰り返すので、1 recv で戻る read1()
-    (無ければ read) を使い、各読み込みの前に残り時間を確認する。"""
-    chunks: List[bytes] = []
-    total = 0
-    read = getattr(response, "read1", None) or response.read
-    while True:
-        sock_timeout = io_timeout
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("muse response read deadline")
-            sock_timeout = min(io_timeout, remaining)
-        _set_sock_timeout(response, sock_timeout)
-        chunk = read(READ_CHUNK)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > READ_LIMIT:
-            raise ValueError("muse response too large")
-        chunks.append(chunk)
-    return b"".join(chunks)
+    if deadline is None:
+        deadline = time.monotonic() + io_timeout
+    return _base.read_body(response, READ_LIMIT, deadline, io_timeout,
+                           check_length=False)
 
 
 def _get_text(url: str, headers: Dict[str, str], timeout: float = TIMEOUT,

@@ -392,7 +392,8 @@ def test_load_config_permission_error_records_pre_open_state(tmp_path, monkeypat
     with pytest.raises(ConfigError) as ei:
         load_config(p)
     assert ei.value.path == p
-    assert ei.value.state == (before.st_mtime_ns, before.st_size)
+    assert ei.value.state == (before.st_mtime_ns, before.st_size,
+                              before.st_dev, before.st_ino)
     cfg.mark_checked(ei.value)
     assert not cfg.is_stale()
     # 引数なしの既存の呼び出しでも、このスレッドの直近の失敗として同じ状態を使う
@@ -1596,3 +1597,67 @@ def test_notifications_custom_values_roundtrip_and_invalid_values(tmp_path):
                 '[notifications]\nleftover_min_percent = 101', 'notifications = 1'):
         with pytest.raises(ConfigError):
             config_from_dict(tomllib.loads(bad))
+
+
+@pytest.mark.parametrize("failed_load", [False, True])
+def test_same_size_same_time_replacement_is_stale(tmp_path, failed_load):
+    path = tmp_path / "config.toml"
+    path.write_text('[poll]\ninterval = 60\n', encoding="utf-8")
+    cfg = load_config(path)
+    if failed_load:
+        path.write_text('[poll]\ninterval = xx\n', encoding="utf-8")
+        with pytest.raises(ConfigError) as exc:
+            load_config(path)
+        cfg.mark_checked(exc.value)
+    st = path.stat()
+    replacement = tmp_path / "replacement.toml"
+    replacement.write_text('[poll]\ninterval = 90\n', encoding="utf-8")
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(replacement, path)
+    assert cfg.is_stale()
+
+
+def test_invalid_settings_hide_input_and_path(tmp_path):
+    from quotacanvas.config import ConfigError, load_config
+    secret = 'private-marker-value'
+    path = tmp_path / 'config.toml'
+    path.write_text('[providers.local.test]\nbase_url = "https://user:' + secret + '@example.test"\ncapacity = 1\n')
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    assert secret not in str(caught.value)
+    assert str(tmp_path) not in str(caught.value)
+    assert 'providers.local.test.base_url' in str(caught.value)
+
+
+def test_invalid_other_setting_hides_input(tmp_path):
+    from quotacanvas.config import ConfigError, load_config
+    path = tmp_path / 'config.toml'
+    path.write_text('[display]\nbrightness = "private-marker-value"\n')
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    assert 'private-marker-value' not in str(caught.value)
+    assert 'display.brightness' in str(caught.value)
+
+
+def test_reload_warning_keeps_key_but_hides_value_and_path(tmp_path, monkeypatch, caplog):
+    import logging
+    from quotacanvas.cli import _refresh_config
+    from quotacanvas.config import load_config
+    path = tmp_path / 'config.toml'
+    path.write_text('[display]\nbrightness = 50\n')
+    cfg = load_config(path)
+    path.write_text('[display]\nbrightness = "private-marker-value"\n')
+    monkeypatch.setattr(cfg, 'is_stale', lambda: True)
+    with caplog.at_level(logging.WARNING):
+        result, changed, _ = _refresh_config(cfg)
+    assert result is cfg and not changed
+    assert 'display.brightness' in caplog.text
+    assert 'private-marker-value' not in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+def test_invalid_worker_name_hides_input():
+    from quotacanvas.config import ConfigError, config_from_dict
+    with pytest.raises(ConfigError) as caught:
+        config_from_dict({'routing': {'workers': [{'name': 'private-marker-value/secret', 'windows': ['glm:5h']}]}})
+    assert 'private-marker-value' not in str(caught.value)

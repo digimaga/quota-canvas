@@ -67,6 +67,10 @@ struct LayoutSettingsView: View {
                                   resolvedMainWindows: restored.resolvedMains)
     }
 
+    static func canEdit(loading: Bool, busy: Bool) -> Bool {
+        !loading && !busy
+    }
+
     /// 保存の結果から、表示用 @ViewState を組み直す値を決める。nil は「画面を
     /// 触らない」:
     /// - 保存に成功: 編集中の値をそのまま保つ。保存後の設定で組み直すと、
@@ -169,7 +173,7 @@ struct LayoutSettingsView: View {
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .disabled(busy)
+                .disabled(!Self.canEdit(loading: loading, busy: busy))
             }
         }
         .task { await load() }
@@ -759,6 +763,7 @@ struct LayoutSettingsView: View {
             doc = fetched
             synced = fetched
             loadFailed = false
+            applyControlState(Self.controlState(confirmed: fetched, status: snapshot?.layout ?? []))
         } catch {
             loadFailed = true
             alertMessage = error.localizedDescription
@@ -809,9 +814,6 @@ struct LayoutSettingsView: View {
         }
 
         providerColors = snapshot?.colors ?? [:]
-        if let confirmed = doc {
-            applyControlState(Self.controlState(confirmed: confirmed, status: snapshot?.layout ?? []))
-        }
     }
 
     /// 手動配置は config が正。status は自動配置と、対応するパネル（同じ main・size）の
@@ -908,6 +910,7 @@ struct LayoutSettingsView: View {
     /// split の列は上段か下段のどちらかに main があれば上下両方を small で出す（空の段は main ""、
     /// small に subs はない）。両方空なら出さない。
     private func commit() {
+        guard Self.canEdit(loading: loading, busy: busy) else { return }
         guard var updated = doc else { return }
         updated.layoutPanels = Self.panelsForSave(slots: slots, splits: splits)
         doc = updated

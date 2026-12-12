@@ -554,14 +554,14 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    func updateConfig(expectedSource: ConfigDocument? = nil, _ mutate: @escaping (inout ConfigDocument) -> Void) async throws -> ConfigDocument {
+    func updateConfig(expectedSource: ConfigDocument? = nil, _ mutate: @escaping (inout ConfigDocument) throws -> Void) async throws -> ConfigDocument {
         await Self.configLock.acquire()
         do {
             let path = resolvedEnginePath()
             if let expectedSource, expectedSource.engineSource != path { throw EngineSourceChanged() }
             let original = try await getConfig(path: path)
             var edited = original
-            mutate(&edited)
+            try mutate(&edited)
             let saved = try await applyChanges(from: original, to: edited, path: path)
             await Self.configLock.release()
             return saved

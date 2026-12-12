@@ -1,6 +1,85 @@
+import atexit
+import ipaddress
+import os
+import socket
+import subprocess
+import tempfile
 import urllib.error
+from pathlib import Path
+
+# Set HOME before test modules import application path constants.
+_test_home = tempfile.TemporaryDirectory(prefix="quota-canvas-tests-")
+_original_home = os.environ.get("HOME")
+os.environ["HOME"] = _test_home.name
+
+
+def _restore_home():
+    if _original_home is None:
+        os.environ.pop("HOME", None)
+    else:
+        os.environ["HOME"] = _original_home
+    _test_home.cleanup()
+
+
+atexit.register(_restore_home)
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_environment(monkeypatch):
+    """Keep paths, Python sockets and security calls away from real user data.
+
+    Socket guards apply only in this Python process, not to child processes.
+    Tests that exercise keychain logic can replace subprocess.run with a stub.
+    """
+    monkeypatch.setenv("HOME", _test_home.name)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+    real_getaddrinfo = socket.getaddrinfo
+    real_run = subprocess.run
+
+    def check_address(sock, address):
+        if sock.family not in (socket.AF_INET, socket.AF_INET6):
+            return
+        host = address[0]
+        try:
+            allowed = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            allowed = host.lower() == "localhost"
+        if not allowed:
+            raise OSError("non-loopback network disabled in tests")
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host is not None:
+            text = os.fsdecode(host)
+            try:
+                allowed = ipaddress.ip_address(text).is_loopback
+            except ValueError:
+                allowed = text.lower() == "localhost"
+            if not allowed:
+                raise OSError("non-loopback DNS disabled in tests")
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    def connect(sock, address):
+        check_address(sock, address)
+        return real_connect(sock, address)
+
+    def connect_ex(sock, address):
+        check_address(sock, address)
+        return real_connect_ex(sock, address)
+
+    def run(args, *positional, **kwargs):
+        executable = args[0] if isinstance(args, (list, tuple)) and args else args
+        if isinstance(executable, (str, bytes, os.PathLike)) and Path(os.fsdecode(executable)).name == "security":
+            raise OSError("real keychain disabled in tests")
+        return real_run(args, *positional, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(subprocess, "run", run)
 
 
 @pytest.fixture(autouse=True)

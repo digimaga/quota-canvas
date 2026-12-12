@@ -739,7 +739,8 @@ def _parse_app_server(account: dict, result: dict, now: datetime) -> ProviderUsa
     balances = _app_server_balances(rate, buckets, main_id)
     reset_credits = result.get("rateLimitResetCredits")
     credits = parse_reset_credits(reset_credits, now) if isinstance(reset_credits, dict) else []
-    if not windows and not balances and not credits and not main_untimed and not extra_untimed:
+    unlimited = isinstance(rate.get("credits"), dict) and rate["credits"].get("unlimited") is True
+    if not windows and not balances and not unlimited and not main_untimed and not extra_untimed:
         raise ValueError("Codex app-server returned no quota data")
     return ProviderUsage("codex", _usage_name(plan), windows, fetched_at=now,
                          error="Codex: main rate-limit duration unknown" if main_untimed else None,
@@ -864,8 +865,13 @@ def _fetch_oauth(now: datetime, token: str, account_id: Optional[str]) -> Provid
     limit = _parse_individual_limit(individual)
     if limit is not None:
         balances.append(limit)
+    credits = data.get("credits")
+    unlimited = isinstance(credits, dict) and credits.get("unlimited") is True
+    error = "Codex: main rate-limit duration unknown" if main_untimed else None
+    if not windows and not balances and not extra_untimed and not main_untimed and not unlimited:
+        error = "Codex: no quota data"
     usage = ProviderUsage("codex", _usage_name(data.get("plan_type")), windows, fetched_at=now,
-                          error="Codex: main rate-limit duration unknown" if main_untimed else None,
+                          error=error,
                           balances=balances + extra_untimed + main_untimed)
     # リセット権は付随情報。失敗しても利用量には影響しない。
     usage.reset_credits = fetch_reset_credits(now, token, account_id)

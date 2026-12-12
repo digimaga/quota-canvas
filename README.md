@@ -77,9 +77,13 @@ To use the screen, connect it by USB and turn on "Use the TURZX screen" in Setti
 
 ### Manual setup
 
+Prerequisites: macOS, Homebrew, and Python 3.11 or newer (`python3`). An existing `.venv` must also use Python 3.11 or newer.
+
 ```bash
 ./scripts/setup.sh
 ```
+
+For Muse, log in through Settings → Services → Muse in the menu bar app.
 
 This installs Homebrew's `libusb` and the package in `.venv`. No sudo is required.
 
@@ -119,7 +123,6 @@ QuotaCanvas fetches usage and shows whether the current pace will exhaust a quot
 .venv/bin/quota-canvas set-key kimi             # Moonshot API key
 .venv/bin/quota-canvas set-key opencode         # OpenCode Go API key
 .venv/bin/quota-canvas set-key devin            # Devin (Windsurf) API key
-.venv/bin/quota-canvas set-key muse             # muse.ai login Cookie (Cookie header)
 .venv/bin/quota-canvas pick                     # show a recommendation (--json is also available)
 .venv/bin/quota-canvas export --output history.csv   # export saved history as CSV (--format json|csv)
 .venv/bin/quota-canvas summary                   # last 7 days per window (--days N, --json too)
@@ -140,7 +143,7 @@ The config file is `~/.config/quota-canvas/config.toml`; see [config.example.tom
 
 See [docs/app-contract.md](docs/app-contract.md) for menu bar app integration. On every redraw, `run` atomically writes `status.json` and `frame.png` under `~/Library/Application Support/quota-canvas/`. While `display.paused = true`, it sends nothing to the screen and updates only `status.json`. The app controls the engine via `detect --json` / `config --json` / `config --set-json` / `set-key` / `refresh`.
 
-`quota-canvas refresh` creates `refresh-request` in that directory. `run` detects it within one second and redraws; it also fetches usage again if at least 30 seconds have elapsed since the last fetch. Saving the config also updates the screen within 1–2 seconds. Just after a window reset, `run` also fetches once 30 seconds past that reset time without waiting for the regular poll; the 429 backoff and sleeping state still apply. A request that fails with HTTP 502/503/504 or a temporary connection error is retried once briefly; 429 and a body that could not be read are not retried.
+`quota-canvas refresh` creates `refresh-request` in that directory. `run` detects it within one second and redraws; it also fetches usage again if at least 30 seconds have elapsed since the last fetch; otherwise it defers the fetch until 30 seconds after the last one. Saving the config also updates the screen within 1–2 seconds. Just after a window reset, `run` also fetches once 30 seconds past that reset time without waiting for the regular poll; the 429 backoff and sleeping state still apply. A request that fails with HTTP 502/503/504 or a temporary connection error is retried once briefly; 429 and a body that could not be read are not retried.
 
 #### Diagnosing fetch failures
 
@@ -346,6 +349,8 @@ capacity = 4                          # parallel slots (required; not reported b
 deepseek = ["local:myserver"]         # free = boost, queued = stop, full = reserve
 ```
 
+When a configured API key is sent to a non-loopback HTTP endpoint, the process logs a warning once per destination because HTTP does not encrypt the key. Use HTTPS when possible. Loopback addresses and unauthenticated requests do not trigger this warning.
+
 `quota-canvas routing local-check myserver` fetches `/metrics` directly (no cache) for wrapper pre-launch checks: exit 0 for free / full, exit 3 for queued / unreachable, with a one-line reason on stderr.
 
 #### Commands
@@ -432,10 +437,19 @@ Optional integrations for other launchers live in `integrations/` (their READMEs
 
 This project is developed with AI coding agents: Claude Code (Claude), Codex, and GLM. Commits they helped write carry `Co-Authored-By` trailers.
 
-There are two separate test entry points, and neither runs the other (there is no CI):
+Install the development dependency and run each independent check from the repository root. Use Node.js 22.18 or newer to run TypeScript directly.
 
-- `.venv/bin/pytest` runs the Python tests in `tests/` and the helper-script tests in `scripts/tests/`.
-- `app/scripts/test.sh` runs the menu bar app checks: localization keys and format specifiers, UI wiring, and the Swift regression checks. It compiles the app sources without `QuotaCanvasApp.swift`, so it is not a full app build.
+```bash
+.venv/bin/python -m pip install pytest
+.venv/bin/python -m pytest
+node --test integrations/pi/*.test.ts
+node --test integrations/opencode/*.test.js
+bash app/scripts/test.sh
+```
+
+If `.venv` has no pip module, install pytest with `uv pip install --python .venv/bin/python pytest` instead.
+
+The Swift checks require macOS and Swift Command Line Tools; they do not build the full app. See [app/README.md](app/README.md) for release build prerequisites and commands.
 
 ## License
 

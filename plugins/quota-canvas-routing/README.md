@@ -52,7 +52,13 @@ Codex はフックを信頼（trust）するまで実行しません。信頼し
 quota-canvas routing check <ワーカー名>
 ```
 
-使い切りのときだけ exit 3 になります。ラッパーでは終了コード 3 のときだけ停止します（`QUOTA_GATE_FORCE=1` で無視）。`set -e` が有効な場合も判定できる書き方です。
+`stop` のとき exit 3 になります。停止理由には枯渇のほか監視のみ・モデル無効などもあります。ラッパーでは終了コード 3 のときだけ停止します（`QUOTA_GATE_FORCE=1` で無視）。`set -e` が有効な場合も判定できる書き方です。
+
+| 入口 | 判定と終了値 | 一時許可・強制 | 判定不能・古い状態 |
+| --- | --- | --- | --- |
+| 起動（`routing check`） | stop は exit 3、reserve・unknown・go・boost は exit 0。不正な名前は exit 2 | `QUOTA_GATE_FORCE=1` は check を通す。Orca の `allow` は適用しない | 原則 unknown で exit 0。監視のみや他の AI に使わせない設定は古い状態でも stop |
+| Orca 送信フック | `routing check --json` で再評価。stop は exit 2、その他は通常 exit 0 | Orca の `allow` は stop と unknown・古い状態を通す。`ORCA_GATE_FORCE=1` は Orca 起動時にフックも無効化 | CLI 不在・異常・2秒超過は保存済み判定にフォールバック。unknown は既定で Claude は通し、Command Code・Devin は止める（設定で変更可能） |
+| セッション開始フック | 判定を開始時の文脈に入れる。常に exit 0 | Orca の `allow`・`ORCA_GATE_FORCE` は適用しない | 古い・欠損状態は判定不能を文脈に示し、開始を止めない |
 
 ```sh
 rc=0

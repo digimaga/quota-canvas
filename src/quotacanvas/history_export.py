@@ -143,10 +143,12 @@ def summarize(history: History, now: datetime, days: float = 7.0) -> List[Dict[s
     start = now - timedelta(days=days)
     by_window: Dict[str, List[Sample]] = defaultdict(list)
     for sample in history.all_samples():  # 1 回だけ読む (窓数ぶん読み直さない)
-        by_window[sample.window_id].append(sample)
+        if sample.at <= now:
+            by_window[sample.window_id].append(sample)
     closed_by_window: Dict[str, List[ClosedPeriod]] = defaultdict(list)
     for period in history.periods.all_periods():
-        closed_by_window[period.window_id].append(period)
+        if period.closed_at <= now:
+            closed_by_window[period.window_id].append(period)
     rows: List[Dict[str, Any]] = []
     for window_id in sorted(by_window):
         samples = by_window[window_id]

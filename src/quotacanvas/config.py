@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 # 列の組み立ては render と共通の規則 (1 列 = large 1 枚 or small 2 枚)。
 from .render import MAX_COLUMNS as MAX_PANEL_COLUMNS, group_columns
 from .accounts import API_KEY_PROVIDERS, ApiAccount, account_identity
-from .i18n import LANGUAGE_CHOICES, t
+from .i18n import LANGUAGE_CHOICES, t as _translate
 from .notifications import NOTIFICATION_KINDS
 from .platform_support.paths import config_path
 from .platform_support.config_lock import config_lock
@@ -45,17 +45,35 @@ STALE_MINUTES_MAX = 7 * 24 * 60  # routing.stale_minutes の上限 (1 週間)
 PathLike = Union[str, Path]
 
 
+def t(key: str, **kwargs: Any) -> str:
+    """設定の診断では入力値と設定ファイルの場所を公開しない。"""
+    if key.startswith("config."):
+        if "path" in kwargs:
+            kwargs["path"] = ("config --set-json" if str(kwargs["path"]) == "config --set-json"
+                              else "config.toml")
+        if key in {"config.account_name", "config.local_name", "config.models_name",
+                   "config.workers_bad_name"}:
+            kwargs["name"] = "[redacted]"
+        if "source" in kwargs and kwargs["source"] != "config --set-json":
+            kwargs["source"] = "config"
+        if "value" in kwargs:
+            kwargs["value"] = "[redacted]"
+        if "detail" in kwargs:
+            kwargs["detail"] = "[redacted]"
+    return _translate(key, **kwargs)
+
+
 class ConfigError(Exception):
     """設定ファイルが不正。メッセージはそのままユーザーに表示される。
 
     読み込みに失敗したときは、load_config が失敗の原因になったファイル
-    (path) と、その読み込みを試みた時点の状態 (state = (mtime_ns, size)) を
+    (path) と、その読み込みを試みた時点の状態 (state = (mtime_ns, size, st_dev, st_ino)) を
     入れる。呼び出し側はこれを mark_checked() に渡すことで、失敗の後に
     置き換わった未適用の内容を確認済みにせずに済む。
     """
 
     def __init__(self, *args: Any, path: Optional[Path] = None,
-                 state: Optional[Tuple[int, int]] = None) -> None:
+                 state: Optional[Tuple[int, int, int, int]] = None) -> None:
         super().__init__(*args)
         self.path = path
         self.state = state
@@ -355,7 +373,7 @@ class Config:
     hooks: Hooks = field(default_factory=Hooks)
     notifications: Notifications = field(default_factory=Notifications)
     path: Optional[Path] = None  # 読み込んだ（読もうとした）設定ファイル
-    _state: Optional[Tuple[int, int]] = field(default=None, repr=False, compare=False)
+    _state: Optional[Tuple[int, int, int, int]] = field(default=None, repr=False, compare=False)
 
     def is_stale(self) -> bool:
         """設定ファイルが読み込み時から変わっていれば True（run の再読み込み用）。"""
@@ -395,7 +413,7 @@ class Config:
 _FAILED_STATES = threading.local()
 
 
-def _failed_states() -> Dict[str, Optional[Tuple[int, int]]]:
+def _failed_states() -> Dict[str, Optional[Tuple[int, int, int, int]]]:
     states = getattr(_FAILED_STATES, "states", None)
     if states is None:
         states = {}
@@ -407,21 +425,21 @@ def _state_key(path: Path) -> str:
     return os.fspath(path)
 
 
-def _fd_state(fh) -> Tuple[int, int]:
-    """開いているファイル記述子から (mtime_ns, size) を取る。"""
+def _fd_state(fh) -> Tuple[int, int, int, int]:
+    """開いているファイル記述子から (mtime_ns, size, st_dev, st_ino) を取る。"""
     st = os.fstat(fh.fileno())
-    return (st.st_mtime_ns, st.st_size)
+    return (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino)
 
 
-def _file_state(path: Optional[Path]) -> Optional[Tuple[int, int]]:
-    """(mtime_ns, size)。ファイルが読めなければ None。"""
+def _file_state(path: Optional[Path]) -> Optional[Tuple[int, int, int, int]]:
+    """(mtime_ns, size, st_dev, st_ino)。ファイルが読めなければ None。"""
     if path is None:
         return None
     try:
         st = path.stat()
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size)
+    return (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino)
 
 
 def load_config(path: Optional[PathLike] = None) -> Config:
@@ -472,7 +490,7 @@ def load_config(path: Optional[PathLike] = None) -> Config:
 
 
 def _build(data: Dict[str, Any], path: Path,
-           state: Optional[Tuple[int, int]] = None) -> Config:
+           state: Optional[Tuple[int, int, int, int]] = None) -> Config:
     cfg = Config(path=path, _state=state)
     for key in data:
         if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing",
@@ -1059,8 +1077,11 @@ def _int_in(value: Any, key: str, path: Path, lo: int, hi: Optional[int] = None)
 
 
 def _float_in(value: Any, key: str, path: Path, lo: float, hi: Optional[float] = None) -> float:
-    bad = isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < lo \
-        or (hi is not None and value > hi)
+    try:
+        bad = isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < lo \
+            or (hi is not None and value > hi)
+    except OverflowError:
+        bad = True
     if bad:
         raise ConfigError(t("config.float_required", path=path, name=key,
                             range=_range_txt(lo, hi), value=value))
@@ -1441,8 +1462,9 @@ def format_toml(cfg: Config) -> str:
         elif name == "gemini":
             lines += [
                 "# 利用枠の取得は Antigravity CLI の `agy -p \"/usage\"`（モデルを呼ばない）で、",
-                "# トークンの更新も agy 自身が行うため、この設定は現在使われません。",
-                '# 過去の設定ファイルとの互換で "cli" / "off" を受け付けるだけです。',
+                "# トークンの更新は agy 自身が行います。",
+                '# "off" の適用時は実行中の取得用子プロセスの停止を試みます。',
+                '# 過去の設定ファイルとの互換で "cli" / "off" を受け付けます。',
                 'token_refresh = "%s"' % cfg.providers.gemini_token_refresh,
             ]
         lines += [

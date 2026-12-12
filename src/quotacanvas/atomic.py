@@ -41,3 +41,11 @@ def atomic_write(path: Path, write_body: Callable, *, mode: int | None = None) -
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def private_mode(path: Path) -> int:
+    """Restrict private files without adding permissions to an existing file."""
+    try:
+        return stat.S_IMODE(path.stat().st_mode) & 0o600
+    except FileNotFoundError:
+        return 0o600

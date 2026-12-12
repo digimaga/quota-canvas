@@ -332,3 +332,14 @@
 "オンにすると、Codex の利用枠が 0% でもクレジット残高があれば stop にせず go にします。" = "When on, Codex workers stay go instead of stop while a credit balance remains, even after the plan limit is used up.";
 
 "エンジンの実行先が変わりました。下書きを確認してから設定を再取得してください。" = "The engine location changed. Review your draft, then reload the settings.";
+"未検出の窓: %@" = "Undetected windows: %@";
+"すべての窓を表示" = "Show all windows";
+"削除処理が実行中です。" = "Deletion is already in progress.";
+"旧キー" = "Legacy key";
+"ログイン情報" = "Login data";
+"利用状況" = "Usage data";
+"削除できなかった項目があります。もう一度削除してください。" = "Some items could not be deleted. Please try deleting again.";
+
+"設定の保存結果を確認できません。表示中の値は未確認です。" = "The save result could not be confirmed. The displayed values are unconfirmed.";
+"設定を再確認" = "Check settings again";
+"停止状態が変更されたため、最新の設定を表示しました。もう一度操作してください。" = "The pause state changed. The latest setting is displayed; please try again.";

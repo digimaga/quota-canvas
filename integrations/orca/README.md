@@ -76,6 +76,12 @@ Claude Code の `UserPromptSubmit` フックから再判定できます。`./int
 - `orca-agent-gate verdict <worker>` は現在の判定を1行JSONで表示します。
 - `orca-agent-gate allow <worker> [分|off]` は指定 worker の stop を一時的に通します。期間の既定値は60分、最大720分です。
 
-判定が `stop` の場合は次の入力を止めます（終了中のターンや会話は残ります）。`reserve` と判定不能は変化時に一度だけ注意を表示し、`go` と `boost` は無言です。使い切り期限を過ぎた判定は `reserve` として扱います。`ORCA_GATE_FORCE=1` で起動したセッションでは、起動時のゲートに加えて実行中の再判定も無効になります。
+| 入口 | 判定と終了値 | 一時許可・強制 | 判定不能・古い状態 |
+| --- | --- | --- | --- |
+| Orca 起動 | 指定コマンドで判定し、stop は exit 3。cap の超過も起動を止める | `ORCA_GATE_FORCE=1` は残量・cap・Devin モデル拒否を回避し、送信フックも無効化。`allow` は起動判定には適用しない | 判定コマンドの不在・異常・10秒超過は通知して起動する |
+| Orca 送信フック | `routing check --json` で再評価し、stop は exit 2、それ以外は通常 exit 0。reserve は変化時に通知 | `allow` は stop と unknown・古い状態を通す。cap は再検査しない | CLI 不在・異常・2秒超過は保存済み判定を読み、取得不能や古い判定は unknown。unknown は既定で Claude は通し、Command Code・Devin は止める。`hook_block_unknown` で変更可能 |
+| セッション開始フック | `routing hook` の判定を文脈に渡す。常に exit 0 | Orca の `allow`・`ORCA_GATE_FORCE` は適用しない | 古い・欠損状態は判定不能を文脈に示し、開始を止めない |
 
-`status.json` は5分ごとの同期なので判定に遅れがあります。送信済みターンの途中では止めません。フックを外すと再判定は効きません。Claude 以外では、OpenCode（`integrations/opencode` のプラグイン）と Pi（`integrations/pi/` の拡張）が要求の直前に残量を見直します。そのほかの CLI は起動時の判定だけです。
+送信側では起動側と同じ判定コマンドを解決し、`quota-gate check` の場合はそのフルモードが使う `quota-canvas` を直接呼びます。CLI が使えない場合の保存値では、期限切れの burn による boost を reserve として扱います。`verdict` の JSON は Pi と OpenCode にも使われます。
+
+`status.json` の取得自体には同期間隔による遅れがあります。送信済みターンの途中では止めません。フックを外すと再判定は効きません。Claude 以外では、OpenCode（`integrations/opencode` のプラグイン）と Pi（`integrations/pi/` の拡張）が要求の直前に残量を見直します。そのほかの CLI は起動時の判定だけです。

@@ -6,6 +6,7 @@ struct FramePreviewView: View {
     @ViewState private var image: NSImage?
     @ViewState private var frameDate: Date?
     @ViewState private var missing = false
+    @ViewState private var requests = ViewRequestTracker()
 
     private let timer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
@@ -47,24 +48,53 @@ struct FramePreviewView: View {
         }
     }
 
+    /// Open once so replacement of the path cannot mix two different files.
+    static func readFrame(_ url: URL, afterOpen: (() -> Void)? = nil) throws -> (Data, Date) {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        afterOpen?()
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let data = try handle.readToEnd() ?? Data()
+        let date = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)
+                        + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+        return (data, date)
+    }
+
     private func load() {
         let url = AppPaths.frameURL
-        let hadImage = image != nil
+        let request = requests.begin()
         DispatchQueue.global(qos: .utility).async {
-            guard FileManager.default.fileExists(atPath: url.path),
-                  let loaded = NSImage(contentsOf: url),
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let modified = attrs[.modificationDate] as? Date else {
-                DispatchQueue.main.async {
-                    if !hadImage { missing = true }
-                }
-                return
-            }
+            let result = try? Self.readFrame(url)
+            let loaded = result.flatMap { NSImage(data: $0.0) }
             DispatchQueue.main.async {
+                guard requests.finish(request) else { return }
+                guard let loaded, let result else {
+                    if image == nil { missing = true }
+                    return
+                }
                 image = loaded
-                frameDate = modified
+                frameDate = result.1
                 missing = false
             }
         }
+    }
+}
+
+/// Tracks both the newest request and every request still in flight.
+struct ViewRequestTracker {
+    private var generation = 0
+    private var active: Set<Int> = []
+    var isLoading: Bool { !active.isEmpty }
+    mutating func begin() -> Int {
+        generation += 1
+        active.insert(generation)
+        return generation
+    }
+    mutating func finish(_ request: Int) -> Bool {
+        guard active.remove(request) != nil else { return false }
+        return request == generation
     }
 }

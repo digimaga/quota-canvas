@@ -364,8 +364,9 @@ def test_stale_card_reports_last_successful_fetch_time(tmp_path):
 @pytest.mark.parametrize("kind", ["status", "lastgood", "burn"])
 def test_concurrent_atomic_writes_have_unique_temporary_files(tmp_path, monkeypatch, kind):
     from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
     from threading import Barrier
-    from quotacanvas import atomic, gate
+    from quotacanvas import atomic, gate, lastgood
     from quotacanvas.lastgood import LastGood
     from quotacanvas.models import ProviderUsage
 
@@ -380,6 +381,9 @@ def test_concurrent_atomic_writes_have_unique_temporary_files(tmp_path, monkeypa
         real_replace(source, destination)
 
     monkeypatch.setattr(atomic.os, "replace", replace_after_both_ready)
+    if kind == "lastgood":
+        # Exercise overlapping temporary-file writes below the writer lock.
+        monkeypatch.setattr(lastgood, "file_lock", nullcontext)
 
     def write(i):
         if kind == "status":
@@ -423,11 +427,12 @@ def test_atomic_write_fsync_and_failed_replace_cleanup(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mode", [0o600, 0o640, 0o644, 0o664])
 def test_atomic_write_preserves_existing_permissions(tmp_path, mode):
     import stat
+    from quotacanvas.atomic import atomic_write
 
     path = tmp_path / "status.json"
     path.write_text("{}", encoding="utf-8")
     path.chmod(mode)
-    write_status({"updated": True}, path)
+    atomic_write(path, lambda handle: handle.write(b"{}"))
     assert stat.S_IMODE(path.stat().st_mode) == mode
 
 
@@ -440,9 +445,9 @@ def test_new_atomic_file_uses_process_umask(tmp_path, mask, expected):
     # umask is process-wide, so set it only in an isolated child process.
     program = (
         "import os, pathlib, sys; "
-        "from quotacanvas.status import write_status; "
+        "from quotacanvas.atomic import atomic_write; "
         "os.umask(int(sys.argv[2], 8)); "
-        "write_status({}, pathlib.Path(sys.argv[1]))"
+        "atomic_write(pathlib.Path(sys.argv[1]), lambda handle: handle.write(b'{}'))"
     )
     subprocess.run([sys.executable, "-c", program, str(path), oct(mask)], check=True)
     assert path.stat().st_mode & 0o777 == expected
@@ -463,7 +468,7 @@ def test_concurrent_jsonl_rewrites_use_unique_temporary_files(tmp_path, monkeypa
                         + encode_sample(Sample("dummy:weekly", NOW, 20.0, None)) + "\n", encoding="utf-8")
         writers = [History(path, retention_days=8), History(path, retention_days=8)]
         def rewrite(i):
-            writers[i]._prune_old(NOW)
+            writers[i]._prune_old(NOW, writers[i].all_samples())
     else:
         writers = [Periods(path), Periods(path)]
         def rewrite(i):
@@ -632,3 +637,20 @@ def test_disabled_routing_ignores_burn(tmp_path):
                         burn={"grok": NOW + timedelta(hours=1)})["cards"][0]
     assert "burn_mode" not in card
     assert card["status_label"] != "使い切り"
+
+
+def test_error_outputs_hide_private_details(tmp_path):
+    secret = 'private-marker-value'
+    win = _win('codex', 'weekly', 10)
+    stale = ProviderUsage('codex', 'Codex', [win], None, NOW,
+                          stale_error=secret, balances=[Balance('credits', 5)])
+    failed = ProviderUsage('glm', 'GLM', [], secret, NOW)
+    payload = build_status(_cfg(tmp_path), [(stale, _pace(win))], [stale, failed], NOW)
+    path = tmp_path / 'status.json'
+    write_status(payload, path)
+    assert secret not in path.read_text()
+    assert payload['cards'][0]['stale_error'] == 'Failure details withheld'
+    assert payload['windows'][0]['stale_error'] == 'Failure details withheld'
+    assert payload['balances'][0]['stale_error'] == 'Failure details withheld'
+    assert payload['errors'][0]['error'] == 'Failure details withheld'
+    assert stale.stale_error == secret and failed.error == secret

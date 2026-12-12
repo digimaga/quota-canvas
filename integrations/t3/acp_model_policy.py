@@ -173,15 +173,17 @@ class Relay(object):
             return value if not model_category or self.allowed(option_id(value)) else None
         category = value.get("category")
         config_id = value.get("id")
+        if "id" in value and not isinstance(config_id, str):
+            return None
         if category == "model" and isinstance(config_id, str):
             self.model_option_ids.add(config_id)
-        if config_id in self.shared_options:
+        if isinstance(config_id, str) and config_id in self.shared_options:
             # T3 treats model_config as model-specific.  A shared speed picker
             # must remain an ordinary config option so all catalog entries keep it.
             result = dict(value)
             result.pop("category", None)
             return result
-        is_model = model_category or category == "model" or config_id in self.model_option_ids
+        is_model = model_category or category == "model" or (isinstance(config_id, str) and config_id in self.model_option_ids)
         if "options" in value and isinstance(value["options"], list):
             result = dict(value)
             result["options"] = self.filter_options(value["options"], is_model)
@@ -202,7 +204,7 @@ class Relay(object):
         for option in options:
             if not isinstance(option, dict):
                 continue
-            if option.get("category") == "model" or option.get("id") in self.model_option_ids:
+            if option.get("category") == "model" or (isinstance(option.get("id"), str) and option.get("id") in self.model_option_ids):
                 return option
             nested = self.model_select(option.get("options")) or self.model_select(option.get("choices"))
             if nested is not None:
@@ -240,9 +242,13 @@ class Relay(object):
             return [item for item in (self.filter_legacy(item, True) for item in value) if item is not None]
         if not isinstance(value, dict):
             return value if not is_entry or self.allowed(option_id(value)) else None
+        if is_entry and "id" in value and not isinstance(value["id"], str):
+            return None
         model = option_id(value)
         if model is not None:
             return self.decorate_model(value) if self.allowed(model) else None
+        if is_entry:
+            return None
         result = {}
         for key, item in value.items():
             if key in ("availableModels", "models"):
@@ -307,6 +313,10 @@ class Relay(object):
     def handle_client(self, message):
         if not isinstance(message, dict):
             return message, None
+        if message.get("method") == "session/set_config_option" and not isinstance(self.request_params(message).get("configId"), str):
+            if "id" not in message:
+                return None, None
+            return None, {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32602, "message": "configId must be a string."}}
         if self.blocked_request(message):
             return None, self.reject(message)
         method = message.get("method")

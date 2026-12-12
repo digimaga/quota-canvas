@@ -813,3 +813,13 @@ def test_reset_fetches_stale_error_last_good_is_not_complete():
     fetches.mark_result(before, [stale], at)
     assert fetches.done_pairs() == []
     assert fetches.tried_pairs() == [("claude", boundary)]
+
+
+def test_fetch_warning_hides_private_error(tmp_path, monkeypatch, caplog):
+    secret = 'private-marker-value'
+    FakeFetch(monkeypatch, lambda pid, now: _usage(pid, error=secret, fetched_at=now))
+    with caplog.at_level(logging.WARNING):
+        result = _poller(tmp_path, enabled={'claude'}).fetch(NOW)
+    assert secret not in caplog.text
+    assert 'Failure details withheld' in caplog.text
+    assert result[0].error == secret

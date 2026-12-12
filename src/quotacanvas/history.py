@@ -28,8 +28,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from .atomic import atomic_write
+from .stored_datetime import _as_utc, _parse_iso, _to_iso
+from .atomic import atomic_write, private_mode
 from .filecache import UNREAD, file_state, unchanged
+from .platform_support.config_lock import history_lock
 from .platform_support.paths import data_dir
 from .models import Sample, Window
 from .periods import ClosedPeriod, Periods, decode_entry
@@ -48,29 +50,6 @@ MIN_GAP = timedelta(minutes=10)       # always sample at least this often
 PRUNE_INTERVAL = timedelta(hours=1)   # rewrite the file at most this often
 MAX_PENDING_PERIODS = 32              # periods へ保存できず保持する閉期間の上限
 PENDING_FILENAME = "periods-pending.json"  # 保留中の閉期間の退避先 (history.jsonl と同じフォルダ)
-
-
-def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _to_iso(value: Optional[datetime]) -> Optional[str]:
-    return _as_utc(value).isoformat() if value is not None else None
-
-
-def _parse_iso(value: Any) -> Optional[datetime]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except (ValueError, OverflowError):
-        return None
-    return _as_utc(parsed)
 
 
 def _same_reset(a: Optional[datetime], b: Optional[datetime]) -> bool:
@@ -103,15 +82,20 @@ def decode_line(line: str) -> Optional[Sample]:
         at = _parse_iso(obj["t"])
         if at is None:
             return None
+        if not isinstance(obj.get("w"), str) or isinstance(obj.get("u"), bool):
+            return None
         used = float(obj["u"])
         if not math.isfinite(used):
             return None  # NaN/inf は JSON としても表示値としても扱わない
         resets_raw = obj.get("r")
+        resets = _parse_iso(resets_raw)
+        if resets_raw is not None and resets is None:
+            return None
         return Sample(
-            str(obj["w"]),
+            obj["w"],
             at,
             used,
-            _parse_iso(resets_raw) if resets_raw else None,
+            resets,
         )
     except (KeyError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
         return None
@@ -149,8 +133,7 @@ class History:
         # history.jsonl と同じフォルダの小さなファイルに退避し、生成時に復元する。
         self._pending_path = self.path.with_name(PENDING_FILENAME)
         self._pending_periods: List[ClosedPeriod] = self._load_pending()
-        # 保留ファイルへの反映に失敗したら True。リストが変わらなくても、
-        # 次の record で書き直しを再試行する (再起動で保留を失わないため)。
+        # 同じ記録処理内で、保存に失敗した保留を永続化済みと扱わない。
         self._pending_dirty = False
 
     # ------------------------------------------------------------ public
@@ -179,36 +162,54 @@ class History:
         self._retention_days = days
 
     def record(self, windows: Iterable[Window], now: Optional[datetime] = None) -> List[Sample]:
-        """Append a sample per window when something changed (or >=10min passed)."""
+        """Append a poll's changed samples and return only those written."""
         moment = _as_utc(now) if now is not None else datetime.now(timezone.utc)
+        windows = tuple(windows)
+        try:
+            with history_lock(self.path, self.periods.path):
+                return self._record_unlocked(windows, moment)
+        except OSError as exc:
+            log.warning("履歴の記録を見送ります: %s", exc)
+            return []
+
+    def _record_unlocked(self, windows: Iterable[Window], moment: datetime) -> List[Sample]:
+        all_samples, self.read_error = self._read_file()
+        if self.read_error is not None:
+            self._samples_state = UNREAD
+            return []
+        # Rebuild from disk inside the lock. A failed write leaves the previous
+        # history sample as the source for retrying, even after a restart.
+        self._pending_periods = self._load_pending(strict=True)
+        self._pending_dirty = False
         self._flush_pending_periods()
-        latest = self.latest_by_window()
+        latest = {sample.window_id: sample for sample in all_samples}
         appended: List[Sample] = []
+        retry_needed = False
         for window in windows:
             previous = latest.get(window.id)
-            changed = (
-                previous is None
-                or previous.used_percent != window.used_percent
-                or not _same_reset(previous.resets_at, window.resets_at)
-                or (moment - previous.at) >= MIN_GAP
-            )
-            if changed:
-                if previous is not None and not _same_reset(previous.resets_at, window.resets_at):
-                    # 期間の切り替わり: 直前のサンプルを「閉じた期間」として記録する (F3)。
-                    # 前後どちらかの resets_at が不明 (None) のときは、そのサンプルが
-                    # 本当に前の期間の最後か分からないので閉じない。
-                    if previous.resets_at is not None and window.resets_at is not None:
-                        self._save_closed(ClosedPeriod(
-                            window.id, previous.resets_at, previous.used_percent, moment))
-                # 閉じた期間を保存できなくても、サンプルは通常どおり追記する。
-                # 保存できなかった期間は _pending_periods が覚えているので、
-                # 履歴を止めなくても復旧後に再試行できる。
-                sample = Sample(window.id, moment, window.used_percent, window.resets_at)
-                appended.append(sample)
+            reset_changed = previous is not None and not _same_reset(
+                previous.resets_at, window.resets_at)
+            if (previous is not None and not reset_changed
+                    and previous.used_percent == window.used_percent
+                    and moment - previous.at < MIN_GAP):
+                continue
+            # Both reset times must be known to identify a closed period.
+            if (reset_changed and moment >= previous.at and previous.resets_at is not None
+                    and window.resets_at is not None
+                    and not self._save_closed(ClosedPeriod(
+                        window.id, previous.resets_at, previous.used_percent, moment))):
+                retry_needed = True
+                continue
+            sample = Sample(window.id, moment, window.used_percent, window.resets_at)
+            appended.append(sample)
+            if previous is None or moment >= previous.at:
                 latest[window.id] = sample
         if appended and not self._append(appended):
-            appended = []
-        self._prune_old(moment)
+            return []  # An interrupted append can leave some data on disk.
+        # Pruning must not discard the previous sample needed for a failed roll.
+        if not retry_needed:
+            all_samples.extend(appended)
+            self._prune_old(moment, all_samples)
         return appended
 
     def samples(self, window_id: str) -> List[Sample]:
@@ -243,7 +244,13 @@ class History:
 
         キーは (更新時刻, サイズ, inode)。record の追記・整理、外部からの
         書き換え、retention_days の変更のあとは、古い解析結果を使わない。"""
-        state = file_state(self.path)
+        try:
+            state = file_state(self.path)
+        except OSError as exc:
+            log.warning("history.jsonl の状態を確認できません: %s", exc)
+            self._samples_state = UNREAD
+            self.read_error = exc
+            return
         if unchanged(self._samples_state, state):
             return
         samples, error = self._read_file()
@@ -290,56 +297,57 @@ class History:
         return samples, None
 
     def _save_closed(self, period: ClosedPeriod) -> bool:
-        """閉じた期間を保存する。失敗したら再試行用に保持して False。"""
-        if self.periods.record_closed(period.window_id, period.resets_at,
-                                      period.used, period.closed_at):
+        """閉じた期間か再試行用の保留が永続化できたら True。"""
+        if self.periods._record_closed_unlocked(period.window_id, period.resets_at,
+                                                period.used, period.closed_at):
             return True
-        self._remember_pending(period)
-        log.warning("閉じた期間を保存できないため保留します: %s", period.window_id)
+        if self._remember_pending(period):
+            log.warning("閉じた期間を保存できないため保留します: %s", period.window_id)
+            return True
+        log.warning("閉じた期間を保留できないため履歴の追記を見送ります: %s", period.window_id)
         return False
 
-    def _remember_pending(self, period: ClosedPeriod) -> None:
+    def _remember_pending(self, period: ClosedPeriod) -> bool:
         """同じ (window_id, resets_at) は重複させず、上限を超えたら古い順に捨てる。"""
         if any(kept.window_id == period.window_id
                and _same_reset(kept.resets_at, period.resets_at)
                for kept in self._pending_periods):
-            return
+            return not self._pending_dirty or self._persist_pending()
         self._pending_periods.append(period)
         while len(self._pending_periods) > MAX_PENDING_PERIODS:
             dropped = self._pending_periods.pop(0)
             log.warning("保留中の閉じた期間が上限を超えたため古いものを捨てます: %s",
                         dropped.window_id)
-        self._persist_pending()
+        return self._persist_pending()
 
     def _flush_pending_periods(self) -> None:
         """保持している閉じた期間の保存を再試行する (古い順)。"""
         if not self._pending_periods:
-            if self._pending_dirty:
-                self._persist_pending()  # 消せなかった保留ファイルの後始末
             return
         pending = self._pending_periods
         remaining: List[ClosedPeriod] = []
         for index, period in enumerate(pending):
-            if not self.periods.record_closed(period.window_id, period.resets_at,
-                                              period.used, period.closed_at):
+            if not self.periods._record_closed_unlocked(period.window_id, period.resets_at,
+                                                        period.used, period.closed_at):
                 # 保存障害は環境側 (ディスク等) のことが多いので、1 回失敗したら
                 # この record では打ち切り、残りは次回まとめて再試行する。
                 remaining = pending[index:]
                 break
         self._pending_periods = remaining
-        if len(remaining) != len(pending) or self._pending_dirty:
+        if len(remaining) != len(pending):
             self._persist_pending()
 
-    def _load_pending(self) -> List[ClosedPeriod]:
-        """保留ファイルから閉じた期間を復元する (History 生成時)。
+    def _load_pending(self, *, strict: bool = False) -> List[ClosedPeriod]:
+        """保留ファイルから閉じた期間を復元する。
 
-        壊れた・読めないファイルは警告して無視する。復元できなくても常駐
-        エンジンは落とさない (履歴サンプルの記録は続く)。"""
+        書き込む前の再読込では I/O エラーを伝え、読めない保留を上書きしない。"""
         try:
             raw = self._pending_path.read_bytes()
         except FileNotFoundError:
             return []
         except OSError as exc:
+            if strict:
+                raise
             log.warning("保留ファイルを読めないため無視します: %s", exc)
             return []
         try:
@@ -360,20 +368,19 @@ class History:
                 pending.append(period)
         return pending[-MAX_PENDING_PERIODS:]
 
-    def _persist_pending(self) -> None:
+    def _persist_pending(self) -> bool:
         """保留リストをファイルに反映する。空になったらファイルを消す。
 
-        書けなくてもメモリ内での再試行は今までどおり続く (次に書けたときに
-        内容を上書きするので、書けなかった分が二重に復元されることもない)。"""
+        次回はディスクから読み直し、保存できた項目を再試行する。"""
         if not self._pending_periods:
             try:
                 self._pending_path.unlink(missing_ok=True)
             except OSError as exc:
                 self._pending_dirty = True
                 log.warning("保留ファイルを消せません: %s", exc)
-            else:
-                self._pending_dirty = False
-            return
+                return False
+            self._pending_dirty = False
+            return True
         entries = [{"window_id": period.window_id,
                     "resets_at": _to_iso(period.resets_at),
                     "used": period.used,
@@ -386,12 +393,13 @@ class History:
         try:
             payload = json.dumps(entries, ensure_ascii=False,
                                  separators=(",", ":"), allow_nan=False)
-            atomic_write(self._pending_path, write)
+            atomic_write(self._pending_path, write, mode=private_mode(self._pending_path))
         except (OSError, ValueError) as exc:
             self._pending_dirty = True
-            log.warning("保留ファイルに書けないためメモリ内で再試行します: %s", exc)
-        else:
-            self._pending_dirty = False
+            log.warning("保留ファイルに書けません: %s", exc)
+            return False
+        self._pending_dirty = False
+        return True
 
     def _iter_file(self) -> Iterator[Sample]:
         """互換用: 現在のファイル内容を順に返す (解析キャッシュは作らない)。"""
@@ -403,37 +411,38 @@ class History:
 
         追記したら解析キャッシュを捨て、次の読み取りで新しい行を含めて
         解析し直す (古い解析結果を返さない)。"""
+        self._invalidate()
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as handle:
+            with os.fdopen(os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600), "a+b") as handle:
+                if handle.tell():
+                    handle.seek(-1, os.SEEK_END)
+                    if handle.read(1) != b"\n":
+                        handle.write(b"\n")
                 for sample in samples:
-                    handle.write(encode_sample(sample) + "\n")
+                    handle.write((encode_sample(sample) + "\n").encode("utf-8"))
         except OSError as exc:
             log.warning("history.jsonl に追記できません: %s", exc)
             return False
-        self._invalidate()
         return True
 
-    def _prune_old(self, now: datetime) -> None:
+    def _prune_old(self, now: datetime, all_samples: List[Sample]) -> None:
         """Drop samples older than the retention period, rewriting the file at
         most once per PRUNE_INTERVAL."""
         if self._last_prune is not None and (now - self._last_prune) < PRUNE_INTERVAL:
             return
         cutoff = now - timedelta(days=self.retention_days)
-        # 整理はファイルを書き換えるので、キャッシュではなく必ず読み直す
-        # (別プロセスが追記した行を、古い解析結果で上書きして消さない)。
-        all_samples = list(self._iter_file())
+        # Use the snapshot read under the write lock plus the successful append.
         keep = [s for s in all_samples if s.at >= cutoff]
         if len(keep) != len(all_samples):
+            keep.sort(key=lambda s: (s.at, s.window_id))
             def write(handle):
                 for sample in keep:
                     handle.write((encode_sample(sample) + "\n").encode("utf-8"))
 
             try:
-                atomic_write(self.path, write)
+                atomic_write(self.path, write, mode=private_mode(self.path))
             except OSError as exc:
-                # 読めなかった場合も含め、失敗したら次回また試せるよう
-                # _last_prune を進めない (1 時間のスロットルに入れない)。
+                # 次回また試せるよう _last_prune を進めない。
                 log.warning("history.jsonl を整理できません: %s", exc)
                 return
             self._invalidate()  # 書き換えたファイルを次回読み直す

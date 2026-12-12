@@ -2410,15 +2410,265 @@ struct RegressionTests {
         check(staleUpdateRejected && !FileManager.default.fileExists(atPath: writesB.path),
               "a routing update rejects a baseline from another engine")
         var routingReloaded = false
+        let changedSourceTracker = RoutingSettingsView.RoutingSyncTracker()
         let routingError = await RoutingSettingsView.runRoutingSave(
-            tracker: RoutingSettingsView.RoutingSyncTracker(), field: .floor,
+            tracker: changedSourceTracker, field: .floor,
             save: { throw EngineSourceChanged() }, reload: { _ in routingReloaded = true })
-        check(routingError is EngineSourceChanged && !routingReloaded,
-              "a routing draft survives an engine switch without an automatic reload")
+        check(routingError is EngineSourceChanged && !routingReloaded && changedSourceTracker.unconfirmed.contains(.floor) && changedSourceTracker.requiresExplicitReload,
+              "a routing draft remains unconfirmed after an engine switch without an automatic reload")
+        changedSourceTracker.confirmReload(generation: changedSourceTracker.generation)
+        check(!changedSourceTracker.requiresExplicitReload, "manual confirmation enables automatic reloads again")
         currentEngine = staleA.path
         _ = try await staleClient.saveChanges(from: staleBaseline, to: staleDraft)
         check(FileManager.default.fileExists(atPath: writesA.path),
               "a draft can be saved to its original engine")
+        // WU-L1: freshness must agree with the Python engine in both views.
+        for (offset, stale) in [(120.0, false), (120.1, true), (86400.0, true), (-300.0, false), (-300.1, true)] {
+            let stamp = now.addingTimeInterval(offset)
+            check(StatusStore.engineIsStale(updatedAt: stamp, now: now) == stale, "engine timestamp boundary \(offset)")
+            check(RoutingSettingsView.verdictIsStale(stamp, now: now) == stale, "routing timestamp boundary \(offset)")
+        }
+        check(RoutingSettingsView.verdictIsStale(nil, now: now), "missing routing timestamp is stale")
+
+        let frameDir = dir.appendingPathComponent("overlay-test")
+        try FileManager.default.createDirectory(at: frameDir, withIntermediateDirectories: true)
+        let frameURL = frameDir.appendingPathComponent("frame.png")
+        let desktopURL = frameDir.appendingPathComponent("desktop.png")
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aXcAAAAASUVORK5CYII=")!
+        try png.write(to: frameURL)
+        try Data("broken".utf8).write(to: desktopURL)
+        if case let .image(_, identity) = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
+            check(identity.url == frameURL, "broken desktop falls back to current frame identity")
+        } else { check(false, "broken desktop falls back to frame") }
+        try FileManager.default.removeItem(at: frameURL)
+        if case .unavailable = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
+            check(true, "missing frame is unavailable")
+        } else { check(false, "missing frame is unavailable") }
+
+        var disabledKeys = Set<String>()
+        var disabledEnabled = true
+        var disabledPosts = 0
+        let disabledRetry = NotificationCoordinator(client: client, enabled: { disabledEnabled }, available: { true },
+            readKeys: { disabledKeys }, recordKeys: { disabledKeys.formUnion($0) }, authorized: { true },
+            post: { _ in disabledPosts += 1; throw EngineError(message: "delivery failed") })
+        disabledRetry.enqueue(previous: nil, current: current, now: now)
+        await disabledRetry.waitUntilIdle()
+        check(disabledRetry.error != nil, "failed notification remains pending")
+        disabledEnabled = false
+        disabledRetry.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await disabledRetry.waitUntilIdle()
+        check(disabledRetry.error == nil && !disabledRetry.hasPendingWork && disabledKeys.count == 1,
+              "disabling records and clears pending notifications")
+        disabledEnabled = true
+        disabledRetry.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await disabledRetry.waitUntilIdle()
+        check(disabledPosts == 1, "re-enabling does not retry discarded notification")
+
+        let mixedScript = dir.appendingPathComponent("mixed-notifications")
+        let mixedPython = #"""
+        #!/usr/bin/python3
+        import json, sys
+        payload = json.load(sys.stdin)
+        candidates = [{"key":"bad", "kind":"future_kind"},
+                      {"key":"good", "kind":"relogin", "name":"Example"}]
+        print(json.dumps({"candidates": [x for x in candidates if x["key"] not in payload["notified"]]}))
+        """#
+        try Data(mixedPython.utf8).write(to: mixedScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mixedScript.path)
+        var mixedKeys = Set<String>()
+        var mixedPosts: [String] = []
+        let mixed = NotificationCoordinator(client: EngineClient(enginePathOverride: mixedScript.path),
+            enabled: { true }, available: { true }, readKeys: { mixedKeys },
+            recordKeys: { mixedKeys.formUnion($0) }, authorized: { true }, post: { mixedPosts.append($0.key) })
+        mixed.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        mixed.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await mixed.waitUntilIdle()
+        check(mixedPosts == ["good"] && mixedKeys == ["bad", "good"], "bad candidate does not stop or duplicate good notifications")
+        check(mixed.error?.contains("future_kind") == true && !mixed.hasPendingWork,
+              "bad candidate failure is visible and does not block later plans")
+
+        // 初回配置は復元後も検出が終わるまで編集できない。
+        let initialLayout = try ConfigDocument(data: Data(#"{"layout":{"panels":[{"main":"alpha:week","size":"large"},{"main":"beta:day","size":"large"},{"main":"gamma:day","size":"large"}]}}"#.utf8))
+        let restoredLayout = LayoutSettingsView.controlState(confirmed: initialLayout, status: [])
+        check(LayoutSettingsView.panelsForSave(slots: restoredLayout.slots, splits: restoredLayout.splits).count == 3, "initial manual layout is restored")
+        check(!LayoutSettingsView.canEdit(loading: true, busy: false), "detection blocks editing")
+        check(LayoutSettingsView.canEdit(loading: false, busy: false), "detection completion permits editing")
+        check(!LayoutSettingsView.canEdit(loading: false, busy: true), "saving blocks editing")
+
+        let suiteName = "quota-canvas-regression-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        for language in ["ja", "en", "auto"] {
+            DisplaySettingsView.applyAppleLanguages(language, defaults: isolatedDefaults)
+            let expected: [String]? = language == "auto" ? nil : [language]
+            check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == expected, "confirmed language is synchronized: \(language)")
+        }
+        DisplaySettingsView.applyAppleLanguages("ja", defaults: isolatedDefaults)
+        DisplaySettingsView.applyAppleLanguages(nil, defaults: isolatedDefaults)
+        check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == ["ja"], "unconfirmed language does not replace confirmed language")
+        DisplaySettingsView.applyAppleLanguages("en", defaults: isolatedDefaults)
+        check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == ["en"], "reloaded confirmed language replaces previous value")
+
+        let blockedStateDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("block".utf8).write(to: blockedStateDir)
+        defer { try? FileManager.default.removeItem(at: blockedStateDir) }
+        var stateWriteError: String?
+        AppStateFile.write(userQuit: true, launchedAt: Date(), bundleURL: URL(fileURLWithPath: "/example/Test.app"),
+                           directory: blockedStateDir, report: { stateWriteError = $0 })
+        check(stateWriteError != nil, "state write failures are reported")
+
+        // Agent switching is exercised with isolated files and a fake launchctl.
+        let agentTestDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: agentTestDir) }
+        try FileManager.default.createDirectory(at: agentTestDir, withIntermediateDirectories: true)
+        let oldAgent = "com.digimaga.quota-canvas.app"
+        let newAgent = "com.digimaga.quota-canvas.app-headless"
+        let oldPath = agentTestDir.appendingPathComponent(oldAgent + ".plist")
+        let oldData = Data("old definition".utf8)
+        try oldData.write(to: oldPath)
+        var runningAgents: Set<String> = [oldAgent]
+        var failNewBootstrap = true
+        var failOldBootstrap = false
+        let fakeAgent = AppEngineAgent(agentsDir: agentTestDir, logDir: agentTestDir, runner: { args in
+            let name = args.last!.components(separatedBy: "/").last!.replacingOccurrences(of: ".plist", with: "")
+            switch args[0] {
+            case "print": return (runningAgents.contains(name) ? 0 : 1, "")
+            case "bootout": runningAgents.remove(name); return (0, "")
+            case "bootstrap":
+                if (name == newAgent && failNewBootstrap) || (name == oldAgent && failOldBootstrap) { return (1, "bootstrap rejected") }
+                runningAgents.insert(name); return (0, "")
+            default: fatalError("unexpected command")
+            }
+        })
+        do { try fakeAgent.install(screen: false, bundle: "/example/engine"); fatalError("expected failure") }
+        catch { check(error.localizedDescription.contains("bootstrap rejected"), "bootstrap failure is reported") }
+        check(runningAgents == [oldAgent], "old agent is restored without a duplicate")
+        let restoredData = try Data(contentsOf: oldPath)
+        check(restoredData == oldData, "old definition is restored")
+        failOldBootstrap = true
+        do { try fakeAgent.install(screen: false, bundle: "/example/engine"); fatalError("expected failure") }
+        catch { check(error.localizedDescription.contains("restoration failed"), "restoration failure is reported") }
+        runningAgents = [oldAgent]
+        failNewBootstrap = false
+        let writeFailureAgent = AppEngineAgent(agentsDir: agentTestDir, logDir: agentTestDir, runner: { args in
+            let name = args.last!.components(separatedBy: "/").last!.replacingOccurrences(of: ".plist", with: "")
+            switch args[0] {
+            case "print": return (runningAgents.contains(name) ? 0 : 1, "")
+            case "bootout": runningAgents.remove(name); return (0, "")
+            case "bootstrap": runningAgents.insert(name); return (0, "")
+            default: fatalError("unexpected command")
+            }
+        }, writer: { _, _ in throw CocoaError(.fileWriteNoPermission) })
+        do { try writeFailureAgent.install(screen: false, bundle: "/example/engine"); fatalError("expected failure") }
+        catch { check(runningAgents == [oldAgent], "write failure restores the old agent") }
+        let commandStart = Date()
+        do { _ = try AppEngineAgent.runCommand(URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 0.1); fatalError("expected timeout") }
+        catch { check(error.localizedDescription.contains("timed out") && Date().timeIntervalSince(commandStart) < 3, "command timeout stops the child") }
+
+        // WU-L2: out-of-order completions must not replace newer results.
+        var requests = ViewRequestTracker()
+        let firstRequest = requests.begin()
+        let secondRequest = requests.begin()
+        check(requests.finish(secondRequest) && requests.isLoading,
+              "latest detection applies but loading continues for older work")
+        check(!requests.finish(firstRequest) && !requests.isLoading,
+              "older detection is discarded and loading ends after all work")
+        let allDetected: Set<String> = ["a", "b"]
+        let savedWindows = ServiceSettingsView.effectiveWindowSelection(saved: ["a", "x"], all: allDetected)
+        check(ServiceSettingsView.windowKeysForSave(selected: savedWindows.union(["b"]), all: allDetected)
+              == ["a", "b", "x"], "editing preserves undetected windows")
+        check(ServiceSettingsView.effectiveWindowSelection(saved: ServiceSettingsView.allWindowKeys(),
+              all: ["a", "b", "c"]) == ["a", "b", "c"], "explicit reset includes future windows")
+
+        let oldFrame = dir.appendingPathComponent("old-frame")
+        let newFrame = dir.appendingPathComponent("new-frame")
+        try Data("old".utf8).write(to: oldFrame)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: oldFrame.path)
+        try Data("new".utf8).write(to: newFrame)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2000)], ofItemAtPath: newFrame.path)
+        let frame = try FramePreviewView.readFrame(oldFrame) {
+            _ = rename(newFrame.path, oldFrame.path)
+        }
+        check(frame.0 == Data("old".utf8) && frame.1.timeIntervalSince1970 == 1000,
+              "frame bytes and date come from the same opened file after replacement")
+
+        enum DeleteTestError: Error { case failed }
+        let deleteCoordinator = MuseCredentialCoordinator()
+        var deleteSteps: [String] = []
+        do {
+            try await deleteCoordinator.deleteCredential(
+                deleteKey: { deleteSteps.append("key"); throw DeleteTestError.failed },
+                clearWebsiteData: { deleteSteps.append("website") },
+                clearUsage: { deleteSteps.append("usage"); throw DeleteTestError.failed })
+            check(false, "partial deletion must report failures")
+        } catch let failure as MuseCredentialCoordinator.DeleteError {
+            check(failure.failures.count == 2 && deleteSteps == ["key", "website", "usage"],
+                  "all deletion stages run and failures are collected")
+        }
+        deleteSteps = []
+        try await deleteCoordinator.deleteCredential(
+            deleteKey: { deleteSteps.append("key") },
+            clearWebsiteData: { deleteSteps.append("website") },
+            clearUsage: { deleteSteps.append("usage") })
+        check(deleteSteps == ["key", "website", "usage"], "partial deletion can be retried")
+
+        let unresolved = RoutingSettingsView.RoutingSyncTracker()
+        let failedGeneration = unresolved.beginSave(field: .credits)
+        unresolved.finishSave(field: .credits, generation: failedGeneration, succeeded: false)
+        check(unresolved.unconfirmed.contains(.credits), "failed routing save remains unconfirmed")
+        let reloadGeneration = unresolved.generation
+        let newerGeneration = unresolved.beginSave(field: .credits)
+        unresolved.confirmReload(generation: reloadGeneration)
+        check(unresolved.unconfirmed.contains(.credits), "older reload cannot confirm a newer edit")
+        unresolved.finishSave(field: .credits, generation: newerGeneration, succeeded: true)
+        check(!unresolved.unconfirmed.contains(.credits), "successful newer save confirms the edit")
+        check(MenuPopoverView.pauseTarget(displayed: false, actual: true) == nil,
+              "stale pause display is never written")
+        check(MenuPopoverView.pauseTarget(displayed: false, actual: false) == true,
+              "matching pause display toggles the latest value")
+        check(MenuPopoverView.pauseTarget(displayed: nil, actual: false) == nil
+              && MenuPopoverView.pauseTarget(displayed: true, actual: true) == false,
+              "missing pause status requires resynchronization and a match permits resume")
+        EngineClient.readTimeout = savedReadTimeout
+        let pauseBefore = try await resyncClient.getConfig().paused
+        var pauseMismatch = false
+        do {
+            _ = try await resyncClient.updateConfig { config in
+                guard let target = MenuPopoverView.pauseTarget(displayed: !pauseBefore, actual: config.paused) else {
+                    throw MenuPopoverView.PauseChanged.mismatch(config.paused)
+                }
+                config.paused = target
+            }
+        } catch MenuPopoverView.PauseChanged.mismatch(_) {
+            pauseMismatch = true
+        }
+        let pauseAfter = try await resyncClient.getConfig().paused
+        check(pauseMismatch && pauseAfter == pauseBefore, "stale pause action leaves configuration unchanged")
+        for original in [false, true] {
+            let state = RoutingSettingsView.RoutingSyncTracker()
+            var displayed = !original
+            let confirmed = original
+            let failure = await RoutingSettingsView.runRoutingSave(
+                tracker: state, field: .credits,
+                save: { throw EngineError(message: "save failed") }, reload: { _ in })
+            check(failure != nil && state.unconfirmed.contains(.credits) && displayed != confirmed,
+                  "save and reload failure leave credits unconfirmed")
+            var reloadCount = 0
+            _ = await RoutingSettingsView.runRoutingSave(
+                tracker: state, field: .floor, save: {}, reload: { generation in
+                    reloadCount += 1
+                    displayed = confirmed
+                    state.confirmReload(generation: generation)
+                })
+            check(reloadCount == 1 && state.unconfirmed.isEmpty && displayed == confirmed,
+                  "another successful save retries and confirms the failed edit")
+        }
+        let staleFailure = RoutingSettingsView.RoutingSyncTracker()
+        let old = staleFailure.beginSave(field: .credits)
+        let newer = staleFailure.beginSave(field: .credits)
+        staleFailure.finishSave(field: .credits, generation: newer, succeeded: true)
+        staleFailure.finishSave(field: .credits, generation: old, succeeded: false)
+        check(staleFailure.unconfirmed.contains(.credits), "late failed save remains unconfirmed")
 
         print("Regression checks: \(checks) passed")
     }

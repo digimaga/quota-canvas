@@ -42,3 +42,33 @@ class ModelPolicyTest(unittest.TestCase):
             finally:
                 if process.poll() is None:
                     process.kill()
+
+    def test_invalid_ids_are_rejected_and_do_not_stop_relay(self):
+        relay = Relay({"allowed": {}})
+        for invalid in ([], {}, None, 123):
+            forward, error = relay.handle_client(request(1, "set_config_option", configId=invalid, value="allowed"))
+            self.assertIsNone(forward)
+            self.assertEqual(error["error"]["code"], -32602)
+        result = relay.transform_upstream({"result": {"configOptions": [
+            {"id": "engine", "category": "model", "options": [{"id": {}}, {"id": "blocked"}]},
+            {"id": [], "category": "model", "options": ["blocked"]},
+            {"id": "model", "options": [{"id": []}, {"id": "allowed"}]},
+        ]}})["result"]
+        self.assertEqual(result["configOptions"][0]["options"], [])
+        self.assertEqual(result["configOptions"][1]["options"], [{"id": "allowed"}])
+        self.assertEqual(relay.filter_legacy([{"id": [], "modelId": "allowed"}, {"id": "blocked"}]), [])
+        self.assertIsNone(relay.handle_client(request(2, "set_model", modelId="allowed"))[1])
+
+    def test_relay_continues_after_invalid_request(self):
+        relay = pathlib.Path(__file__).with_name("acp_model_policy.py")
+        server = "import sys; [print(line, end='', flush=True) for line in sys.stdin]"
+        with subprocess.Popen([sys.executable, str(relay), "--policy-json", '["allowed"]', "--",
+                               sys.executable, "-u", "-c", server],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+            import json
+            messages = [request(1, "set_config_option", configId=[], value="allowed"), request(2, "load")]
+            output, _ = process.communicate("".join(json.dumps(m) + "\n" for m in messages), timeout=5)
+            replies = [json.loads(line) for line in output.splitlines()]
+            self.assertEqual(replies[0]["error"]["code"], -32602)
+            self.assertEqual(replies[1]["id"], 2)
+            self.assertEqual(process.returncode, 0)

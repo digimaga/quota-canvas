@@ -1510,7 +1510,8 @@ def test_burn_store_clear_and_purge(tmp_path):
     assert gate.load_burn(path, NOW) == {}
 
 
-def test_parse_until():
+def test_parse_until(monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
     base = datetime(2026, 10, 26, 10, 0, tzinfo=timezone.utc)
     until = gate.parse_until("23:00", base)
     assert until is not None and (until.hour, until.minute) == (23, 0)
@@ -2937,3 +2938,158 @@ def test_burn_value_converts_utc_to_local(monkeypatch):
 def test_store_burn_rejects_invalid_targets(tmp_path, value):
     with pytest.raises(ValueError):
         gate.store_burn(tmp_path / "burn.json", "glm", value, NOW)
+
+
+def test_credits_do_not_hide_another_stopped_window():
+    weekly = win('codex:weekly', 'codex', 'exhausted', 0)
+    short = win('codex:5h', 'codex', 'spare', 4, resets=NOW + timedelta(hours=1))
+    short['length'] = 5 * 3600
+    result = evaluate(status(weekly, short, balances=balance()),
+                      cfg(workers={'codex': ['codex:weekly', 'codex:5h']}, use_credits=['codex']), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ('stop', 'below_floor')
+
+
+def test_invalid_window_does_not_hide_other_worker_stop():
+    good = win('codex:weekly', 'codex', 'exhausted', 0)
+    bad = win('glm:5h', 'glm', 'spare', 50)
+    bad['length'] = 1e300
+    bad['resets_at'] = (NOW - timedelta(hours=1)).isoformat()
+    result = evaluate(status(good, bad), cfg(workers={'codex': ['codex:weekly'], 'glm': ['glm:5h']}), {}, NOW)
+    assert [(w.name, w.verdict) for w in result.workers] == [('codex', 'stop'), ('glm', 'unknown')]
+
+
+def test_load_status_rejects_fifo(tmp_path):
+    import os
+    path = tmp_path / 'status'
+    os.mkfifo(path)
+    assert gate.load_status(path, now=NOW) == ('stale', None, 'unreadable')
+
+
+def test_config_rejects_unrepresentable_float():
+    with pytest.raises(ConfigError):
+        config_from_dict({'routing': {'floor_hours': 10 ** 400}}, Path('config.toml'))
+
+
+@pytest.mark.parametrize('balances, expected', [
+    (balance('codex'), ('stop', 'exhausted')),
+    (balance('codex') + balance('glm'), ('go', 'credits')),
+    (balance('codex') + balance('glm', stale_error='offline'), ('stop', 'exhausted')),
+])
+def test_credit_stops_are_checked_against_each_provider(balances, expected):
+    data = status(win('codex:weekly', 'codex', 'exhausted', 0),
+                  win('glm:5h', 'glm', 'exhausted', 0), balances=balances)
+    result = evaluate(data, cfg(workers={'mix': ['codex:weekly', 'glm:5h']},
+                                use_credits=['codex', 'glm']), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == expected
+
+
+@pytest.mark.parametrize('first', [True, False])
+def test_bad_provider_only_affects_its_window(first):
+    good = win('codex:weekly', 'codex', 'exhausted', 0)
+    bad = win('glm:5h', 'glm', 'spare', 50)
+    bad['provider'] = []
+    data = status(*( [bad, good] if first else [good, bad] ))
+    result = evaluate(data, cfg(workers={'codex': ['codex:weekly'], 'glm': ['glm:5h']}), {}, NOW)
+    assert [(w.name, w.verdict) for w in result.workers] == [('codex', 'stop'), ('glm', 'unknown')]
+
+
+def test_load_status_size_limit(tmp_path, monkeypatch):
+    path = tmp_path / 'status'
+    raw = json.dumps({'updated_at': NOW.isoformat()})
+    path.write_text(raw)
+    monkeypatch.setattr(gate, 'STATUS_MAX_BYTES', len(raw))
+    assert gate.load_status(path, now=NOW)[0] == 'ok'
+    path.write_text(raw + ' ')
+    assert gate.load_status(path, now=NOW) == ('stale', None, 'unreadable')
+
+
+def test_saved_synthetic_usage_matches_routing_check(tmp_path, monkeypatch, capsys):
+    from quotacanvas import cli
+    from quotacanvas.models import ProviderUsage, Window
+    from quotacanvas.pacing import compute_pace
+    from quotacanvas.status import write_status
+    path = tmp_path / 'status.json'
+    monkeypatch.setattr(cli, 'STATUS_PATH', path)
+    monkeypatch.setattr(cli, 'write_status', lambda payload: write_status(payload, path))
+    monkeypatch.setattr(gate, 'BURN_PATH', tmp_path / 'burn.json')
+    monkeypatch.setattr(gate, 'OFF_PATH', tmp_path / 'off.json')
+    monkeypatch.setattr(gate, 'now_local', lambda: NOW)
+    window = Window('codex', 'weekly', 'Weekly', 100.0, NOW + timedelta(days=3), timedelta(days=7))
+    usage = ProviderUsage('codex', 'Codex', [window], None, NOW)
+    pace = compute_pace(window, [], NOW)
+    settings = _engine_cfg(tmp_path, '[routing]\nenabled = true\n')
+    cli._write_app_files(settings, [(usage, pace)], [usage], NOW, None)
+    state, saved, _ = gate.load_status(path, now=NOW)
+    assert state == 'ok'
+    saved_worker = next(w for w in saved['routing']['workers'] if w['name'] == 'codex')
+    args = SimpleNamespace(name='codex', json=True, status=path, fallback_status=None)
+    assert cli._cmd_routing_check(args, settings) == 3
+    checked = json.loads(capsys.readouterr().out)
+    assert (checked['verdict'], checked['reason'], checked['windows']) == (
+        saved_worker['verdict'], saved_worker['reason'], ['codex:weekly'])
+
+
+def test_fifo_primary_uses_fallback(tmp_path, monkeypatch):
+    import os
+    from quotacanvas import cli
+    primary = tmp_path / 'primary'
+    fallback = tmp_path / 'fallback'
+    os.mkfifo(primary)
+    fallback.write_text(json.dumps(status(win('codex:weekly', 'codex', 'exhausted', 0))))
+    monkeypatch.setattr(gate, 'now_local', lambda: NOW)
+    settings = _engine_cfg(tmp_path, '[routing]\nenabled = true\n')
+    args = SimpleNamespace(status=primary, fallback_status=fallback)
+    state, data, _, selected = cli._load_gate_status(args, settings)
+    assert state == 'ok' and selected == fallback
+    assert data['windows'][0]['id'] == 'codex:weekly'
+
+
+@pytest.mark.parametrize('first', [True, False])
+def test_check_keeps_unrelated_stop_with_bad_window(tmp_path, monkeypatch, capsys, first):
+    from quotacanvas import cli
+    good = win('codex:weekly', 'codex', 'exhausted', 0)
+    bad = win('glm:5h', 'glm', 'spare', 50)
+    bad['provider'] = []
+    path = tmp_path / 'status.json'
+    path.write_text(json.dumps(status(*([bad, good] if first else [good, bad]))))
+    monkeypatch.setattr(gate, 'now_local', lambda: NOW)
+    monkeypatch.setattr(gate, 'BURN_PATH', tmp_path / 'burn.json')
+    monkeypatch.setattr(gate, 'OFF_PATH', tmp_path / 'off.json')
+    settings = _engine_cfg(tmp_path, '[routing]\nenabled = true\n[routing.workers]\ncodex = ["codex:weekly"]\nglm = ["glm:5h"]\n')
+    args = SimpleNamespace(name='codex', json=True, status=path, fallback_status=None)
+    assert cli._cmd_routing_check(args, settings) == 3
+    assert json.loads(capsys.readouterr().out)['verdict'] == 'stop'
+
+
+def test_off_glob_resolves_available_accounts_and_shared_workers():
+    routing = cfg(workers={"first": ["opencode*"], "second": ["opencode@work:*"]})
+    available = {"opencode", "opencode@work"}
+    assert gate.off_providers(routing, {"first"}, available) == {"muse", "opencode"}
+    assert gate.off_providers(routing, {"first", "second"}, available) == {"muse", "opencode", "opencode@work"}
+
+
+def test_parse_until_resolves_dst_in_regional_zone(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo("America/New_York")
+    spring = datetime(2026, 3, 8, 6, 0, tzinfo=timezone.utc)
+    assert gate.parse_until("02:30", spring) == datetime(2026, 3, 8, 3, 30, tzinfo=zone)
+    fall = datetime(2026, 11, 1, 4, 0, tzinfo=timezone.utc)
+    result = gate.parse_until("01:30", fall)
+    assert result.utcoffset() == timedelta(hours=-4) and result.fold == 0
+
+
+def test_parse_until_crosses_dst_and_preserves_explicit_offset(monkeypatch):
+    monkeypatch.setenv('TZ', 'America/New_York')
+    before = datetime(2026, 3, 7, 23, 0, tzinfo=timezone(timedelta(hours=-5)))
+    result = gate.parse_until('03:00', before)
+    assert result.isoformat() == '2026-03-08T03:00:00-04:00'
+    before = datetime(2026, 10, 31, 23, 0, tzinfo=timezone(timedelta(hours=-4)))
+    result = gate.parse_until('02:30', before)
+    assert result.isoformat() == '2026-11-01T02:30:00-05:00'
+    assert gate.parse_until('2026-11-02T02:30:00+02:00', before) == datetime(2026, 11, 2, 2, 30, tzinfo=timezone(timedelta(hours=2)))
+
+
+def test_burn_glob_resolves_available_account():
+    routing = cfg(workers={'main': ['opencode*']})
+    assert gate.burn_providers(routing, {'main'}, NOW, {'opencode@work'}) == {'opencode', 'opencode@work'}

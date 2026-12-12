@@ -20,10 +20,11 @@ import json
 import math
 import os
 import re
+import stat
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -48,6 +49,7 @@ if TYPE_CHECKING:  # 循環 import を避ける (実行時は duck typing)
 KNOWN_PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "opencode", "devin", "muse", "opendesign", "commandcode")
 NON_ROUTING_PROVIDERS = frozenset(("openrouter", "deepseek", "kimi"))
 CREDIT_SOON = timedelta(days=7)
+STATUS_MAX_BYTES = 16 * 1024 * 1024
 # コーディングに使えず、振り分けでは自動的に「監視のみ」扱いにする provider。
 # providers.Provider.recommendable = False のサービスと同じ集合 (test で一致を見る)。
 AUTO_MONITOR_PROVIDERS = frozenset(("muse",))
@@ -194,10 +196,18 @@ def parse_until(value: str, now: datetime) -> Optional[datetime]:
             return None
         if not (0 <= hh <= 23 and 0 <= mm <= 59):
             return None
-        until = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if until <= now:
-            until += timedelta(days=1)
-        return until
+        from .pacing import _local_zone
+        zone = _local_zone()
+        local_now = now.astimezone(zone)
+        day = local_now.date()
+        for _ in range(2):
+            until = datetime(day.year, day.month, day.day, hh, mm, tzinfo=zone, fold=0)
+            # A UTC round trip moves a nonexistent wall time forward by the gap.
+            until = until.astimezone(timezone.utc).astimezone(zone)
+            if until.astimezone(timezone.utc) > now.astimezone(timezone.utc):
+                return until
+            day += timedelta(days=1)
+        return None
     dt = parse_dt(text)
     return to_local(dt) if dt is not None and dt > now else None
 
@@ -304,11 +314,18 @@ def load_status(path: Path, stale_minutes: int = DEFAULT_STALE_MINUTES,
     if now is None:
         now = now_local()
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            raw = fh.read()
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > STATUS_MAX_BYTES:
+                return "stale", None, "unreadable"
+            raw = fh.read(STATUS_MAX_BYTES + 1)
+            if len(raw) > STATUS_MAX_BYTES:
+                return "stale", None, "unreadable"
+            raw = raw.decode("utf-8")
     except FileNotFoundError:
         return "stale", None, "missing"
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeError):
         return "stale", None, "unreadable"
     try:
         data = json.loads(raw)
@@ -401,15 +418,42 @@ def routing_state_lock():
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-def load_burn(path: Path, now: Optional[datetime] = None) -> Dict[str, Any]:
+def _strict_state(path: Path, kind: str) -> Any:
+    """Validate existing state before a read-modify-write operation."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return {} if kind == "burn" else []
+    except (ValueError, UnicodeError) as exc:
+        raise OSError("invalid routing state") from exc
+    if kind == "burn":
+        if not isinstance(raw, dict):
+            raise OSError("invalid burn state")
+        for name, value in raw.items():
+            if not safe_worker_name(name):
+                raise OSError("invalid burn worker")
+            try:
+                _normalize_burn(value)
+            except (ValueError, TypeError) as exc:
+                raise OSError("invalid burn target") from exc
+    elif not isinstance(raw, list) or any(not safe_worker_name(name) for name in raw):
+        raise OSError("invalid off state")
+    return raw
+
+
+def load_burn(path: Path, now: Optional[datetime] = None, *, strict: bool = False) -> Dict[str, Any]:
     """有効な使い切りモード {ワーカー名: 期限}。壊れたファイル・期限切れは無視。"""
     if now is None:
         now = now_local()
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except (OSError, ValueError):
-        return {}
+    if strict:
+        raw = _strict_state(path, "burn")
+    else:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return {}
     out: Dict[str, Any] = {}
     for name, until in (raw.items() if isinstance(raw, dict) else []):
         try:
@@ -433,7 +477,7 @@ def _update_burn(path: Path, name: str, until: Optional[Any], now: datetime) -> 
     with path.with_name(path.name + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            active = load_burn(path, now)
+            active = load_burn(path, now, strict=True)
             if until is None:
                 active.pop(name, None)
             else:
@@ -467,7 +511,7 @@ def reconcile_burn(path: Path, clear_targets: Dict[str, Any],
         with path.with_name(path.name + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                active = load_burn(path, now)
+                active = load_burn(path, now, strict=True)
                 changed = False
                 for name, expected in clear_targets.items():
                     if name in active and active[name] == _normalize_burn(expected):
@@ -501,13 +545,13 @@ def _write_off(path: Path, names: Set[str]) -> None:
 
 
 def store_off(path: Path, name: str) -> None:
-    names = load_off(path)
+    names = set(_strict_state(path, "off"))
     names.add(name)
     _write_off(path, names)
 
 
 def clear_off(path: Path, name: str) -> None:
-    names = load_off(path)
+    names = set(_strict_state(path, "off"))
     names.discard(name)
     _write_off(path, names)
 
@@ -923,14 +967,14 @@ def credit_providers(use_credits: Any, balances: Any) -> frozenset:
         and _is_credit_balance(balance, balance["provider"]))
 
 
-def _glob_providers(token: str) -> Set[str]:
+def _glob_providers(token: str, available: Optional[Iterable[str]] = None) -> Set[str]:
     """"muse*" / "mus*" のような ':' の無い前方一致指定を、窓の照合と同じく
     前方一致する既知 provider 名に解決する (該当なしならそのまま)。"""
     if not token.endswith("*") or ":" in token:
         return {token}
     from .config import PROVIDERS
     prefix = token[:-1]
-    matched = {p for p in PROVIDERS if p.startswith(prefix)}
+    matched = {p for p in set(PROVIDERS) | set(available or ()) if isinstance(p, str) and p.startswith(prefix)}
     return matched or {token}
 
 
@@ -976,7 +1020,8 @@ def effective_off(routing_cfg: "Routing", off: Optional[Set[str]],
     return set(off or ()) | auto_monitor_workers(specs)
 
 
-def off_providers(routing_cfg: "Routing", off: Optional[Set[str]]) -> Set[str]:
+def off_providers(routing_cfg: "Routing", off: Optional[Set[str]],
+                  available: Optional[Iterable[str]] = None) -> Set[str]:
     """監視のみ (mode = off) に設定されているデータ元 provider 名の集合。
 
     provider は「それを使うワーカーが 1 つ以上あり、全員が監視のみ」のときだけ
@@ -995,16 +1040,19 @@ def off_providers(routing_cfg: "Routing", off: Optional[Set[str]]) -> Set[str]:
     users: Dict[str, Set[str]] = {}
     for name, patterns in specs.items():
         patterns = [p for p in (patterns or []) if isinstance(p, str)]
-        for provider in _worker_providers(name, patterns):
-            users.setdefault(provider, set()).add(name)
+        for raw in _worker_providers(name, patterns):
+            for provider in _glob_providers(raw, available):
+                if "*" not in provider:
+                    users.setdefault(provider, set()).add(name)
     out |= {provider for provider, names in users.items()
-            if names <= off and provider not in NON_ROUTING_PROVIDERS
+            if names <= off and provider.split("@", 1)[0] not in NON_ROUTING_PROVIDERS
             and not provider.startswith("local:")}
     return out
 
 
 def burn_providers(routing_cfg: "Routing", burn: Optional[Any],
-                   now: Optional[datetime] = None) -> Set[str]:
+                   now: Optional[datetime] = None,
+                   available: Optional[Iterable[str]] = None) -> Set[str]:
     """有効な使い切り対象のワーカーに紐づく provider を返す。"""
     if isinstance(burn, Mapping):
         ref_now = to_local(now if now is not None else now_local())
@@ -1029,7 +1077,7 @@ def burn_providers(routing_cfg: "Routing", burn: Optional[Any],
         if local_only_worker(patterns) or not routing_worker(name, patterns):
             continue
         for raw in _worker_providers(name, patterns):
-            for provider in _glob_providers(raw):
+            for provider in _glob_providers(raw, available):
                 base = provider.split("@", 1)[0]
                 if ("*" not in provider
                         and (safe_worker_name(provider) or account_identity(provider) is not None)
@@ -1211,8 +1259,32 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
     窓が見つからない / provider がエラー / データが古いときは verdict "unknown"
     を返し、起動を止めない (fail-open)。
     """
-    windows = [rolled_entry(w, now) for w in status_windows(status)
-               if w.get("provider") not in NON_ROUTING_PROVIDERS]
+    windows = []
+    invalid = []
+    raw_windows = status.get("windows", status.get("cards")) if isinstance(status, dict) else None
+    if isinstance(raw_windows, list) and any(not isinstance(w, dict) for w in raw_windows):
+        invalid.append({})
+    for w in status_windows(status):
+        provider, wid = w.get("provider"), w.get("id")
+        if isinstance(provider, str) and provider in NON_ROUTING_PROVIDERS:
+            continue
+        try:
+            length = w.get("length")
+            if not isinstance(provider, str) or not isinstance(wid, str):
+                raise ValueError("invalid window identity")
+            for key in ("used", "remaining", "ideal_used", "projected_leftover", "leftover_tolerance"):
+                value = w.get(key)
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                          or not math.isfinite(value)
+                                          or (key in ("used", "remaining") and not 0 <= value <= 100)):
+                    raise ValueError("invalid window number")
+            if length is not None and (isinstance(length, bool) or not isinstance(length, (int, float))
+                                       or not math.isfinite(length) or length <= 0
+                                       or length > timedelta.max.total_seconds()):
+                raise ValueError("invalid window length")
+            windows.append(rolled_entry(w, now))
+        except (TypeError, ValueError, OverflowError):
+            invalid.append(w)
     errors = error_providers(status)
     floor = float(getattr(routing_cfg, "floor_percent", DEFAULT_FLOOR_PERCENT))
     floor_hours = float(getattr(routing_cfg, "floor_hours", DEFAULT_FLOOR_HOURS))
@@ -1323,6 +1395,15 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
                 local=local_fields(entry) if entry else None,
                 slack=slack, slack_window=slack_window))
             continue
+        # 識別できる異常窓は関連するワーカーだけを判定不能にする。
+        # 提供元も窓 ID も識別できない場合は影響先を特定できない。
+        if any((not isinstance(w.get("provider"), str) and not isinstance(w.get("id"), str))
+               or (isinstance(w.get("provider"), str) and w.get("provider") in providers)
+               or bool(_match_windows(list(patterns or []), [w])) for w in invalid):
+            workers.append(WorkerResult(name=name, verdict="unknown", reason="missing",
+                                        windows=[w["id"] for w in matched],
+                                        provider=_one_provider(providers)))
+            continue
         # 判定専用の窓 (devin:free / opencode:free。ローカルのファイルから毎回作り直す)
         # だけに結ばれたワーカーは、同じ provider の API の取得失敗・前回値 (stale) で
         # unknown にしない (API が落ちていても利用制限中なら stop を出す)
@@ -1354,25 +1435,31 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
             workers.append(WorkerResult(name=name, verdict="unknown", reason="missing",
                                         provider=_one_provider(providers)))
             continue
-        judged = _judge_all(matched, floor, floor_hours, now, previous_holds, margin_minutes, holds,
-                            long_margin_minutes, previous_spare_holds, spare_holds,
-                            previous_burst_holds, burst_holds,
-                            previous_burst_resets, burst_resets)
+        try:
+            judged = _judge_all(matched, floor, floor_hours, now, previous_holds, margin_minutes, holds,
+                                long_margin_minutes, previous_spare_holds, spare_holds,
+                                previous_burst_holds, burst_holds,
+                                previous_burst_resets, burst_resets)
+        except (TypeError, ValueError, OverflowError):
+            workers.append(WorkerResult(name=name, verdict="unknown", reason="missing",
+                                        windows=[w["id"] for w in matched],
+                                        provider=_one_provider(providers)))
+            continue
+        use_credits = set(getattr(routing_cfg, "use_credits", None) or ())
+        if use_credits and providers and all(p in use_credits for p in providers):
+            adjusted = []
+            for candidate, candidate_verdict, candidate_reason in judged:
+                remaining = norm_remaining(candidate.get("remaining"))
+                provider = candidate.get("provider")
+                if (candidate_verdict == "stop"
+                        and (candidate_reason == "exhausted" or (remaining is not None and remaining <= 0))
+                        and provider in providers and _credit_balance(status, provider) is not None):
+                    candidate_verdict, candidate_reason = "go", "credits"
+                adjusted.append((candidate, candidate_verdict, candidate_reason))
+            judged = adjusted
         picked, (slack, slack_window) = _pick_worker(judged, matched, now)
         assert picked is not None
         entry, verdict, reason = picked
-        # 上限到達 (全窓を使い切った) でも、その provider のクレジット残高があれば
-        # 使い続けられる。残り % が下限未満の stop (below_floor) は対象外。
-        use_credits = set(getattr(routing_cfg, "use_credits", None) or ())
-        remaining = norm_remaining(entry.get("remaining"))
-        if (verdict == "stop" and use_credits
-                and (reason == "exhausted" or (remaining is not None and remaining <= 0))
-                and providers and all(p in use_credits for p in providers)):
-            balance_provider = entry.get("provider")
-            if not isinstance(balance_provider, str) or balance_provider not in providers:
-                balance_provider = _one_provider(providers)
-            if _credit_balance(status, balance_provider) is not None:
-                verdict, reason = "go", "credits"
         until = burn.get(name)
         # local 枠だけのワーカーは「使い切りモードで reserve/stop を boost に格上げ」
         # の対象外 (ローカルサーバーに残量の概念が無く、待ち・満杯は実測なので)。

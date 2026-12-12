@@ -10,7 +10,8 @@ struct ServiceSettingsView: View {
     /// 保存と読み直しの両方が失敗しても、未保存の編集が次の保存の差分に入る。
     @ViewState private var synced: ConfigDocument?
     @ViewState private var detect: [DetectService] = []
-    @ViewState private var loadingDetect = false
+    @ViewState private var detectRequests = ViewRequestTracker()
+    private var loadingDetect: Bool { detectRequests.isLoading }
     @ViewState private var loadFailed = false
     @ViewState private var busy = false
     @ViewState private var alertMessage: String?
@@ -91,6 +92,7 @@ struct ServiceSettingsView: View {
                         onDeleteKey: { Task { await deleteKey(service) } },
                         onMuseLogin: { openWindow(id: MuseLoginView.windowID) },
                         onResetColor: { resetColor(service) },
+                        onAllWindows: { resetWindows(service) },
                         busy: busy || loadingDetect
                     )
                 }
@@ -167,6 +169,15 @@ struct ServiceSettingsView: View {
         )
     }
 
+    private func resetWindows(_ service: DetectService) {
+        guard var updated = doc else { return }
+        updated.setProviderWindows(service.provider, Self.allWindowKeys())
+        doc = updated
+        Task { await save(updated) }
+    }
+
+    static func allWindowKeys() -> [String] { [] }
+
     /// 保存済みの窓キーを画面上のチェック状態に直す。空配列は全チェック（コントラクト）。
     static func effectiveWindowSelection(saved: [String], all: Set<String>) -> Set<String> {
         saved.isEmpty ? all : Set(saved)
@@ -236,24 +247,23 @@ struct ServiceSettingsView: View {
     /// 開いたときの即表示: 常駐エンジンが書いた detect-cache.json を使う
     /// (キャッシュが無い・壊れている初回だけエンジン側で全取得する)。
     private func loadCachedDetect() async {
-        loadingDetect = true
-        defer { loadingDetect = false }
-        do {
-            detect = try await client.detectCached().services
-        } catch {
-            detect = []
-            alertMessage = error.localizedDescription
-        }
+        await runDetect { try await client.detectCached().services }
     }
 
-    /// 「再検出」や API キー保存/削除・Muse ログイン後の最新化: 全サービスを
-    /// その場で取得する従来の detect() を使う (エンジンがキャッシュも更新する)。
+    /// Every notification starts a request; only the newest result is applied.
     private func reloadDetect() async {
-        loadingDetect = true
-        defer { loadingDetect = false }
-        do {
-            detect = try await client.detect()
-        } catch {
+        await runDetect { try await client.detect() }
+    }
+
+    private func runDetect(_ fetch: () async throws -> [DetectService]) async {
+        let request = detectRequests.begin()
+        let result: Result<[DetectService], Error>
+        do { result = .success(try await fetch()) }
+        catch { result = .failure(error) }
+        guard detectRequests.finish(request) else { return }
+        switch result {
+        case .success(let services): detect = services
+        case .failure(let error):
             detect = []
             alertMessage = error.localizedDescription
         }
@@ -360,6 +370,7 @@ private struct ServiceRow: View {
     let onDeleteKey: () -> Void
     let onMuseLogin: () -> Void
     let onResetColor: () -> Void
+    let onAllWindows: () -> Void
     let busy: Bool
 
     /// Muse ログイン Cookie の保存中は「削除」を押せないよう監視する（競合防止）。
@@ -386,6 +397,15 @@ private struct ServiceRow: View {
                 Text("✗ \(error)").font(.caption).foregroundStyle(.red)
             }
 
+            let missingWindows = windowsBinding.subtracting(Set(service.windowList.map(\.key))).sorted()
+            if !missingWindows.isEmpty {
+                Text("未検出の窓: \(missingWindows.joined(separator: ", "))")
+                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 24)
+            }
+            if !service.windowList.isEmpty || !missingWindows.isEmpty {
+                Button("すべての窓を表示", action: onAllWindows)
+                    .disabled(busy).padding(.leading, 24)
+            }
             if !service.windowList.isEmpty {
                 HStack(spacing: 12) {
                     Text("窓").font(.caption).foregroundStyle(.secondary)

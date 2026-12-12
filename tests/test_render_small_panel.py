@@ -161,5 +161,5 @@ def test_monitor_only_card_uses_monitor_badge_and_color():
     marked = render(cards, now, monitor_only=["grok"])
     assert plain.size == marked.size
     assert plain.tobytes() != marked.tobytes()
-    pixels = marked.convert("RGB").getdata()
-    assert any(px == MONITOR for px in pixels)
+    pixels = marked.convert("RGB").getcolors(marked.width * marked.height)
+    assert any(px == MONITOR for _count, px in pixels)

@@ -196,7 +196,6 @@ struct DisplaySettingsView: View {
         Section("言語") {
             Picker("言語", selection: Binding(get: { language }, set: { value in
                 language = value
-                Self.applyAppleLanguages(value)
                 commit { $0.language = value }
             })) {
                 Text("自動（macOS に合わせる）").tag("auto")
@@ -209,8 +208,8 @@ struct DisplaySettingsView: View {
     }
 
     /// 表示言語の即時反映用。アプリ自身の言語は再起動後に AppleLanguages で切り替わる。
-    private static func applyAppleLanguages(_ value: String) {
-        let defaults = UserDefaults.standard
+    static func applyAppleLanguages(_ value: String?, defaults: UserDefaults = .standard) {
+        guard let value else { return }
         if value == "auto" {
             defaults.removeObject(forKey: "AppleLanguages")
         } else {
@@ -349,6 +348,7 @@ struct DisplaySettingsView: View {
             synced = fetched
             loadFailed = false
             applyControlState(Self.controlState(confirmed: fetched))
+            Self.applyAppleLanguages(fetched.language)
         } catch {
             doc = nil
             loadFailed = true
@@ -392,6 +392,7 @@ struct DisplaySettingsView: View {
         // 実設定と食い違ったまま次の保存に出る。
         if let confirmed = outcome.doc {
             applyControlState(Self.controlState(confirmed: confirmed))
+            Self.applyAppleLanguages(confirmed.language)
         }
         if let error = outcome.failure {
             alertMessage = error.localizedDescription

@@ -708,7 +708,7 @@ def test_run_loop_shares_one_burn_snapshot(monkeypatch, tmp_path):
         load_calls.append((path, now))
         return burn
 
-    def fake_burn_providers(cfg, now, burn=None):
+    def fake_burn_providers(cfg, now, burn=None, available=None):
         helper_burns.append(burn)
         return frozenset()
 
@@ -724,7 +724,7 @@ def test_run_loop_shares_one_burn_snapshot(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.gate, "load_burn", fake_load_burn)
     monkeypatch.setattr(cli, "_burn_providers", fake_burn_providers)
     monkeypatch.setattr(cli, "_write_app_files", fake_write_app_files)
-    monkeypatch.setattr(cli, "_monitor_providers", lambda cfg: frozenset())
+    monkeypatch.setattr(cli, "_monitor_providers", lambda cfg, available=None: frozenset())
     monkeypatch.setattr(cli, "recommend", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli.Poller, "fetch", lambda self, now: [])
     monkeypatch.setattr(cli, "_update_detect_cache", lambda usages, now: None)
@@ -1084,3 +1084,19 @@ def test_build_cards_short_window_below_floor_stays_over(tmp_path):
     cards = cli.build_cards([usage], History(tmp_path / "history.jsonl"), NOW)
     assert _card_of(cards, "30d").status is PaceStatus.SPARE
     assert _card_of(cards, "weekly").status is PaceStatus.OVER
+
+
+def test_once_glob_off_reaches_recommendation_and_display(monkeypatch, tmp_path):
+    base = datetime.now(timezone.utc)
+    off_path = tmp_path / 'off.json'
+    off_path.write_text('["main"]', encoding='utf-8')
+    monkeypatch.setattr(cli.gate, 'OFF_PATH', off_path)
+    def fetch(now=None, enabled=None):
+        return [ProviderUsage('codex', 'Codex', [
+            Window('codex', 'weekly', 'weekly', 10.0,
+                   base + timedelta(days=6), timedelta(days=7))], None, now)]
+    rc, calls = _run_once_capture(monkeypatch, tmp_path,
+        '[routing]\nenabled = true\n[routing.workers]\nmain = ["cod*"]\n', fetch=fetch)
+    assert rc == 0
+    assert calls['recommendation'] is None
+    assert 'codex' in calls['kwargs']['monitor_only']

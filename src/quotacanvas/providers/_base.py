@@ -337,7 +337,7 @@ def _set_sock_timeout(response: Any, seconds: float) -> None:
         sock = getattr(getattr(getattr(response, "fp", None), "raw", None),
                        "_sock", None)
         if sock is not None:
-            sock.settimeout(max(seconds, 0.1))
+            sock.settimeout(seconds)
     except (AttributeError, OSError):
         pass
 
@@ -359,7 +359,7 @@ class _DeadlineSocket:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             raise _ReadTimeout("response read timed out")
-        self._sock.settimeout(max(min(self._io_timeout, remaining), 0.1))
+        self._sock.settimeout(min(self._io_timeout, remaining))
 
     def recv_into(self, *args: Any, **kwargs: Any) -> Any:
         self._arm()
@@ -373,16 +373,18 @@ class _DeadlineSocket:
         return getattr(self._sock, name)
 
 
-def _read_bounded(response: Any, timeout: float = TIMEOUT,
-                  budget: float = READ_BUDGET) -> bytes:
-    """本文を READ_CHUNK ずつ読む。READ_LIMIT を超えたら ValueError、
-    読み取り開始から budget 秒を超えたら TimeoutError で打ち切る。
+class ResponseTooLarge(ValueError):
+    """The response body exceeded its configured limit."""
 
-    response.read() は内部で受信を繰り返すので、1 recv で戻る read1()
-    (無ければ read) を使い、各読み込みの前に残り時間を確認する。
-    Content-Length の宣言より先に EOF になったら IncompleteRead にする
-    (read1() は本文不足でも空 bytes を返すため、JSON として成功させない)。"""
-    deadline = time.monotonic() + budget
+
+def read_body(response: Any, limit: int, deadline: float,
+              timeout: float = TIMEOUT, *, check_length: bool = True,
+              read_once_without_read1: bool = False) -> bytes:
+    """Read at most limit bytes before a monotonic deadline.
+
+    When the underlying socket cannot be wrapped to set the remaining time
+    before each receive, a blocking read can exceed the total deadline.
+    """
     raw = getattr(getattr(response, "fp", None), "raw", None)
     original_sock = getattr(raw, "_sock", None)
     wrapped = False
@@ -394,25 +396,31 @@ def _read_bounded(response: Any, timeout: float = TIMEOUT,
             pass
     chunks: List[bytes] = []
     total = 0
-    read = getattr(response, "read1", None) or response.read
+    read1 = getattr(response, "read1", None)
+    read = read1 or response.read
+    single_read = read_once_without_read1 and not read1
     try:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _ReadTimeout("response read timed out")
-            if not wrapped:  # proxy が張れない fake などは従来どおり外側で設定
-                _set_sock_timeout(response, min(timeout, remaining))
-            chunk = read(READ_CHUNK)
+            _set_sock_timeout(response, min(timeout, remaining))
+            try:
+                chunk = read(limit + 1 if single_read else READ_CHUNK)
+            except socket.timeout as exc:
+                raise _ReadTimeout("response read timed out") from exc
             if not chunk:
                 break
             total += len(chunk)
-            if total > READ_LIMIT:
-                raise ValueError("response too large")
+            if total > limit:
+                raise ResponseTooLarge("response too large")
             chunks.append(chunk)
+            if single_read:
+                break
         # chunked の応答は length が None。Content-Length があるのに宣言長へ
         # 届かず EOF になったら、途中までの JSON を成功にしない。
         expected = getattr(response, "length", None)
-        if isinstance(expected, int) and expected > 0:
+        if check_length and isinstance(expected, int) and expected > 0:
             raise http.client.IncompleteRead(b"", expected)
         return b"".join(chunks)
     finally:
@@ -422,6 +430,11 @@ def _read_bounded(response: Any, timeout: float = TIMEOUT,
                 raw._sock = original_sock
             except (AttributeError, OSError):
                 pass
+
+
+def _read_bounded(response: Any, timeout: float = TIMEOUT,
+                  budget: float = READ_BUDGET) -> bytes:
+    return read_body(response, READ_LIMIT, time.monotonic() + budget, timeout)
 
 
 def _json_body(response: Any, timeout: float) -> Any:
@@ -647,6 +660,8 @@ def _short_reason(exc: BaseException) -> str:
         return "network error"
     if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
         return "invalid JSON"
+    if isinstance(exc, ResponseTooLarge):
+        return "ValueError"
     return type(exc).__name__  # never embed exception text (may contain secrets)
 
 

@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .i18n import t
+from .providers import _base
 
 log = logging.getLogger("quotacanvas")
 
@@ -153,9 +154,8 @@ def _get_json(url: str, timeout: float = STATUS_TIMEOUT) -> Any:
         url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
         method="GET")
     with _open(request, timeout) as response:
-        body = response.read(MAX_BODY + 1)
-    if len(body) > MAX_BODY:
-        raise ValueError("response too large")
+        body = _base.read_body(response, MAX_BODY, time.monotonic() + timeout,
+                               timeout, check_length=False)
     return json.loads(body.decode("utf-8"))
 
 
@@ -464,8 +464,10 @@ class ServiceStatusMonitor:
             for source in SOURCES:
                 result = results.get(source.provider)
                 if result is None:
-                    failed = True  # 一部でも欠けたら短く再試行する
-                    continue
+                    failed = True
+                    if source.provider not in self._good:
+                        continue
+                    result = _Result(False, error="error")
                 self._attempted.add(source.provider)
                 if result.ok and result.entry is not None:
                     self._good[source.provider] = dict(result.entry)
