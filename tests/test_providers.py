@@ -398,14 +398,22 @@ def _patch_all_fetches(monkeypatch, fetch_fn):
 def test_fetch_all_keeps_registry_order_when_completion_order_is_reversed(monkeypatch):
     """完了順ではなく REGISTRY 順で返す (先頭ほど遅く終わらせる)。"""
     pids = list(providers.REGISTRY)
-    delay = {pid: 0.03 * (len(pids) - i) for i, pid in enumerate(pids)}
+    monkeypatch.setattr(providers, "MAX_FETCH_WORKERS", len(pids))
+    events = [threading.Event() for _ in pids]
+    events[-1].set()
+    completed = []
 
     def fetch_fn(pid, now):
-        time.sleep(delay[pid])
+        index = pids.index(pid)
+        assert events[index].wait(timeout=5)
+        completed.append(pid)
+        if index:
+            events[index - 1].set()
         return ProviderUsage(pid, pid, [], None, now)
 
     calls = _patch_all_fetches(monkeypatch, fetch_fn)
     results = providers.fetch_all(NOW)
+    assert completed == list(reversed(pids))
 
     assert [u.provider for u in results] == pids
     # provider ごとに fetch は 1 回だけ
