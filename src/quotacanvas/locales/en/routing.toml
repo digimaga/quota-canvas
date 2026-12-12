@@ -3,6 +3,8 @@
 usage = "usage: quota-canvas routing line [--json] | quota-canvas routing check <worker> [--json] | quota-canvas routing local-check <name> | quota-canvas routing burn [worker on|off [--until HH:MM|ISO]] | quota-canvas routing mode [NAME standard|burn|off] [--until HH:MM|ISO] [--json] | quota-canvas routing hook [--event NAME]"
 state_error = "Unable to save routing state: {detail}"
 
+state_unreadable = "Cannot read state file {path}. Move the file aside and run the command again."
+
 [gate]
 burn_indefinite = "burn"
 disabled = "monitor only"

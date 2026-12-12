@@ -1779,7 +1779,8 @@ def _mode_transition(first_path, first, second, *, keep_off=False):
                 if original is None:
                     first_path.unlink(missing_ok=True)
                 else:
-                    gate.atomic_write(first_path, lambda handle: handle.write(original))
+                    gate.atomic_write(first_path, lambda handle: handle.write(original),
+                                      mode=private_mode(first_path))
             except Exception as rollback_error:
                 raise error from rollback_error
         raise

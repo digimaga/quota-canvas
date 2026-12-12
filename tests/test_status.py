@@ -654,3 +654,13 @@ def test_error_outputs_hide_private_details(tmp_path):
     assert payload['balances'][0]['stale_error'] == 'Failure details withheld'
     assert payload['errors'][0]['error'] == 'Failure details withheld'
     assert stale.stale_error == secret and failed.error == secret
+
+
+@pytest.mark.parametrize('mode', ['off', 'burn'])
+def test_build_status_resolves_glob_for_available_account(tmp_path, mode):
+    cfg = _cfg(tmp_path, '[routing]\nenabled = true\n[routing.workers]\nmain = ["opencode*"]\n')
+    win = _win('opencode@work', 'weekly', 30)
+    pu = ProviderUsage('opencode@work', 'OpenCode', [win], None, NOW)
+    kwargs = {'off': {'main'}} if mode == 'off' else {'burn': {'main': NOW + timedelta(hours=1)}}
+    card = build_status(cfg, [(pu, _pace(win))], [pu], NOW, **kwargs)['cards'][0]
+    assert card['monitor_only' if mode == 'off' else 'burn_mode'] is True
