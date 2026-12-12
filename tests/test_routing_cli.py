@@ -1202,3 +1202,34 @@ def test_mode_unknown_reset_json(tmp_path, burn_path):
     assert worker["until"] == gate.BURN_UNTIL_RESET
     rc, out, _ = _run(tmp_path, ["routing", "mode"])
     assert rc == 0 and "リセットまたは手動解除まで" in out
+
+
+def test_mode_update_rejects_corrupt_other_state(tmp_path):
+    gate.OFF_PATH.write_text('{ broken', encoding='utf-8')
+    gate.store_burn(gate.BURN_PATH, 'glm', datetime.now().astimezone() + timedelta(hours=2))
+    before = gate.BURN_PATH.read_bytes()
+    rc, _, _ = _run(tmp_path, ['routing', 'mode', 'grok', 'burn'])
+    assert rc == 2
+    assert gate.BURN_PATH.read_bytes() == before
+
+
+def test_mode_rolls_back_first_write_on_second_failure(tmp_path, monkeypatch):
+    gate.store_burn(gate.BURN_PATH, 'glm', datetime.now().astimezone() + timedelta(hours=2))
+    before = gate.BURN_PATH.read_bytes()
+    def fail(*args, **kwargs):
+        raise OSError('injected failure')
+    monkeypatch.setattr(gate, 'clear_off', fail)
+    rc, _, _ = _run(tmp_path, ['routing', 'mode', 'grok', 'burn'])
+    assert rc == 2
+    assert gate.BURN_PATH.read_bytes() == before
+
+
+def test_off_mode_rolls_back_if_burn_save_fails(tmp_path, monkeypatch):
+    gate.store_off(gate.OFF_PATH, 'glm')
+    before = gate.OFF_PATH.read_bytes()
+    def fail(*args, **kwargs):
+        raise OSError('injected failure')
+    monkeypatch.setattr(gate, 'clear_burn', fail)
+    rc, _, _ = _run(tmp_path, ['routing', 'mode', 'grok', 'off'])
+    assert rc == 2
+    assert gate.OFF_PATH.read_bytes() == before

@@ -23,7 +23,7 @@ import re
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -194,10 +194,18 @@ def parse_until(value: str, now: datetime) -> Optional[datetime]:
             return None
         if not (0 <= hh <= 23 and 0 <= mm <= 59):
             return None
-        until = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-        if until <= now:
-            until += timedelta(days=1)
-        return until
+        from .pacing import _local_zone
+        zone = _local_zone()
+        local_now = now.astimezone(zone)
+        day = local_now.date()
+        for _ in range(2):
+            until = datetime(day.year, day.month, day.day, hh, mm, tzinfo=zone, fold=0)
+            # A UTC round trip moves a nonexistent wall time forward by the gap.
+            until = until.astimezone(timezone.utc).astimezone(zone)
+            if until.astimezone(timezone.utc) > now.astimezone(timezone.utc):
+                return until
+            day += timedelta(days=1)
+        return None
     dt = parse_dt(text)
     return to_local(dt) if dt is not None and dt > now else None
 
@@ -401,15 +409,42 @@ def routing_state_lock():
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-def load_burn(path: Path, now: Optional[datetime] = None) -> Dict[str, Any]:
+def _strict_state(path: Path, kind: str) -> Any:
+    """Validate existing state before a read-modify-write operation."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        return {} if kind == "burn" else []
+    except (ValueError, UnicodeError) as exc:
+        raise OSError("invalid routing state") from exc
+    if kind == "burn":
+        if not isinstance(raw, dict):
+            raise OSError("invalid burn state")
+        for name, value in raw.items():
+            if not safe_worker_name(name):
+                raise OSError("invalid burn worker")
+            try:
+                _normalize_burn(value)
+            except (ValueError, TypeError) as exc:
+                raise OSError("invalid burn target") from exc
+    elif not isinstance(raw, list) or any(not safe_worker_name(name) for name in raw):
+        raise OSError("invalid off state")
+    return raw
+
+
+def load_burn(path: Path, now: Optional[datetime] = None, *, strict: bool = False) -> Dict[str, Any]:
     """有効な使い切りモード {ワーカー名: 期限}。壊れたファイル・期限切れは無視。"""
     if now is None:
         now = now_local()
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except (OSError, ValueError):
-        return {}
+    if strict:
+        raw = _strict_state(path, "burn")
+    else:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return {}
     out: Dict[str, Any] = {}
     for name, until in (raw.items() if isinstance(raw, dict) else []):
         try:
@@ -433,7 +468,7 @@ def _update_burn(path: Path, name: str, until: Optional[Any], now: datetime) -> 
     with path.with_name(path.name + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            active = load_burn(path, now)
+            active = load_burn(path, now, strict=True)
             if until is None:
                 active.pop(name, None)
             else:
@@ -467,7 +502,7 @@ def reconcile_burn(path: Path, clear_targets: Dict[str, Any],
         with path.with_name(path.name + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                active = load_burn(path, now)
+                active = load_burn(path, now, strict=True)
                 changed = False
                 for name, expected in clear_targets.items():
                     if name in active and active[name] == _normalize_burn(expected):
@@ -501,13 +536,13 @@ def _write_off(path: Path, names: Set[str]) -> None:
 
 
 def store_off(path: Path, name: str) -> None:
-    names = load_off(path)
+    names = set(_strict_state(path, "off"))
     names.add(name)
     _write_off(path, names)
 
 
 def clear_off(path: Path, name: str) -> None:
-    names = load_off(path)
+    names = set(_strict_state(path, "off"))
     names.discard(name)
     _write_off(path, names)
 
@@ -923,14 +958,14 @@ def credit_providers(use_credits: Any, balances: Any) -> frozenset:
         and _is_credit_balance(balance, balance["provider"]))
 
 
-def _glob_providers(token: str) -> Set[str]:
+def _glob_providers(token: str, available: Optional[Iterable[str]] = None) -> Set[str]:
     """"muse*" / "mus*" のような ':' の無い前方一致指定を、窓の照合と同じく
     前方一致する既知 provider 名に解決する (該当なしならそのまま)。"""
     if not token.endswith("*") or ":" in token:
         return {token}
     from .config import PROVIDERS
     prefix = token[:-1]
-    matched = {p for p in PROVIDERS if p.startswith(prefix)}
+    matched = {p for p in set(PROVIDERS) | set(available or ()) if isinstance(p, str) and p.startswith(prefix)}
     return matched or {token}
 
 
@@ -976,7 +1011,8 @@ def effective_off(routing_cfg: "Routing", off: Optional[Set[str]],
     return set(off or ()) | auto_monitor_workers(specs)
 
 
-def off_providers(routing_cfg: "Routing", off: Optional[Set[str]]) -> Set[str]:
+def off_providers(routing_cfg: "Routing", off: Optional[Set[str]],
+                  available: Optional[Iterable[str]] = None) -> Set[str]:
     """監視のみ (mode = off) に設定されているデータ元 provider 名の集合。
 
     provider は「それを使うワーカーが 1 つ以上あり、全員が監視のみ」のときだけ
@@ -995,16 +1031,19 @@ def off_providers(routing_cfg: "Routing", off: Optional[Set[str]]) -> Set[str]:
     users: Dict[str, Set[str]] = {}
     for name, patterns in specs.items():
         patterns = [p for p in (patterns or []) if isinstance(p, str)]
-        for provider in _worker_providers(name, patterns):
-            users.setdefault(provider, set()).add(name)
+        for raw in _worker_providers(name, patterns):
+            for provider in _glob_providers(raw, available):
+                if "*" not in provider:
+                    users.setdefault(provider, set()).add(name)
     out |= {provider for provider, names in users.items()
-            if names <= off and provider not in NON_ROUTING_PROVIDERS
+            if names <= off and provider.split("@", 1)[0] not in NON_ROUTING_PROVIDERS
             and not provider.startswith("local:")}
     return out
 
 
 def burn_providers(routing_cfg: "Routing", burn: Optional[Any],
-                   now: Optional[datetime] = None) -> Set[str]:
+                   now: Optional[datetime] = None,
+                   available: Optional[Iterable[str]] = None) -> Set[str]:
     """有効な使い切り対象のワーカーに紐づく provider を返す。"""
     if isinstance(burn, Mapping):
         ref_now = to_local(now if now is not None else now_local())
@@ -1029,7 +1068,7 @@ def burn_providers(routing_cfg: "Routing", burn: Optional[Any],
         if local_only_worker(patterns) or not routing_worker(name, patterns):
             continue
         for raw in _worker_providers(name, patterns):
-            for provider in _glob_providers(raw):
+            for provider in _glob_providers(raw, available):
                 base = provider.split("@", 1)[0]
                 if ("*" not in provider
                         and (safe_worker_name(provider) or account_identity(provider) is not None)

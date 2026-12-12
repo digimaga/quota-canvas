@@ -1510,7 +1510,8 @@ def test_burn_store_clear_and_purge(tmp_path):
     assert gate.load_burn(path, NOW) == {}
 
 
-def test_parse_until():
+def test_parse_until(monkeypatch):
+    monkeypatch.setenv("TZ", "UTC")
     base = datetime(2026, 10, 26, 10, 0, tzinfo=timezone.utc)
     until = gate.parse_until("23:00", base)
     assert until is not None and (until.hour, until.minute) == (23, 0)
@@ -2937,3 +2938,37 @@ def test_burn_value_converts_utc_to_local(monkeypatch):
 def test_store_burn_rejects_invalid_targets(tmp_path, value):
     with pytest.raises(ValueError):
         gate.store_burn(tmp_path / "burn.json", "glm", value, NOW)
+
+
+def test_off_glob_resolves_available_accounts_and_shared_workers():
+    routing = cfg(workers={"first": ["opencode*"], "second": ["opencode@work:*"]})
+    available = {"opencode", "opencode@work"}
+    assert gate.off_providers(routing, {"first"}, available) == {"muse", "opencode"}
+    assert gate.off_providers(routing, {"first", "second"}, available) == {"muse", "opencode", "opencode@work"}
+
+
+def test_parse_until_resolves_dst_in_regional_zone(monkeypatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo("America/New_York")
+    spring = datetime(2026, 3, 8, 6, 0, tzinfo=timezone.utc)
+    assert gate.parse_until("02:30", spring) == datetime(2026, 3, 8, 3, 30, tzinfo=zone)
+    fall = datetime(2026, 11, 1, 4, 0, tzinfo=timezone.utc)
+    result = gate.parse_until("01:30", fall)
+    assert result.utcoffset() == timedelta(hours=-4) and result.fold == 0
+
+
+def test_parse_until_crosses_dst_and_preserves_explicit_offset(monkeypatch):
+    monkeypatch.setenv('TZ', 'America/New_York')
+    before = datetime(2026, 3, 7, 23, 0, tzinfo=timezone(timedelta(hours=-5)))
+    result = gate.parse_until('03:00', before)
+    assert result.isoformat() == '2026-03-08T03:00:00-04:00'
+    before = datetime(2026, 10, 31, 23, 0, tzinfo=timezone(timedelta(hours=-4)))
+    result = gate.parse_until('02:30', before)
+    assert result.isoformat() == '2026-11-01T02:30:00-05:00'
+    assert gate.parse_until('2026-11-02T02:30:00+02:00', before) == datetime(2026, 11, 2, 2, 30, tzinfo=timezone(timedelta(hours=2)))
+
+
+def test_burn_glob_resolves_available_account():
+    routing = cfg(workers={'main': ['opencode*']})
+    assert gate.burn_providers(routing, {'main'}, NOW, {'opencode@work'}) == {'opencode', 'opencode@work'}

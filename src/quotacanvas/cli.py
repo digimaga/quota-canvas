@@ -740,25 +740,26 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
                     cards, now, cfg, layout,
                     recommendation=recommendation.text if recommendation else None,
                     offset=offset, scale=scale, service_status=service_status,
-                    burn_mode=_burn_providers(cfg, now, burn=burn or {})))
+                    burn_mode=_burn_providers(cfg, now, burn=burn or {},
+                                              available={pu.provider for pu, _ in cards})))
             except Exception as exc:
                 log.warning("desktop.png を更新できません: %s", exc)
 
 
-def _monitor_providers(cfg: Config) -> frozenset:
+def _monitor_providers(cfg: Config, available=None) -> frozenset:
     """振り分けで「監視のみ」にした provider 名 (routing 無効・読めないときは空)。
     「今使う先」から外し、カードに「監視のみ」を出すのに使う。
     自動で監視のみの provider (Muse) は routing 無効でも常に入る。"""
     try:
         off = gate.load_off(gate.OFF_PATH) if cfg.routing.enabled else None
-        return frozenset(gate.off_providers(cfg.routing, off))
+        return frozenset(gate.off_providers(cfg.routing, off, available))
     except Exception as exc:  # routing の失敗で表示・常駐は落とさない
         log.warning("routing: %s", exc)
         return frozenset()
 
 
 def _burn_providers(cfg: Config, now: datetime,
-                    burn: Optional[Dict[str, Any]] = None) -> frozenset:
+                    burn: Optional[Dict[str, Any]] = None, available=None) -> frozenset:
     """使い切りモードのワーカーに紐づく provider 名 (routing 無効・読めないときは空)。
     burn を渡したときはそのスナップショットを使い、渡さないときだけ読む。"""
     if not cfg.routing.enabled:
@@ -766,7 +767,7 @@ def _burn_providers(cfg: Config, now: datetime,
     try:
         if burn is None:
             burn = gate.load_burn(gate.BURN_PATH, now)
-        return frozenset(gate.burn_providers(cfg.routing, burn, now=now))
+        return frozenset(gate.burn_providers(cfg.routing, burn, now=now, available=available))
     except Exception as exc:  # routing の失敗で表示・常駐は落とさない
         log.warning("routing: %s", exc)
         return frozenset()
@@ -800,7 +801,7 @@ def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
                   percent_colors=cfg.display.percent_colors,
                   separator=cfg.display.separator or default_separator(),
                   week_start=cfg.display.week_start, scale=scale,
-                  monitor_only=_monitor_providers(cfg),
+                  monitor_only=_monitor_providers(cfg, {pu.provider for pu, _ in cards}),
                   credit_in_use=_credit_in_use(cfg, cards),
                   service_status=service_status, burn_mode=burn_mode)
 
@@ -1272,7 +1273,7 @@ def _cmd_pick(args, cfg: Config) -> int:
         usages = poller.fetch(now)
         found = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                           end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                          exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now))
+                          exclude=_monitor_providers(cfg, {u.provider for u in usages}), burn=_burn_providers(cfg, now, available={u.provider for u in usages}))
         rec = found.payload() if found is not None else None
     if args.json:
         _print_json(rec if rec is not None else {"recommendation": None})
@@ -1656,6 +1657,24 @@ def _burn_payload(active: Dict[str, Any]) -> Dict[str, Any]:
                      for name in sorted(active)]}
 
 
+def _mode_transition(first_path, first, second):
+    gate._strict_state(gate.BURN_PATH, "burn")
+    gate._strict_state(gate.OFF_PATH, "off")
+    try:
+        original = first_path.read_bytes()
+    except FileNotFoundError:
+        original = None
+    first()
+    try:
+        second()
+    except Exception:
+        if original is None:
+            first_path.unlink(missing_ok=True)
+        else:
+            gate.atomic_write(first_path, lambda handle: handle.write(original))
+        raise
+
+
 def _cmd_routing_burn_locked(args, cfg: Config) -> int:
     """routing burn: 使い切りモード。期限内はそのワーカーの reserve / go / boost を
     boost とみなす (stop と unknown はそのまま)。--json のときは一覧も on / off の
@@ -1716,8 +1735,9 @@ def _cmd_routing_burn_locked(args, cfg: Config) -> int:
             return 2
         until = parsed
     if action == "on":
-        gate.store_burn(gate.BURN_PATH, args.name, until, now)
-        gate.clear_off(gate.OFF_PATH, args.name)
+        _mode_transition(gate.BURN_PATH,
+                         lambda: gate.store_burn(gate.BURN_PATH, args.name, until, now),
+                         lambda: gate.clear_off(gate.OFF_PATH, args.name))
         if not args.json:
             if until == gate.BURN_UNTIL_RESET:
                 print(t("routing.burn.set_until_reset", name=args.name))
@@ -1785,14 +1805,17 @@ def _cmd_routing_mode_locked(args, cfg: Config) -> int:
                 print(message, file=sys.stderr)
             return 2
         if args.mode == "burn":
-            gate.store_burn(gate.BURN_PATH, args.name, until, now)
-            gate.clear_off(gate.OFF_PATH, args.name)
+            _mode_transition(gate.BURN_PATH,
+                             lambda: gate.store_burn(gate.BURN_PATH, args.name, until, now),
+                             lambda: gate.clear_off(gate.OFF_PATH, args.name))
         elif args.mode == "off":
-            gate.store_off(gate.OFF_PATH, args.name)
-            gate.clear_burn(gate.BURN_PATH, args.name, now)
+            _mode_transition(gate.OFF_PATH,
+                             lambda: gate.store_off(gate.OFF_PATH, args.name),
+                             lambda: gate.clear_burn(gate.BURN_PATH, args.name, now))
         else:
-            gate.clear_burn(gate.BURN_PATH, args.name, now)
-            gate.clear_off(gate.OFF_PATH, args.name)
+            _mode_transition(gate.BURN_PATH,
+                             lambda: gate.clear_burn(gate.BURN_PATH, args.name, now),
+                             lambda: gate.clear_off(gate.OFF_PATH, args.name))
         burn = gate.load_burn(gate.BURN_PATH, now)
         off = gate.load_off(gate.OFF_PATH)
     names = {name for name in (known | set(burn) | off) - excluded
@@ -2227,10 +2250,11 @@ def main(argv=None) -> int:
         except Exception as exc:
             log.warning("routing: %s", exc)
             burn = {}
-        burning = _burn_providers(cfg, now, burn=burn)
+        burning = _burn_providers(cfg, now, burn=burn,
+                                  available={u.provider for u in usages})
         rec = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                         end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                        exclude=_monitor_providers(cfg), burn=burning)
+                        exclude=_monitor_providers(cfg, {u.provider for u in usages}), burn=burning)
         img = _render_frame(cards, now, cfg, _render_layout(cfg, cards),
                             recommendation=rec.text if rec else None, burn_mode=burning)
         _output(img, screen, args.out)
@@ -2450,7 +2474,8 @@ def main(argv=None) -> int:
                         log.warning("routing: %s", exc)
             rec = recommend(visible_usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                             end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
-                            exclude=_monitor_providers(cfg), burn=_burn_providers(cfg, now, burn=burn))
+                            exclude=_monitor_providers(cfg, {u.provider for u in visible_usages}), burn=_burn_providers(cfg, now, burn=burn,
+                                                 available={u.provider for u in visible_usages}))
             layout = _render_layout(cfg, cards)
             # 描画・送画・status.json は redraw 秒ごと。ただしローカル枠が変わった
             # 周回は redraw を待たずに描き直す。wake で起きた周回 (設定変更・反映
@@ -2479,7 +2504,8 @@ def main(argv=None) -> int:
                     img = _render_frame(cards, now, cfg, layout,
                                         recommendation=rec.text if rec else None,
                                         offset=shift, service_status=service_entries,
-                                        burn_mode=_burn_providers(cfg, now, burn=burn or {}))
+                                        burn_mode=_burn_providers(cfg, now, burn=burn or {},
+                                                                  available={pu.provider for pu, _ in cards}))
                     sent = img
                     with guard.lock:
                         # ロックを取る直前に眠り始めたかもしれない: もう一度取り直して
