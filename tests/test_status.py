@@ -636,3 +636,20 @@ def test_disabled_routing_ignores_burn(tmp_path):
                         burn={"grok": NOW + timedelta(hours=1)})["cards"][0]
     assert "burn_mode" not in card
     assert card["status_label"] != "使い切り"
+
+
+def test_error_outputs_hide_private_details(tmp_path):
+    secret = 'private-marker-value'
+    win = _win('codex', 'weekly', 10)
+    stale = ProviderUsage('codex', 'Codex', [win], None, NOW,
+                          stale_error=secret, balances=[Balance('credits', 5)])
+    failed = ProviderUsage('glm', 'GLM', [], secret, NOW)
+    payload = build_status(_cfg(tmp_path), [(stale, _pace(win))], [stale, failed], NOW)
+    path = tmp_path / 'status.json'
+    write_status(payload, path)
+    assert secret not in path.read_text()
+    assert payload['cards'][0]['stale_error'] == 'Failure details withheld'
+    assert payload['windows'][0]['stale_error'] == 'Failure details withheld'
+    assert payload['balances'][0]['stale_error'] == 'Failure details withheld'
+    assert payload['errors'][0]['error'] == 'Failure details withheld'
+    assert stale.stale_error == secret and failed.error == secret

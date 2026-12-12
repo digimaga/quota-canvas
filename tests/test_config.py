@@ -1615,3 +1615,49 @@ def test_same_size_same_time_replacement_is_stale(tmp_path, failed_load):
     os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
     os.replace(replacement, path)
     assert cfg.is_stale()
+
+
+def test_invalid_settings_hide_input_and_path(tmp_path):
+    from quotacanvas.config import ConfigError, load_config
+    secret = 'private-marker-value'
+    path = tmp_path / 'config.toml'
+    path.write_text('[providers.local.test]\nbase_url = "https://user:' + secret + '@example.test"\ncapacity = 1\n')
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    assert secret not in str(caught.value)
+    assert str(tmp_path) not in str(caught.value)
+    assert 'providers.local.test.base_url' in str(caught.value)
+
+
+def test_invalid_other_setting_hides_input(tmp_path):
+    from quotacanvas.config import ConfigError, load_config
+    path = tmp_path / 'config.toml'
+    path.write_text('[display]\nbrightness = "private-marker-value"\n')
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    assert 'private-marker-value' not in str(caught.value)
+    assert 'display.brightness' in str(caught.value)
+
+
+def test_reload_warning_keeps_key_but_hides_value_and_path(tmp_path, monkeypatch, caplog):
+    import logging
+    from quotacanvas.cli import _refresh_config
+    from quotacanvas.config import load_config
+    path = tmp_path / 'config.toml'
+    path.write_text('[display]\nbrightness = 50\n')
+    cfg = load_config(path)
+    path.write_text('[display]\nbrightness = "private-marker-value"\n')
+    monkeypatch.setattr(cfg, 'is_stale', lambda: True)
+    with caplog.at_level(logging.WARNING):
+        result, changed, _ = _refresh_config(cfg)
+    assert result is cfg and not changed
+    assert 'display.brightness' in caplog.text
+    assert 'private-marker-value' not in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+def test_invalid_worker_name_hides_input():
+    from quotacanvas.config import ConfigError, config_from_dict
+    with pytest.raises(ConfigError) as caught:
+        config_from_dict({'routing': {'workers': [{'name': 'private-marker-value/secret', 'windows': ['glm:5h']}]}})
+    assert 'private-marker-value' not in str(caught.value)

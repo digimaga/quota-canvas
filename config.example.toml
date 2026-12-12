@@ -238,8 +238,9 @@ enabled = true
 [providers.gemini]
 enabled = true
 # 利用枠の取得は Antigravity CLI の `agy -p "/usage"`（モデルを呼ばないので枠を
-# 消費しない）。トークンの更新も agy 自身が行うため、次の token_refresh は
-# 過去の設定ファイルとの互換で受け付けるだけで、現在は使われない。
+# 消費しない）。トークンの更新は agy 自身が行う。次の token_refresh は
+# 過去の設定ファイルとの互換で受け付け、"off" の適用時は実行中の
+# 取得用子プロセスの停止を試みる。
 # token_refresh = "cli"
 # color = "#8E75F0"
 
