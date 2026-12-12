@@ -636,6 +636,10 @@ final class EngineClient: @unchecked Sendable {
         try decode([DetectService].self, from: try await run(["detect", "--json"]))
     }
 
+    func detectMuse() async throws -> [DetectService] {
+        try decode([DetectService].self, from: try await run(["detect", "--json", "--service", "muse"]))
+    }
+
     /// `quota-canvas detect --json --cached`（常駐エンジン/前回 detect が書いた
     /// detect-cache.json を即返す。キャッシュが無い・壊れているときだけエンジン側で全取得する）
     func detectCached() async throws -> DetectCacheReply {

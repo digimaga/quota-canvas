@@ -362,3 +362,8 @@
 "失われる設定項目:\n%@\nコメント: %lld 行\n続けると元のファイルを config.toml.bak に残します。" = "Settings to be discarded:\n%@\nComment lines: %lld\nContinuing saves the original file as config.toml.bak.";
 "続ける" = "Continue";
 "設定の保存を取り消しました。" = "Saving settings was cancelled.";
+"更新依頼を受け付けました。確認中…" = "Refresh request accepted. Checking…";
+"状態の更新を確認しました" = "Status update confirmed";
+"更新依頼を受け付けましたが、更新は未確認です" = "Refresh request accepted, but the update is unconfirmed";
+
+"Muse の検出結果を読み取れませんでした" = "Could not read Muse detection result";

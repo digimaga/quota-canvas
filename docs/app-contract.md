@@ -488,7 +488,10 @@ success, and on failure exit non-zero with `{"error": "<日本語の短い説明
 ]
 ```
 
-Every `detect` run rewrites `detect-cache.json`. `quota-canvas detect --json
+Full `detect` runs rewrite `detect-cache.json`. `quota-canvas detect --json --service
+muse` detects only Muse, returns the same array format with one entry, and does not
+rewrite the full detection cache. `--service` and `--cached` are mutually exclusive.
+Muse detection reads its saved usage file and makes no network request. `quota-canvas detect --json
 --cached` answers from that cache when it exists and is valid (only then does it
 fall back to the same full detection, which writes the cache). The `--cached`
 output is the envelope so callers can judge freshness:

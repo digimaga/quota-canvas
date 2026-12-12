@@ -82,11 +82,30 @@ struct RegressionTests {
               "config loss cancellation retains the draft without reloading")
     }
 
+    static func testRefreshConfirmation() {
+        let museNow = Date(timeIntervalSince1970: 1_800_000_000)
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: nil, now: museNow) == .waiting, "refresh waits without a timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow, now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh does not accept an equal timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow.addingTimeInterval(1), now: museNow.addingTimeInterval(2)) == .current, "refresh confirms a newer timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: nil, now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh times out without a timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow.addingTimeInterval(20), now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh rejects a future timestamp")
+    }
+
+    @MainActor static func testMuseReplacement() throws {
+        let rows = try JSONDecoder().decode([DetectService].self, from: Data(#"[{"provider":"claude","needs_key":false,"detected":true},{"provider":"muse","needs_key":false,"detected":false}]"#.utf8))
+        let newMuse = try JSONDecoder().decode(DetectService.self, from: Data(#"{"provider":"muse","needs_key":false,"detected":true}"#.utf8))
+        let updatedRows = ServiceSettingsView.replacingMuse(in: rows, with: newMuse)
+        check(updatedRows.map(\.provider) == ["claude", "muse"] && updatedRows[0].detected && updatedRows[1].detected, "muse update preserves other service rows")
+        check(ServiceSettingsView.replacingMuse(in: rows, with: rows[0]).count == 2, "non-muse result cannot replace rows")
+    }
+
     @MainActor static func main() async throws {
         check(FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"),
               "the Python executable required by the regression fixtures is available")
         try await testConfigLossRetry()
         let museNow = Date(timeIntervalSince1970: 1_800_000_000)
+        testRefreshConfirmation()
+        try testMuseReplacement()
         for status in [400, 404, 409, 410, 422, 499] {
             check(MuseUsagePoller.shouldRefreshActionId(status: status, lastFailedRefresh: nil, now: museNow), "muse refreshes action id on \(status)")
         }

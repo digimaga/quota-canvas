@@ -11,6 +11,8 @@ struct ServiceSettingsView: View {
     @ViewState private var synced: ConfigDocument?
     @ViewState private var detect: [DetectService] = []
     @ViewState private var detectRequests = ViewRequestTracker()
+    @ViewState private var museRequests = ViewRequestTracker()
+    @ViewState private var museRevision = 0
     private var loadingDetect: Bool { detectRequests.isLoading }
     @ViewState private var loadFailed = false
     @ViewState private var busy = false
@@ -37,7 +39,7 @@ struct ServiceSettingsView: View {
         }
         .task { await load(includeDetect: true) }
         .onReceive(NotificationCenter.default.publisher(for: .museUsageUpdated)) { _ in
-            Task { await reloadDetect() } // muse-usage.json 更新・削除後は再検出する
+            Task { await reloadMuse() }
         }
         .safeAreaInset(edge: .bottom) {
             HStack {
@@ -250,19 +252,52 @@ struct ServiceSettingsView: View {
         await runDetect { try await client.detectCached().services }
     }
 
-    /// Every notification starts a request; only the newest result is applied.
     private func reloadDetect() async {
         await runDetect { try await client.detect() }
     }
 
+    static func replacingMuse(in services: [DetectService], with muse: DetectService) -> [DetectService] {
+        guard muse.provider == "muse" else { return services }
+        if let index = services.firstIndex(where: { $0.provider == "muse" }) {
+            var result = services
+            result[index] = muse
+            return result
+        }
+        return services + [muse]
+    }
+
+    private func reloadMuse() async {
+        museRevision += 1
+        let request = museRequests.begin()
+        let result: Result<[DetectService], Error>
+        do {
+            result = .success(try await client.detectMuse())
+        } catch { result = .failure(error) }
+        guard museRequests.finish(request) else { return }
+        switch result {
+        case .success(let services):
+            guard let muse = services.first, services.count == 1, muse.provider == "muse" else {
+                alertMessage = String(localized: "Muse の検出結果を読み取れませんでした")
+                return
+            }
+            detect = Self.replacingMuse(in: detect, with: muse)
+        case .failure(let error):
+            alertMessage = error.localizedDescription
+        }
+    }
+
     private func runDetect(_ fetch: () async throws -> [DetectService]) async {
         let request = detectRequests.begin()
+        let revision = museRevision
         let result: Result<[DetectService], Error>
         do { result = .success(try await fetch()) }
         catch { result = .failure(error) }
         guard detectRequests.finish(request) else { return }
         switch result {
-        case .success(let services): detect = services
+        case .success(let services):
+            if revision != museRevision, let muse = detect.first(where: { $0.provider == "muse" }) {
+                detect = Self.replacingMuse(in: services, with: muse)
+            } else { detect = services }
         case .failure(let error):
             detect = []
             alertMessage = error.localizedDescription

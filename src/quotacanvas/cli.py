@@ -1250,7 +1250,9 @@ def _cmd_detect(args) -> int:
     now = datetime.now(timezone.utc)
     use_cached = getattr(args, "cached", False)
     cached = detect_cache.read_cache() if use_cached else None
-    if cached is not None:
+    if getattr(args, "service", None):
+        payload = detect_cache.payload_for([providers.detect_one(args.service, now)], now)
+    elif cached is not None:
         payload = cached
     else:
         payload = detect_cache.payload_for(providers.detect_all(now), now)
@@ -2303,8 +2305,11 @@ def main(argv=None) -> int:
     p_notifications = sub.add_parser("notifications-plan", help="read notification snapshot JSON from stdin")
     _add_config_arg(p_notifications)
     p_detect = sub.add_parser("detect", help=t("cli.help.detect"))
+    detect_mode = p_detect.add_mutually_exclusive_group()
+    detect_mode.add_argument("--service", choices=sorted(providers.REGISTRY),
+                          help="detect only the named service without updating the cache")
     p_detect.add_argument("--json", action="store_true", help="print the result as JSON")
-    p_detect.add_argument("--cached", action="store_true",
+    detect_mode.add_argument("--cached", action="store_true",
                           help='answer from detect-cache.json when present '
                                '(with --json, prints {"cached_at", "services"})')
     p_doctor = sub.add_parser("doctor", help="diagnose saved fetch results and local credentials")

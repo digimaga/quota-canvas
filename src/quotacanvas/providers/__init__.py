@@ -217,19 +217,22 @@ def detect_all(now: Optional[datetime] = None) -> List[Dict[str, Any]]:
     (AI トークンは消費しない)。決して例外を漏らさない。
     """
     moment = now if now is not None else _utc_now()
-    out: List[Dict[str, Any]] = []
-    for pid, provider in REGISTRY.items():
-        detection = _detection(provider)
-        usage: Optional[ProviderUsage] = None
-        if detection.detected:
-            try:
-                usage = provider.fetch(moment)
-            except Exception as exc:  # noqa: BLE001
-                usage = ProviderUsage(pid, provider.name, [],
-                                      _short_reason(exc), moment,
-                                      error_kind=_classify(exc).value)
-        out.append(_detect_entry(provider, detection, usage))
-    return out
+    return [detect_one(pid, moment) for pid in REGISTRY]
+
+
+def detect_one(provider_id: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Detect one provider without fetching any other service."""
+    provider = REGISTRY[provider_id]
+    moment = now if now is not None else _utc_now()
+    detection = _detection(provider)
+    usage: Optional[ProviderUsage] = None
+    if detection.detected:
+        try:
+            usage = provider.fetch(moment)
+        except Exception as exc:  # noqa: BLE001
+            usage = ProviderUsage(provider_id, provider.name, [], _short_reason(exc), moment,
+                                  error_kind=_classify(exc).value)
+    return _detect_entry(provider, detection, usage)
 
 
 # 常駐周回で取得していない provider の仮の取得時刻。どの実取得より古い扱いにして、
