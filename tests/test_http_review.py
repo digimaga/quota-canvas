@@ -12,17 +12,23 @@ from quotacanvas.providers import _base, local
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
-def test_missing_status_is_failed_and_preserves_previous_value():
+@pytest.mark.parametrize("raise_on_fetch", [False, True])
+def test_missing_status_is_failed_and_preserves_previous_value(raise_on_fetch):
     monitor = service_status.ServiceStatusMonitor(fetch=lambda now: {})
     monitor._run(NOW)
-    assert len(monitor.entries()) == len(service_status.SOURCES)
+    assert monitor.entries() == []
     source = service_status.SOURCES[0]
     monitor._fetch = lambda now: {source.provider: service_status._Result(
         True, entry=service_status.unknown_entry(source))}
     monitor._run(NOW)
-    monitor._fetch = lambda now: {}
+    def missing_or_error(now):
+        if raise_on_fetch:
+            raise RuntimeError("dummy failure")
+        return {}
+    monitor._fetch = missing_or_error
     monitor._run(NOW)
     assert monitor.entries()[0]['stale'] is True
+    assert len(monitor.entries()) == 1
 
 
 @pytest.mark.parametrize('url, key, warn', [
@@ -148,3 +154,20 @@ def test_http_entrypoints_keep_body_limits(monkeypatch, kind):
         monkeypatch.setattr(service_status, '_open', lambda *args: Response(b'xxxxx'))
         with pytest.raises(ValueError):
             service_status._get_json('https://example.test')
+
+
+def test_read_timeout_during_redirect_discard_is_not_retryable():
+    import socket
+    class Response:
+        def read(self, size):
+            raise socket.timeout("dummy timeout")
+    with pytest.raises(_base._ReadTimeout) as raised:
+        _base.read_body(Response(), 4, _base.time.monotonic() + 1)
+    assert not _base._is_retryable(raised.value)
+    assert _base._short_reason(raised.value) == "timeout"
+
+
+def test_body_limit_error_keeps_existing_display_and_classification():
+    error = _base.ResponseTooLarge("response too large")
+    assert _base._short_reason(error) == "ValueError"
+    assert _base._classify(error) == _base._classify(ValueError())

@@ -464,6 +464,9 @@ class ServiceStatusMonitor:
             for source in SOURCES:
                 result = results.get(source.provider)
                 if result is None:
+                    failed = True
+                    if source.provider not in self._good:
+                        continue
                     result = _Result(False, error="error")
                 self._attempted.add(source.provider)
                 if result.ok and result.entry is not None:

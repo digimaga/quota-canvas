@@ -378,7 +378,8 @@ class ResponseTooLarge(ValueError):
 
 
 def read_body(response: Any, limit: int, deadline: float,
-              timeout: float = TIMEOUT, *, check_length: bool = True) -> bytes:
+              timeout: float = TIMEOUT, *, check_length: bool = True,
+              read_once_without_read1: bool = False) -> bytes:
     """Read at most limit bytes before a monotonic deadline.
 
     When the underlying socket cannot be wrapped to set the remaining time
@@ -395,20 +396,27 @@ def read_body(response: Any, limit: int, deadline: float,
             pass
     chunks: List[bytes] = []
     total = 0
-    read = getattr(response, "read1", None) or response.read
+    read1 = getattr(response, "read1", None)
+    read = read1 or response.read
+    single_read = read_once_without_read1 and not read1
     try:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise _ReadTimeout("response read timed out")
             _set_sock_timeout(response, min(timeout, remaining))
-            chunk = read(READ_CHUNK)
+            try:
+                chunk = read(limit + 1 if single_read else READ_CHUNK)
+            except socket.timeout as exc:
+                raise _ReadTimeout("response read timed out") from exc
             if not chunk:
                 break
             total += len(chunk)
             if total > limit:
                 raise ResponseTooLarge("response too large")
             chunks.append(chunk)
+            if single_read:
+                break
         # chunked の応答は length が None。Content-Length があるのに宣言長へ
         # 届かず EOF になったら、途中までの JSON を成功にしない。
         expected = getattr(response, "length", None)
@@ -652,6 +660,8 @@ def _short_reason(exc: BaseException) -> str:
         return "network error"
     if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
         return "invalid JSON"
+    if isinstance(exc, ResponseTooLarge):
+        return "ValueError"
     return type(exc).__name__  # never embed exception text (may contain secrets)
 
 
