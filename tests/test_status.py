@@ -364,8 +364,9 @@ def test_stale_card_reports_last_successful_fetch_time(tmp_path):
 @pytest.mark.parametrize("kind", ["status", "lastgood", "burn"])
 def test_concurrent_atomic_writes_have_unique_temporary_files(tmp_path, monkeypatch, kind):
     from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
     from threading import Barrier
-    from quotacanvas import atomic, gate
+    from quotacanvas import atomic, gate, lastgood
     from quotacanvas.lastgood import LastGood
     from quotacanvas.models import ProviderUsage
 
@@ -380,6 +381,9 @@ def test_concurrent_atomic_writes_have_unique_temporary_files(tmp_path, monkeypa
         real_replace(source, destination)
 
     monkeypatch.setattr(atomic.os, "replace", replace_after_both_ready)
+    if kind == "lastgood":
+        # Exercise overlapping temporary-file writes below the writer lock.
+        monkeypatch.setattr(lastgood, "file_lock", nullcontext)
 
     def write(i):
         if kind == "status":
@@ -463,7 +467,7 @@ def test_concurrent_jsonl_rewrites_use_unique_temporary_files(tmp_path, monkeypa
                         + encode_sample(Sample("dummy:weekly", NOW, 20.0, None)) + "\n", encoding="utf-8")
         writers = [History(path, retention_days=8), History(path, retention_days=8)]
         def rewrite(i):
-            writers[i]._prune_old(NOW)
+            writers[i]._prune_old(NOW, writers[i].all_samples())
     else:
         writers = [Periods(path), Periods(path)]
         def rewrite(i):

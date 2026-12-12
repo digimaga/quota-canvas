@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .atomic import atomic_write
+from .platform_support.config_lock import file_lock
 from .platform_support.paths import data_dir
 from .models import Balance, ProviderUsage, ResetCredit, Window
 
@@ -228,14 +229,19 @@ class LastGood:
     def load(self) -> Dict[str, ProviderUsage]:
         """ディスクから読み込む (ファイル無し/壊れ => 空 dict)。"""
         try:
+            self.data = self._read()
+        except OSError as exc:
+            log.warning("last-good.json を読めません: %s", exc)
+            return {}
+        return self.data
+
+    def _read(self) -> Dict[str, ProviderUsage]:
+        try:
             text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
         except UnicodeDecodeError as exc:
             log.warning("last-good.json が壊れているため無視します: %s", exc)
-            return {}
-        except OSError as exc:
-            log.warning("last-good.json を読めません: %s", exc)
             return {}
         try:
             raw = json.loads(text)
@@ -252,19 +258,39 @@ class LastGood:
             usage = _decode_usage(str(pid), entry)
             if usage is not None:
                 data[str(pid)] = usage
-        self.data = data
         return data
 
     def set(self, usage: ProviderUsage) -> None:
         """1 サービスぶん更新してすぐディスクに書く (取得成功のたびに呼ぶ)。"""
-        self.data[usage.provider] = usage
-        self.save()
+        self._save_updates({usage.provider: usage})
 
     def save(self) -> None:
-        """現在の data を全体を書き込む。失敗しても例外を出さない。"""
-        payload = {pid: _encode_usage(u) for pid, u in self.data.items()}
+        """現在の data をディスク上の取得成功データにマージする。"""
+        self._save_updates(self.data)
+
+    def _save_updates(self, updates: Dict[str, ProviderUsage]) -> None:
         try:
-            data = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
-            atomic_write(self.path, lambda handle: handle.write(data))
+            with file_lock(self.path):
+                current = self._read()
+                self.data = current
+                if not self._merge(current, updates):
+                    return
+                payload = {pid: _encode_usage(u) for pid, u in current.items()}
+                data = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+                atomic_write(self.path, lambda handle: handle.write(data))
         except (OSError, ValueError) as exc:
             log.warning("last-good.json に保存できません: %s", exc)
+            self._merge(self.data, updates)
+
+    @staticmethod
+    def _merge(current: Dict[str, ProviderUsage], updates: Dict[str, ProviderUsage]) -> bool:
+        changed = False
+        for pid, usage in updates.items():
+            previous = current.get(pid)
+            if previous is not None and previous.fetched_at is not None and (
+                usage.fetched_at is None or _as_utc(usage.fetched_at) < _as_utc(previous.fetched_at)
+            ):
+                continue
+            current[pid] = usage
+            changed = True
+        return changed

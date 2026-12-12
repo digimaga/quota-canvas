@@ -34,6 +34,7 @@ from .hooks import HookRunner
 from .lastgood import LastGood
 from .models import ROUTING_ONLY_WINDOWS, Pace, PaceStatus, ProviderUsage, monthly_base_map
 from .notifications import is_auto_refresh_message
+from .platform_support.config_lock import file_lock
 from . import refresh as refresh_mod
 from .refresh import REFRESH_MIN_GAP, request_refresh, wait_for_wakeup
 from .pacing import compute_pace
@@ -381,6 +382,8 @@ class Poller:
         self._next_attempt: Dict[str, datetime] = {}
         self._rate_limited: Dict[str, int] = {}
         self._last_429: Dict[str, ProviderUsage] = {}
+        self._local_backoff: Set[str] = set()
+        self._backoff_caps: Dict[str, Tuple[datetime, datetime]] = {}
         self._failure_since: Dict[str, datetime] = {}
         self._last_failure_attempt: Dict[str, datetime] = {}
         self._auto_refresh_since: Dict[str, datetime] = {}
@@ -450,36 +453,105 @@ class Poller:
             self._next_attempt[pid] = until
             self._rate_limited[pid] = count
 
-    def _save_backoff(self) -> None:
-        """バックオフ状態を rate-limit.json に原子的に書く (読み取り専用では書かない)。
-        書けなくても常駐は止めない (メモリ上の待ちは有効なまま)。"""
+    def _save_backoff(
+        self, pid: str, now: datetime, usage: Optional[ProviderUsage] = None,
+    ) -> Tuple[Optional[datetime], int]:
+        """Merge one provider with the latest file and return its resulting wait."""
+        local = (self._next_attempt.get(pid), self._rate_limited.get(pid, 0))
         if not self.record:
-            return
-        payload = (json.dumps(
-            {pid: {"until": until.isoformat(), "count": self._rate_limited.get(pid, 1)}
-             for pid, until in self._next_attempt.items()},
-            ensure_ascii=False) + "\n").encode("utf-8")
+            self._local_backoff.add(pid)
+            return self._update_backoff(local, now, usage)
+        updated = None
         try:
-            atomic_write(self._backoff_path, lambda handle: handle.write(payload))
+            with file_lock(self._backoff_path):
+                saved = self._read_backoff_file()
+                current = self._backoff_entry(saved.get(pid))
+                previous = current
+                if pid in self._local_backoff or local[0] is None:
+                    if current[0] is None or (local[0] is not None and local[0] > current[0]):
+                        previous = local
+                updated = self._update_backoff(previous, now, usage)
+                until, count = updated
+                if updated != current:
+                    if until is None:
+                        saved.pop(pid, None)
+                    else:
+                        saved[pid] = {"until": until.isoformat(), "count": count}
+                    payload = (json.dumps(saved, ensure_ascii=False) + "\n").encode("utf-8")
+                    atomic_write(self._backoff_path, lambda handle: handle.write(payload))
+            self._local_backoff.discard(pid)
+            return updated
         except OSError as exc:
-            log.warning("rate-limit.json を書けません: %s", exc)
+            log.warning("rate-limit.json を更新できません: %s", exc)
+            self._local_backoff.add(pid)
+            return updated if updated is not None else self._update_backoff(local, now, usage)
+
+    def _read_backoff_file(self) -> Dict[str, Any]:
+        try:
+            saved = json.loads(self._backoff_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return {}
+        return saved if isinstance(saved, dict) else {}
+
+    @staticmethod
+    def _backoff_entry(entry: Any) -> Tuple[Optional[datetime], int]:
+        if isinstance(entry, dict):
+            try:
+                until = _parse_iso(entry.get("until"))
+            except OverflowError:
+                until = None
+            if until is not None:
+                count = entry.get("count")
+                return until, count if isinstance(count, int) and count >= 1 else 1
+        return None, 0
 
     def _backing_off(self, pid: str, now: datetime) -> bool:
+        # Atomic replacement gives a complete snapshot. A request that has
+        # already started in another process cannot be stopped by this check.
         until = self._next_attempt.get(pid)
-        return until is not None and now < until
+        try:
+            saved, count = self._backoff_entry(self._read_backoff_file().get(pid))
+        except OSError as exc:
+            log.warning("rate-limit.json を読めません: %s", exc)
+            return until is not None and now < until
+        # Apply the cap once for this deadline. Re-reading a hand-edited
+        # deadline each poll must not keep postponing the end of the wait.
+        raw, capped = self._backoff_caps.get(pid, (None, None))
+        if saved is not None and saved == raw:
+            saved = capped
+        elif saved is not None and saved > now + BACKOFF_MAX:
+            self._backoff_caps[pid] = saved, now + BACKOFF_MAX
+            saved = now + BACKOFF_MAX
+        else:
+            self._backoff_caps.pop(pid, None)
+        if (pid in self._local_backoff and until is not None
+                and (saved is None or saved < until)):
+            return now < until
+        if saved is None:
+            self._next_attempt.pop(pid, None)
+            self._rate_limited.pop(pid, None)
+            self._last_429.pop(pid, None)
+            return False
+        self._next_attempt[pid], self._rate_limited[pid] = saved, count
+        return now < saved
 
-    def _clear_backoff(self, pid: str) -> None:
-        next_attempt = self._next_attempt.pop(pid, None)
-        rate_limited = self._rate_limited.pop(pid, None)  # or 短絡で残さないよう両方 pop
-        self._last_429.pop(pid, None)
-        if next_attempt is not None or rate_limited is not None:
-            self._save_backoff()  # 解除も保存しないと起き直したとき待ちが復活する
+    def _clear_backoff(self, pid: str, now: datetime) -> None:
+        until, count = self._save_backoff(pid, now)
+        if until is None:
+            self._next_attempt.pop(pid, None)
+            self._rate_limited.pop(pid, None)
+            self._last_429.pop(pid, None)
+        else:
+            self._next_attempt[pid], self._rate_limited[pid] = until, count
 
-    def _start_backoff(self, usage: ProviderUsage, now: datetime) -> None:
-        """429 を受けたら Retry-After (または倍々) で次回取得を延期する。"""
-        pid = usage.provider
-        count = self._rate_limited.get(pid, 0) + 1
-        self._rate_limited[pid] = count
+    @staticmethod
+    def _update_backoff(previous: Tuple[Optional[datetime], int], now: datetime,
+                        usage: Optional[ProviderUsage]) -> Tuple[Optional[datetime], int]:
+        until, count = previous
+        if usage is None:
+            # Clear only a wait that had expired when this request started.
+            return previous if until is not None and until > now else (None, 0)
+        count += 1
         max_seconds = BACKOFF_MAX.total_seconds()
         if usage.retry_after is not None and usage.retry_after > 0:
             delay_seconds = max(BACKOFF_MIN.total_seconds(),
@@ -490,12 +562,18 @@ class Poller:
             while remaining and delay_seconds < max_seconds:
                 delay_seconds = min(delay_seconds * 2, max_seconds)
                 remaining -= 1
-        delay = timedelta(seconds=delay_seconds)
-        self._next_attempt[pid] = now + delay
+        deadline = now + timedelta(seconds=delay_seconds)
+        return max(until, deadline) if until is not None else deadline, count
+
+    def _start_backoff(self, usage: ProviderUsage, now: datetime) -> None:
+        """429 を受けたら Retry-After (または倍々) で次回取得を延期する。"""
+        pid = usage.provider
+        until, count = self._save_backoff(pid, now, usage)
+        assert until is not None
+        self._next_attempt[pid], self._rate_limited[pid] = until, count
         self._last_429[pid] = usage
-        minutes = max(1, round(delay.total_seconds() / 60))
+        minutes = max(1, round((until - now).total_seconds() / 60))
         log.warning("%s: HTTP 429、%d 分後に再取得します", pid, minutes)
-        self._save_backoff()
 
     def _deferred_usage(self, pid: str) -> ProviderUsage:
         """バックオフ中の provider の代役: last_good があれば経過時間に関係なく
@@ -541,6 +619,8 @@ class Poller:
         fetched = providers.fetch_all(now, enabled=fetch_enabled, **account_options)
         by_pid = {u.provider: u for u in fetched}
         result: List[ProviderUsage] = []
+        history_windows = []
+        record_history = False
         for pid in order:
             if pid in deferred:
                 result.append(deferred[pid])
@@ -553,7 +633,7 @@ class Poller:
                 if u.error == "HTTP 429":
                     self._start_backoff(u, now)  # 警告は 1 回だけこちらで出す
                 else:
-                    self._clear_backoff(pid)
+                    self._clear_backoff(pid, now)
                     log.warning("%s: %s", u.provider, u.error)
                 prev = self.last_good.get(u.provider)
                 if prev is not None:
@@ -564,15 +644,19 @@ class Poller:
                                 last_attempt_at=u.last_attempt_at,
                                 auto_refresh_started_at=u.auto_refresh_started_at)
             else:
-                self._clear_backoff(pid)
+                self._clear_backoff(pid, now)
                 self.last_good[u.provider] = u
                 if self.record:
                     self.store.set(u)
+                    self.last_good.update(self.store.data)
+                    record_history = True
                     # 内訳窓 (part_of 付き) は親窓の表示の一部なので履歴は取らない。
                     # 判定専用の窓 (devin:free / opencode:free) もペースの材料ではないので取らない
-                    self.history.record([w for w in u.windows if w.part_of is None
-                                         and w.id not in ROUTING_ONLY_WINDOWS], now)
+                    history_windows.extend(w for w in u.windows if w.part_of is None
+                                           and w.id not in ROUTING_ONLY_WINDOWS)
             result.append(u)
+        if record_history:
+            self.history.record(history_windows, now)
         # Devin / OpenCode の無料枠の利用制限の窓 (devin:free / opencode:free) は
         # API ではなくローカルのファイル由来なので、取得失敗で前回値 (last-good) を
         # 出すときも毎回今のファイルから作り直す (延びた戻る時刻・明けた制限をすぐ反映する)
