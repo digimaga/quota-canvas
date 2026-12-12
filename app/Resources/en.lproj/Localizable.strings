@@ -357,3 +357,6 @@
 "%@ 復旧にも失敗しました: %@" = "%@ Restoration also failed: %@";
 
 "通知候補 %@ を表示できません: %@" = "Cannot display notification candidate %@: %@";
+"更新依頼を受け付けました。確認中…" = "Refresh request accepted. Checking…";
+"状態の更新を確認しました" = "Status update confirmed";
+"更新依頼を受け付けましたが、更新は未確認です" = "Refresh request accepted, but the update is unconfirmed";

@@ -57,10 +57,20 @@ struct RegressionTests {
         guard condition() else { fatalError("Failed: \(message)") }
     }
 
+    static func testRefreshConfirmation() {
+        let museNow = Date(timeIntervalSince1970: 1_800_000_000)
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: nil, now: museNow) == .waiting, "refresh waits without a timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow, now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh does not accept an equal timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow.addingTimeInterval(1), now: museNow.addingTimeInterval(2)) == .current, "refresh confirms a newer timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: nil, now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh times out without a timestamp")
+        check(RefreshConfirmation.state(requestedAt: museNow, updatedAt: museNow.addingTimeInterval(20), now: museNow.addingTimeInterval(6)) == .unconfirmed, "refresh rejects a future timestamp")
+    }
+
     @MainActor static func main() async throws {
         check(FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"),
               "the Python executable required by the regression fixtures is available")
         let museNow = Date(timeIntervalSince1970: 1_800_000_000)
+        testRefreshConfirmation()
         for status in [400, 404, 409, 410, 422, 499] {
             check(MuseUsagePoller.shouldRefreshActionId(status: status, lastFailedRefresh: nil, now: museNow), "muse refreshes action id on \(status)")
         }

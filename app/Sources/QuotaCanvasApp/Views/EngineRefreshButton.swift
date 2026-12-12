@@ -3,13 +3,22 @@ import SwiftUI
 /// 「今すぐ画面に反映」ボタン（ポップオーバー・設定ウィンドウ共用）。
 /// `quota-canvas refresh --json` を実行してエンジンの常駐ループに再描画を依頼する。
 /// 押下中は ProgressView を出し、二重押しを防ぐ。
-/// 成功したら直後 + 3 秒後 + 6 秒後の 3 回 reload() を呼び、status.json の表示を追従させる。
+enum RefreshConfirmation {
+    enum State { case waiting, current, unconfirmed }
+
+    static func state(requestedAt: Date, updatedAt: Date?, now: Date) -> State {
+        if let updatedAt, updatedAt > requestedAt, updatedAt <= now { return .current }
+        return now.timeIntervalSince(requestedAt) >= 6 ? .unconfirmed : .waiting
+    }
+}
+
 struct EngineRefreshButton: View {
     /// status.json などの再読み込み（例: StatusStore.refresh）
     var reload: () async -> Void = {}
 
     @ViewState private var busy = false
     @ViewState private var alertMessage: String?
+    @ViewState private var confirmation: RefreshConfirmation.State?
 
     var body: some View {
         Button {
@@ -20,6 +29,9 @@ struct EngineRefreshButton: View {
                 if busy {
                     ProgressView()
                         .controlSize(.small)
+                }
+                if let confirmation {
+                    Text(confirmationText(confirmation)).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -38,17 +50,29 @@ struct EngineRefreshButton: View {
         guard !busy else { return }   // 二重押し防止
         busy = true
         defer { busy = false }
+        confirmation = nil
+        let requestedAt = Date()
         do {
             try await EngineClient().refresh()
-            await reload()
-            for delay in [3_000_000_000.0, 6_000_000_000.0] {
-                Task {
-                    try? await Task.sleep(nanoseconds: UInt64(delay))
-                    await reload()
-                }
+            confirmation = .waiting
+            while true {
+                await reload()
+                let state = RefreshConfirmation.state(requestedAt: requestedAt,
+                    updatedAt: StatusStore.loadStatusSnapshot()?.updatedAt, now: Date())
+                confirmation = state
+                if state != .waiting { break }
+                try await Task.sleep(nanoseconds: 1_000_000_000)
             }
         } catch {
             alertMessage = error.localizedDescription
+        }
+    }
+
+    private func confirmationText(_ state: RefreshConfirmation.State) -> String {
+        switch state {
+        case .waiting: return String(localized: "更新依頼を受け付けました。確認中…")
+        case .current: return String(localized: "状態の更新を確認しました")
+        case .unconfirmed: return String(localized: "更新依頼を受け付けましたが、更新は未確認です")
         }
     }
 }
