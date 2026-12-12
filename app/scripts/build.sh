@@ -74,7 +74,10 @@ if "$engine"; then
     cp "$REPO/pyproject.toml" "$BUILD_SRC/"
     cp -R "$REPO/src" "$BUILD_SRC/src"
     find "$BUILD_SRC/src" -type d \( -name __pycache__ -o -name '*.egg-info' \) -prune -exec rm -rf {} +
-    "$PYTHON" -I -m pip install --no-cache-dir --no-compile "$BUILD_SRC"
+    "$PYTHON" -I -m pip install --no-cache-dir --no-compile --only-binary=:all: --require-hashes -r "$REPO/requirements/app-lock.txt"
+    "$PYTHON" -I -m pip install --no-cache-dir --no-compile --no-deps "$BUILD_SRC"
+    "$PYTHON" -I "$ROOT/scripts/check-engine-deps.py" "$BUILD_SRC/pyproject.toml" "$REPO/requirements/app-lock.txt"
+    "$PYTHON" -I -m pip check
     rm -rf "$BUILD_SRC"
     trap - EXIT
     rm -f "$ENGINE/python/lib/python3.13/site-packages/turzx-"*.dist-info/direct_url.json
