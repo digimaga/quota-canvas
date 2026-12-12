@@ -2449,6 +2449,53 @@ struct RegressionTests {
         do { _ = try AppEngineAgent.runCommand(URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 0.1); fatalError("expected timeout") }
         catch { check(error.localizedDescription.contains("timed out") && Date().timeIntervalSince(commandStart) < 3, "command timeout stops the child") }
 
+        // WU-L2: out-of-order completions must not replace newer results.
+        var requests = ViewRequestTracker()
+        let firstRequest = requests.begin()
+        let secondRequest = requests.begin()
+        check(requests.finish(secondRequest) && requests.isLoading,
+              "latest detection applies but loading continues for older work")
+        check(!requests.finish(firstRequest) && !requests.isLoading,
+              "older detection is discarded and loading ends after all work")
+        let allDetected: Set<String> = ["a", "b"]
+        let savedWindows = ServiceSettingsView.effectiveWindowSelection(saved: ["a", "x"], all: allDetected)
+        check(ServiceSettingsView.windowKeysForSave(selected: savedWindows.union(["b"]), all: allDetected)
+              == ["a", "b", "x"], "editing preserves undetected windows")
+        check(ServiceSettingsView.effectiveWindowSelection(saved: ServiceSettingsView.allWindowKeys(),
+              all: ["a", "b", "c"]) == ["a", "b", "c"], "explicit reset includes future windows")
+
+        let oldFrame = dir.appendingPathComponent("old-frame")
+        let newFrame = dir.appendingPathComponent("new-frame")
+        try Data("old".utf8).write(to: oldFrame)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: oldFrame.path)
+        try Data("new".utf8).write(to: newFrame)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2000)], ofItemAtPath: newFrame.path)
+        let frame = try FramePreviewView.readFrame(oldFrame) {
+            _ = rename(newFrame.path, oldFrame.path)
+        }
+        check(frame.0 == Data("old".utf8) && frame.1.timeIntervalSince1970 == 1000,
+              "frame bytes and date come from the same opened file after replacement")
+
+        enum DeleteTestError: Error { case failed }
+        let deleteCoordinator = MuseCredentialCoordinator()
+        var deleteSteps: [String] = []
+        do {
+            try await deleteCoordinator.deleteCredential(
+                deleteKey: { deleteSteps.append("key"); throw DeleteTestError.failed },
+                clearWebsiteData: { deleteSteps.append("website") },
+                clearUsage: { deleteSteps.append("usage"); throw DeleteTestError.failed })
+            check(false, "partial deletion must report failures")
+        } catch let failure as MuseCredentialCoordinator.DeleteError {
+            check(failure.failures.count == 2 && deleteSteps == ["key", "website", "usage"],
+                  "all deletion stages run and failures are collected")
+        }
+        deleteSteps = []
+        try await deleteCoordinator.deleteCredential(
+            deleteKey: { deleteSteps.append("key") },
+            clearWebsiteData: { deleteSteps.append("website") },
+            clearUsage: { deleteSteps.append("usage") })
+        check(deleteSteps == ["key", "website", "usage"], "partial deletion can be retried")
+
         print("Regression checks: \(checks) passed")
     }
 }
