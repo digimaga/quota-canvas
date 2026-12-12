@@ -18,15 +18,39 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 mkdir -p "$target_dir"
+stage=$(mktemp -d "$target_dir/.quota-install.XXXXXX")
+committed=""
+rollback() {
+  for name in $committed; do
+    target=$target_dir/$name
+    rm -f -- "$target"
+    if [ -f "$stage/$name.backup-path" ]; then
+      backup=$(cat "$stage/$name.backup-path")
+      if ! mv -- "$backup" "$target"; then
+        printf '復元に失敗しました。退避先: %s\n' "$backup" >&2
+      fi
+    fi
+  done
+}
+cleanup() { rm -rf -- "$stage"; }
+trap cleanup EXIT HUP INT TERM
+for name in ds-gate-lease.ts quota-guard.ts; do
+  cp -- "$source_dir/$name" "$stage/$name"
+  cmp -s "$source_dir/$name" "$stage/$name" || { echo 'コピーの検査に失敗しました。' >&2; exit 1; }
+done
 for name in ds-gate-lease.ts quota-guard.ts; do
   target=$target_dir/$name
   if [ -e "$target" ]; then
     backup=$target.bak
     n=0
-    while [ -e "$backup" ]; do n=$((n + 1)); backup=$target.bak.$n; done
-    mv -- "$target" "$backup"
-    printf '既存ファイルを退避しました: %s\n' "$backup"
+    while ! (set -C; : > "$backup") 2>/dev/null; do
+      if [ ! -e "$backup" ]; then echo '退避先を作成できません。' >&2; rollback; exit 1; fi
+      n=$((n + 1)); backup=$target.bak.$n
+    done
+    printf '%s' "$backup" > "$stage/$name.backup-path"
+    if ! mv -- "$target" "$backup"; then rm -f -- "$backup"; rollback; exit 1; fi
   fi
-  cp -- "$source_dir/$name" "$target"
+  committed="$name $committed"
+  if ! mv -- "$stage/$name" "$target"; then rollback; exit 1; fi
   printf 'インストールしました: %s\n' "$target"
 done
