@@ -44,6 +44,11 @@ def _timestamp(now: Any) -> float:
     return now.timestamp() if isinstance(now, datetime) else float(now)
 
 
+def _unexpired_seen_keys(seen: Dict[str, float], now: float) -> Dict[str, float]:
+    return {key: added for key, added in seen.items()
+            if added + LEDGER_TTL.total_seconds() > now}
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -676,8 +681,8 @@ class HookRunner:
     プロセス起動後・無効化後・設定再読込後の最初の有効なスナップショットは
     常に基準値として記録し、その時点に既にあったイベントは実行しない。
     基準値として観測したキーと通常評価に載ったキーは、このプロセス内では
-    一度だけ dispatcher へ渡す (best-effort。行列溢れ・台帳失敗・実行失敗後に
-    同じ run で再評価しない)。
+    台帳の保持期間内は一度だけ dispatcher へ渡す (best-effort。行列溢れ・
+    台帳失敗・実行失敗後も保持期間内は再評価しない)。
     """
 
     def __init__(self, ledger: Optional[HookLedger] = None,
@@ -688,7 +693,7 @@ class HookRunner:
         self._generation = 0
         self._prime_needed = True
         self._prime_job: Optional[HookJob] = None
-        self._seen_keys = set()  # この run で基準値観測または通常評価した digest キー
+        self._seen_keys: Dict[str, float] = {}  # digest キーと初回観測時刻
 
     def invalidate(self) -> None:
         """設定再読込を検知した時点で、未開始の旧世代を即座に無効にする。
@@ -739,6 +744,8 @@ class HookRunner:
                 self._prime_job = None
 
         force_prime = self._prime_needed
+        now_ts = _timestamp(now)
+        self._seen_keys = _unexpired_seen_keys(self._seen_keys, now_ts)
         selected = set(hooks.events).intersection(HOOK_EVENTS)
         settings = {kind: kind in selected for kind in NOTIFICATION_KINDS}
         by_key: Dict[str, PreparedEvent] = {}
@@ -749,18 +756,19 @@ class HookRunner:
             if prepared is None or prepared.key in by_key:
                 continue
             # 基準値記録では、現在あるイベントを台帳へ正確に残すため seen を
-            # 適用しない。通常評価では一度 dispatcher に渡したキーをこの run で
-            # 再度評価しない (queued / dropped / failed を問わず best-effort)。
+            # 適用しない。通常評価では台帳の保持期間内に dispatcher に渡した
+            # キーを再度評価しない (queued / dropped / failed を問わず best-effort)。
             if force_prime or prepared.key not in self._seen_keys:
                 by_key[prepared.key] = prepared
         prepared_events = list(by_key.values())
         if not prepared_events and not force_prime:
             return  # 空の通常評価では台帳を読まない (dispatcher の I/O を毎描画回さない)
         # 基準値として観測したキーも、台帳へ保存できるかどうかに関わらず
-        # この run では既知にする。保存失敗後に消えて再出現した同じイベントを
+        # 台帳の保持期間は既知にする。保存失敗後に消えて再出現した同じイベントを
         # 新規扱いしないためである。force_prime の再試行では台帳へ残す必要が
         # あるので、上の候補集計では seen を適用しないままにしている。
-        self._seen_keys.update(by_key)
+        for key in by_key:
+            self._seen_keys.setdefault(key, now_ts)
         job = self.dispatcher.enqueue_batch(
             ledger=self.ledger, generation=self._generation,
             fingerprint_value=fingerprint_value, argv=list(hooks.argv),
