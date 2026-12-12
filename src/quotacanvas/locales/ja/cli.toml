@@ -109,4 +109,3 @@ image = "画像を保存できません ({path}): {error}"
 watch_error = "Mac のシステムスリープ監視を開始できません: {error}"
 watch = "Mac のシステムスリープ監視を開始できません"
 watch_recovered = "Mac のシステムスリープ監視が復旧しました"
-

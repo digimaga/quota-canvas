@@ -109,4 +109,3 @@ image = "Could not save image ({path}): {error}"
 watch_error = "Could not start Mac system sleep monitoring: {error}"
 watch = "Could not start Mac system sleep monitoring"
 watch_recovered = "Mac system sleep monitoring recovered"
-
