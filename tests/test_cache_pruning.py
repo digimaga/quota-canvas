@@ -204,3 +204,25 @@ def test_run_prunes_only_default_paths_after_next_cycle(tmp_path, monkeypatch):
             cli.main(['--no-screen', *options, 'run'])
         assert cycles == [True, not should_remove]
         assert ('glm@removed' in {e['provider'] for e in detect_cache.read_cache(cache)['services']}) is not should_remove
+
+
+def test_whitespace_and_comment_only_configs_preserve_caches(tmp_path, monkeypatch, caplog):
+    from quotacanvas.cache_pruning import CachePruner
+    from quotacanvas.i18n import translations
+    config = tmp_path / 'config.toml'
+    last = tmp_path / 'last-good.json'
+    cache = tmp_path / 'detect-cache.json'
+    LastGood(last).set(ProviderUsage('glm@removed', 'removed', [], None, NOW))
+    detect_cache.write_cache([{'provider': 'glm@removed', 'detected': True,
+                               'needs_key': True, 'windows': []}], NOW, path=cache)
+    monkeypatch.setattr(detect_cache, 'DETECT_CACHE_PATH', cache)
+    before = last.read_bytes(), cache.read_bytes()
+    for content in ('\n', '   \n', '# comment\n', '  # comment\n\n'):
+        caplog.clear()
+        config.write_text(content)
+        cfg = load_config(config)
+        pruner = CachePruner()
+        pruner.schedule(cfg)
+        assert not pruner.run_if_stable(cfg, last)
+        assert (last.read_bytes(), cache.read_bytes()) == before
+        assert any(message in caplog.text for message in translations('cli.cache_pruning_empty_config'))

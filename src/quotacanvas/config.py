@@ -409,6 +409,7 @@ class Config:
     notifications: Notifications = field(default_factory=Notifications)
     path: Optional[Path] = None  # 読み込んだ（読もうとした）設定ファイル
     _state: Optional[Tuple[int, int, int, int]] = field(default=None, repr=False, compare=False)
+    _empty: bool = field(default=False, repr=False, compare=False)
 
     def is_stale(self) -> bool:
         """設定ファイルが読み込み時から変わっていれば True（run の再読み込み用）。"""
@@ -527,7 +528,7 @@ def load_config(path: Optional[PathLike] = None) -> Config:
 
 def _build(data: Dict[str, Any], path: Path,
            state: Optional[Tuple[int, int, int, int]] = None) -> Config:
-    cfg = Config(path=path, _state=state)
+    cfg = Config(path=path, _state=state, _empty=not data)
     for key in data:
         if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing",
                        "service_status", "hooks", "notifications"):

@@ -93,7 +93,7 @@ class CachePruner:
         self.pending = None
         if state is None or state != cfg._state or cfg.is_stale():
             return False
-        if state[1] == 0:
+        if cfg._empty:
             log.warning('%s', t('cli.cache_pruning_empty_config'))
             return False
         prune_caches(cfg, lastgood_path)
