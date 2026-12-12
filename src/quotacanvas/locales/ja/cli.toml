@@ -2,6 +2,8 @@
 config_error = "設定エラー: {detail}"
 no_usage = "利用枠を取得できませんでした"
 
+cache_pruning_empty_config = "設定ファイルが空のため、キャッシュの整理を見送りました"
+
 [help]
 config = "設定ファイル (既定: {default})"
 only = "window ids to show, e.g. claude:weekly codex:weekly glm:5h (config display.windows より優先)"

@@ -2,6 +2,8 @@
 config_error = "Config error: {detail}"
 no_usage = "Could not fetch usage"
 
+cache_pruning_empty_config = "Cache pruning skipped because the configuration file is empty"
+
 [help]
 config = "config file (default: {default})"
 only = "window ids to show, e.g. claude:weekly codex:weekly glm:5h (overrides config display.windows)"

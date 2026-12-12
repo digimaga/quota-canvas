@@ -32,8 +32,8 @@ from .config import (
 from .atomic import atomic_write, private_mode
 from .history import History, _parse_iso
 from .hooks import HookRunner
-from .lastgood import LastGood, DEFAULT_PATH as LAST_GOOD_PATH
-from .cache_pruning import prune_caches, removed_keys, configured_keys
+from .lastgood import LastGood
+from .cache_pruning import CachePruner, removed_keys, configured_keys
 from .models import ROUTING_ONLY_WINDOWS, Pace, PaceStatus, ProviderUsage, monthly_base_map
 from .notifications import is_auto_refresh_message
 from .platform_support.config_lock import file_lock
@@ -1054,7 +1054,7 @@ def _brand_colors(cfg: Config) -> Dict[str, str]:
 
 # ------------------------------------------------------------ config helpers
 
-def _refresh_config(cfg: Config, lastgood_path=None) -> Tuple[Config, bool, str]:
+def _refresh_config(cfg: Config) -> Tuple[Config, bool, str]:
     """run ループ用: 設定ファイルの更新時刻が変わっていたら読み直す。
     読み直しでエラーが出たら、前の設定のまま警告ログ。戻り値は
     (設定, 読み直したか, 表示言語)。言語が前回と違うときは呼び出し側が
@@ -1067,7 +1067,6 @@ def _refresh_config(cfg: Config, lastgood_path=None) -> Tuple[Config, bool, str]
         log.warning("設定を再読み込みできなかったため、前の設定を使い続けます: %s", exc)
         cfg.mark_checked()
         return cfg, False, current_language()
-    prune_caches(new, lastgood_path or LAST_GOOD_PATH)
     lang = set_language(new.display.language)  # 表示言語も設定に追従させる
     return new, True, lang
 
@@ -2445,7 +2444,6 @@ def main(argv=None) -> int:
 
     history = History(args.history, retention_days=cfg.history.retention_days) \
         if args.history else History(retention_days=cfg.history.retention_days)
-    prune_caches(cfg, history.path.with_name("last-good.json"))
     poller = Poller(history, enabled=cfg.providers.enabled(), local=cfg.providers.local,
                     accounts=cfg.providers.accounts, status_path=STATUS_PATH)
     screen = None if args.no_screen else _open_screen()
@@ -2553,13 +2551,21 @@ def main(argv=None) -> int:
     if threading.current_thread() is threading.main_thread():
         previous_sigterm = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, _sigterm_system_exit)
+    cache_pruner = CachePruner() if args.config is None and args.history is None else None
+    first_cycle = True
     try:
         while True:
             sleep_watch.check()
-            cfg, reloaded, now_lang = _refresh_config(cfg, poller.store.path)
+            state_before_refresh = cfg._state
+            cfg, reloaded, now_lang = _refresh_config(cfg)
+            if cache_pruner is not None:
+                if reloaded or (first_cycle and cfg._state == state_before_refresh):
+                    cache_pruner.schedule(cfg)
+                elif cache_pruner.run_if_stable(cfg, poller.store.path):
+                    for key in removed_keys(poller.last_good, configured_keys(cfg)):
+                        poller.last_good.pop(key, None)
+            first_cycle = False
             if reloaded:
-                for key in removed_keys(poller.last_good, configured_keys(cfg)):
-                    poller.last_good.pop(key, None)
                 hook_runner.invalidate()
                 poller.enabled = cfg.providers.enabled()
                 poller.local = cfg.providers.local
