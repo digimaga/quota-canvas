@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from PIL import Image
 
@@ -1130,8 +1131,10 @@ def test_config_loss_json_requires_acceptance(monkeypatch, capsys, tmp_path):
     assert reply["lost"] == {"unknown_keys": ["display.future_option"], "comment_lines": 1}
     assert target.read_text(encoding="utf-8") == original
     rc, out = _run(monkeypatch, capsys, args + ["--accept-loss"], stdin="{}")
-    assert rc == 0 and json.loads(out)["_backup_path"].endswith("config.toml.bak")
-    assert target.with_suffix(".toml.bak").read_text(encoding="utf-8") == original
+    assert rc == 0
+    backup = Path(json.loads(out)["_backup_path"])
+    assert backup.parent == target.parent and backup.name.startswith("config.toml.bak-")
+    assert backup.read_text(encoding="utf-8") == original
 
 
 def test_config_apply_json_loss_and_backup(monkeypatch, capsys, tmp_path):
@@ -1146,4 +1149,23 @@ def test_config_apply_json_loss_and_backup(monkeypatch, capsys, tmp_path):
     assert target.read_text(encoding="utf-8") == original
     rc, out = _run(monkeypatch, capsys, args + ["--accept-loss"], stdin=payload)
     assert rc == 0 and json.loads(out)["display"]["brightness"] == 50
-    assert target.with_suffix(".toml.bak").read_text(encoding="utf-8") == original
+    backup = Path(json.loads(out)["_backup_path"])
+    assert backup.parent == target.parent and backup.name.startswith("config.toml.bak-")
+    assert backup.read_text(encoding="utf-8") == original
+
+
+def test_config_loss_acceptance_is_bound_to_original_bytes(monkeypatch, capsys, tmp_path):
+    target = tmp_path / 'config.toml'
+    target.write_text('[display]\nfuture = 1\n')
+    args = ['--config', str(target), 'config', '--set-json']
+    rc, out = _run(monkeypatch, capsys, args, stdin='{}')
+    first = json.loads(out)
+    assert rc != 0 and len(first['source_hash']) == 64
+    target.write_text('[display]\nfuture = 1\nother = 2\n')
+    rc, out = _run(monkeypatch, capsys, args + ['--accept-loss=' + first['source_hash']], stdin='{}')
+    second = json.loads(out)
+    assert rc != 0 and second['code'] == 'config_loss'
+    assert second['source_hash'] != first['source_hash']
+    assert second['lost']['unknown_keys'] == ['display.future', 'display.other']
+    rc, out = _run(monkeypatch, capsys, args + ['--accept-loss=' + second['source_hash']], stdin='{}')
+    assert rc == 0

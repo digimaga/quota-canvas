@@ -455,4 +455,4 @@ The Swift checks require macOS and Swift Command Line Tools; they do not build t
 
 MIT ([LICENSE](LICENSE)). TURZX communication uses [phstudy/turing-smart-screen-cli](https://github.com/phstudy/turing-smart-screen-cli) (MIT), pinned to a commit. The quota display was inspired by [nuitsjp/token-dashboard](https://github.com/nuitsjp/token-dashboard) for Windows.
 
-Saving settings warns before discarding unknown keys or comments; accepting saves the original as `config.toml.bak`.
+Saving settings warns before discarding unknown keys or comments; accepting saves the original as `config.toml.bak-YYYYmmdd-HHMMSS` and retains the five newest backups.

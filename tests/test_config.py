@@ -1702,9 +1702,10 @@ def test_config_loss_requires_acceptance_and_preserves_backup(tmp_path):
         save_config(cfg, target)
     assert error.value.lost == {"unknown_keys": ["display.future_option"], "comment_lines": 1}
     assert target.read_text(encoding="utf-8") == original
-    assert not target.with_suffix(".toml.bak").exists()
+    assert not list(target.parent.glob(target.name + ".bak*"))
     save_config(cfg, target, accept_loss=True)
-    backup = target.with_suffix(".toml.bak")
+    backup = cfg._backup_path
+    assert backup.name.startswith("config.toml.bak-")
     assert backup.read_text(encoding="utf-8") == original
     assert backup.stat().st_mode & 0o777 == 0o600
 
@@ -1747,7 +1748,7 @@ def test_config_loss_ignores_unknown_keys_inside_intentionally_deleted_table(tmp
     edited = copy.deepcopy(original)
     del edited["display"]["night"]
     apply_config_changes(original, edited, target)
-    assert not target.with_suffix(".toml.bak").exists()
+    assert not list(target.parent.glob(target.name + ".bak*"))
 
 
 def test_config_loss_free_repeated_save_has_no_backup(tmp_path):
@@ -1755,7 +1756,7 @@ def test_config_loss_free_repeated_save_has_no_backup(tmp_path):
     cfg = load_config(tmp_path / "missing.toml")
     save_config(cfg, target)
     save_config(cfg, target)
-    assert not target.with_suffix(".toml.bak").exists()
+    assert not list(target.parent.glob(target.name + ".bak*"))
 
 
 def test_config_loss_comment_scanner_ignores_multiline_string_hashes():
@@ -1789,7 +1790,7 @@ def test_config_fsync_order_for_primary_and_backup(tmp_path, monkeypatch):
     monkeypatch.setattr(config.os, "fsync", record_fsync)
     monkeypatch.setattr(config.os, "replace", record_replace)
     save_config(cfg, target, accept_loss=True)
-    assert events == ["file", "replace:config.toml.bak", "directory",
+    assert events == ["file", "replace:" + cfg._backup_path.name, "directory",
                       "file", "replace:config.toml", "directory"]
 
 
@@ -1838,4 +1839,58 @@ def test_config_backup_fsync_failure_preserves_original(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="backup fsync failure"):
         save_config(cfg, target, accept_loss=True)
     assert target.read_text(encoding="utf-8") == original
-    assert not target.with_suffix(".toml.bak").exists()
+    assert not list(target.parent.glob(target.name + ".bak*"))
+
+
+def test_multiline_closing_quotes_preserve_following_comment():
+    from quotacanvas.config_loss import detect_config_loss
+    for quote in ('"', "'"):
+        for extra in (1, 2):
+            value = quote * 3 + 'a' + quote * (3 + extra)
+            assert detect_config_loss('value = ' + value + ' # outside\n',
+                                      'value = ' + value + '\n')["comment_lines"] == 1
+
+
+def test_loss_comparison_reads_original_only_once(tmp_path, monkeypatch):
+    from quotacanvas.config import ConfigLossError
+    target = tmp_path / 'config.toml'
+    target.write_text('# custom\n[display]\nbrightness = 42\n')
+    cfg = load_config(target)
+    real_open = Path.open
+    reads = []
+    def record_open(path, *args, **kwargs):
+        if path == target:
+            reads.append(path)
+        return real_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', record_open)
+    with pytest.raises(ConfigLossError):
+        save_config(cfg, target)
+    assert len(reads) == 1
+
+
+def test_config_timestamped_backups_keep_five_and_preserve_other_files(tmp_path, monkeypatch):
+    from datetime import datetime
+    from quotacanvas import config
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 1, 1, 12, 0, 0)
+    monkeypatch.setattr(config, "datetime", FixedTime)
+    target = tmp_path / 'config.toml'
+    legacy = tmp_path / 'config.toml.bak'
+    other = tmp_path / 'config.toml.bak-not-a-timestamp'
+    legacy.write_text('legacy')
+    other.write_text('other')
+    originals = []
+    for index in range(7):
+        original = f'# custom {index}\n[display]\nbrightness = 42\n'
+        originals.append(original)
+        target.write_text(original)
+        cfg = load_config(target)
+        save_config(cfg, target, accept_loss=True)
+        assert cfg._backup_path.read_text() == original
+    backups = list(tmp_path.glob('config.toml.bak-20*'))
+    assert len(backups) == 5
+    assert {p.read_text() for p in backups} == set(originals[-5:])
+    assert legacy.read_text() == 'legacy'
+    assert other.read_text() == 'other'

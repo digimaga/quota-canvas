@@ -34,6 +34,9 @@ def _comments(text: str) -> Counter:
             elif char == "\\" and quote in ('"', '"""'):
                 escaped = True
             elif text.startswith(quote, i):
+                if len(quote) == 3:
+                    while i + 3 < len(text) and text[i + 3] == char:
+                        i += 1
                 i += len(quote) - 1
                 quote = None
         elif char in "\"'":

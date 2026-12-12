@@ -537,9 +537,14 @@ output is the envelope so callers can judge freshness:
   by the later save. `--set-json` remains a whole-config replacement. Manual writers that
   do not use this lock are not serialized. Unknown TOML keys retain their existing
   warning/ignore behavior. If a save would discard unknown keys or comments, it returns
-  `{"error": "...", "code": "config_loss", "lost": {"unknown_keys": [...], "comment_lines": N}}`
-  without writing. Retry either command with `--accept-loss` to atomically save the original
-  as `config.toml.bak` first. The successful JSON includes `_backup_path` with `~` for home.
+  `{"error": "...", "code": "config_loss", "lost": {"unknown_keys": [...], "comment_lines": N}, "source_hash": "..."}`
+  without writing. The response also contains `source_hash`, the SHA-256 of the original
+  file bytes. Retry with `--accept-loss=<source_hash>` to accept only that exact version;
+  a changed file returns a new `config_loss` response. The legacy `--accept-loss` without
+  a value still accepts the current file. An accepted save atomically saves the original
+  as `config.toml.bak-YYYYmmdd-HHMMSS`, adding a sequence number on collisions.
+  The five newest matching backups are retained; existing `config.toml.bak` files are untouched.
+  The successful JSON includes `_backup_path` with `~` for home.
 - `quota-canvas notifications-plan` — reads `{previous, current, now, notified}` JSON on
   stdin; `previous` is null or the prior status object, `current` is the current status,
   `now` is a Unix timestamp in seconds (or an ISO 8601 timestamp), and `notified` is an

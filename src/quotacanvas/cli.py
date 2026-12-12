@@ -1353,7 +1353,7 @@ def _cmd_config_apply_json(args) -> int:
 
 
 def _fail_config_loss(exc: ConfigLossError) -> int:
-    _print_json({"error": str(exc), "code": "config_loss", "lost": exc.lost})
+    _print_json({"error": str(exc), "code": "config_loss", "lost": exc.lost, "source_hash": exc.source_hash})
     return 1
 
 
@@ -2303,7 +2303,7 @@ def main(argv=None) -> int:
                               help="read a full config object as JSON from stdin and save it")
     config_flags.add_argument("--apply-json", action="store_true", dest="apply_json",
                               help="merge original/edited JSON into the latest config")
-    p_config.add_argument("--accept-loss", action="store_true", help="accept discarded config data and save a backup")
+    p_config.add_argument("--accept-loss", nargs="?", const=True, default=False, help="accept discarded config data and save a backup; optionally bind to source hash")
     _add_config_arg(p_config)
     p_notifications = sub.add_parser("notifications-plan", help="read notification snapshot JSON from stdin")
     _add_config_arg(p_notifications)

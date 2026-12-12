@@ -58,14 +58,14 @@ struct RegressionTests {
     }
 
     @MainActor static func testConfigLossRetry() async throws {
-        let loss = ConfigLoss(unknown_keys: ["display.future"], comment_lines: 1)
-        var lossAttempts: [Bool] = []
+        let loss = ConfigLoss(unknown_keys: ["display.future"], comment_lines: 1, source_hash: "test-hash")
+        var lossAttempts: [String?] = []
         let lossResult = try await retryConfigLoss(confirm: { _ in true }) { accepted in
             lossAttempts.append(accepted)
-            if !accepted { throw EngineError(message: "loss", lost: loss) }
+            if accepted == nil { throw EngineError(message: "loss", lost: loss) }
             return 7
         }
-        check(lossResult == 7 && lossAttempts == [false, true], "config loss retries only after acceptance")
+        check(lossResult == 7 && lossAttempts == [nil, "test-hash"], "config loss retries only after acceptance")
         lossAttempts = []
         do {
             _ = try await retryConfigLoss(confirm: { _ in false }) { accepted -> Int in
@@ -73,7 +73,7 @@ struct RegressionTests {
                 throw EngineError(message: "loss", lost: loss)
             }
             check(false, "config loss cancellation must fail")
-        } catch { check(lossAttempts == [false], "config loss cancellation does not retry") }
+        } catch { check(lossAttempts == [nil], "config loss cancellation does not retry") }
         var reloaded = false
         let cancelled = await ServiceSettingsView.saveAndResync(
             save: { throw ConfigSaveCancelled() },

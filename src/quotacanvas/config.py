@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -106,8 +107,9 @@ class ConfigError(Exception):
 
 
 class ConfigLossError(ConfigError):
-    def __init__(self, lost: dict) -> None:
+    def __init__(self, lost: dict, source_hash: str) -> None:
         self.lost = lost
+        self.source_hash = source_hash
         super().__init__(t("config.loss", keys=", ".join(lost["unknown_keys"]),
                                     count=lost["comment_lines"]))
 
@@ -407,6 +409,7 @@ class Config:
     notifications: Notifications = field(default_factory=Notifications)
     path: Optional[Path] = None  # 読み込んだ（読もうとした）設定ファイル
     _state: Optional[Tuple[int, int, int, int]] = field(default=None, repr=False, compare=False)
+    _empty: bool = field(default=False, repr=False, compare=False)
 
     def is_stale(self) -> bool:
         """設定ファイルが読み込み時から変わっていれば True（run の再読み込み用）。"""
@@ -525,7 +528,7 @@ def load_config(path: Optional[PathLike] = None) -> Config:
 
 def _build(data: Dict[str, Any], path: Path,
            state: Optional[Tuple[int, int, int, int]] = None) -> Config:
-    cfg = Config(path=path, _state=state)
+    cfg = Config(path=path, _state=state, _empty=not data)
     for key in data:
         if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing",
                        "service_status", "hooks", "notifications"):
@@ -1715,7 +1718,41 @@ def _sync_config_directory(directory: Path) -> None:
         log.warning("Config directory sync unavailable (errno=%s)", exc.errno)
 
 
-def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accept_loss: bool = False, removed: Optional[List[str]] = None) -> Path:
+def _backup_config(target: Path, original: bytes) -> Path:
+    """Keep the five newest timestamped backups, leaving other files untouched."""
+    prefix = target.name + ".bak-"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    existing = re.compile(re.escape(prefix + stamp) + r"(?:-(\d+))?\Z")
+    sequences = [int(match.group(1) or 0) for path in target.parent.iterdir()
+                 if (match := existing.fullmatch(path.name))]
+    sequence = max(sequences) + 1 if sequences else 0
+    while True:
+        suffix = f"-{sequence}" if sequence else ""
+        backup = target.with_name(prefix + stamp + suffix)
+        try:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, private_mode(target))
+            os.close(fd)
+            break
+        except FileExistsError:
+            sequence += 1
+    try:
+        atomic_write(backup, lambda handle: handle.write(original), mode=private_mode(target))
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
+    pattern = re.compile(re.escape(prefix) + r"(\d{8}-\d{6})(?:-(\d+))?\Z")
+    backups = []
+    for path in target.parent.iterdir():
+        match = pattern.fullmatch(path.name)
+        if match and path.is_file() and not path.is_symlink():
+            backups.append((match.group(1), int(match.group(2) or 0), path))
+    for _, _, path in sorted(backups, reverse=True)[5:]:
+        path.unlink()
+    _sync_config_directory(target.parent)
+    return backup
+
+
+def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accept_loss: Union[bool, str] = False, removed: Optional[List[str]] = None) -> Path:
     """format_toml の内容を設定ファイルに原子的に書き込む（一時ファイル → rename）。
 
     書き込んだパスを返す。
@@ -1726,17 +1763,24 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accep
     except FileNotFoundError:
         original = None
     if original is not None:
-        baseline = load_config(target)
-        lost = detect_config_loss(original.decode("utf-8"), format_toml(baseline))
+        try:
+            text = original.decode("utf-8")
+            data = tomllib.loads(text)
+        except UnicodeDecodeError:
+            raise ConfigError(t("config.not_utf8", path=target), path=target) from None
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(t("config.syntax_error", path=target,
+                                detail=_syntax_location(exc, text)), path=target) from None
+        baseline = _build(data, target)
+        lost = detect_config_loss(text, format_toml(baseline))
         lost["unknown_keys"] = [key for key in lost["unknown_keys"]
                                 if not any(key == item or key.startswith(item + ".") or
                                            key.startswith(item + "[") for item in (removed or []))]
         if lost["unknown_keys"] or lost["comment_lines"]:
-            if not accept_loss:
-                raise ConfigLossError(lost)
-            backup = target.with_name(target.name + ".bak")
-            atomic_write(backup, lambda handle: handle.write(original), mode=private_mode(target))
-            _sync_config_directory(backup.parent)
+            source_hash = hashlib.sha256(original).hexdigest()
+            if accept_loss is not True and accept_loss != source_hash:
+                raise ConfigLossError(lost, source_hash)
+            backup = _backup_config(target, original)
             cfg._backup_path = backup
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
@@ -1757,7 +1801,7 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accep
     return target
 
 
-def save_config(cfg: Config, path: Optional[PathLike] = None, *, accept_loss: bool = False) -> Path:
+def save_config(cfg: Config, path: Optional[PathLike] = None, *, accept_loss: Union[bool, str] = False) -> Path:
     """Serialize complete replacements with other cooperating config writers."""
     target = Path(path).expanduser() if path is not None else DEFAULT_PATH
     with config_lock(target):
@@ -1786,7 +1830,7 @@ def merge_config_changes(original: dict, edited: dict, latest: dict) -> dict:
     return result
 
 
-def apply_config_changes(original: dict, edited: dict, path: Optional[PathLike] = None, *, accept_loss: bool = False) -> Config:
+def apply_config_changes(original: dict, edited: dict, path: Optional[PathLike] = None, *, accept_loss: Union[bool, str] = False) -> Config:
     target = Path(path).expanduser() if path is not None else DEFAULT_PATH
     with config_lock(target):
         latest = config_to_dict(load_config(target))
