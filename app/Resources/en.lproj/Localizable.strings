@@ -342,4 +342,5 @@
 
 "設定の保存結果を確認できません。表示中の値は未確認です。" = "The save result could not be confirmed. The displayed values are unconfirmed.";
 "設定を再確認" = "Check settings again";
+"設定を再確認できませんでした。" = "Could not check the settings again.";
 "停止状態が変更されたため、最新の設定を表示しました。もう一度操作してください。" = "The pause state changed. The latest setting is displayed; please try again.";

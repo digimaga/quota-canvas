@@ -753,41 +753,56 @@ struct LayoutSettingsView: View {
 
     // MARK: load / commit
 
+    @MainActor
+    static func loadWithRestoration(
+        fetch: () async throws -> ConfigDocument,
+        restore: (ConfigDocument) -> Void,
+        detect: () async -> Void
+    ) async throws {
+        let fetched = try await fetch()
+        restore(fetched)
+        await detect()
+    }
+
     private func load() async {
         loading = true
         defer { loading = false }
 
         let snapshot = StatusStore.loadStatusSnapshot()
         do {
-            let fetched = try await client.getConfig()
-            doc = fetched
-            synced = fetched
-            loadFailed = false
-            applyControlState(Self.controlState(confirmed: fetched, status: snapshot?.layout ?? []))
+            try await Self.loadWithRestoration(
+                fetch: { try await client.getConfig() },
+                restore: { fetched in
+                    doc = fetched
+                    synced = fetched
+                    loadFailed = false
+                    applyControlState(Self.controlState(confirmed: fetched, status: snapshot?.layout ?? []))
+                },
+                detect: {
+                    do {
+                        // 常駐エンジンの detect-cache.json で即表示する (無ければエンジン側で全取得)。
+                        let detected = try await client.detectCached().services
+                        windows = detected.flatMap { service in
+                            service.windowList.map { window in
+                                WindowChoice(id: "\(service.provider):\(window.key)",
+                                             label: "\(service.displayName) \(window.displayLabel)")
+                            }
+                        }
+                        // Balance-only providers have no window to offer as a main slot.
+                        for balance in snapshot?.balances ?? [] {
+                            if !windows.contains(where: { $0.id == balance.provider || $0.id.hasPrefix(balance.provider + ":") }) {
+                                windows.append(WindowChoice(id: balance.provider, label: balance.name))
+                            }
+                        }
+                    } catch {
+                        windows = []
+                        alertMessage = String(localized: "窓の一覧を取得できません: \(error.localizedDescription)")
+                    }
+                })
         } catch {
             loadFailed = true
             alertMessage = error.localizedDescription
             return
-        }
-
-        do {
-            // 常駐エンジンの detect-cache.json で即表示する (無ければエンジン側で全取得)。
-            let detected = try await client.detectCached().services
-            windows = detected.flatMap { service in
-                service.windowList.map { window in
-                    WindowChoice(id: "\(service.provider):\(window.key)",
-                                 label: "\(service.displayName) \(window.displayLabel)")
-                }
-            }
-            // Balance-only providers have no window to offer as a main slot.
-            for balance in snapshot?.balances ?? [] {
-                if !windows.contains(where: { $0.id == balance.provider || $0.id.hasPrefix(balance.provider + ":") }) {
-                    windows.append(WindowChoice(id: balance.provider, label: balance.name))
-                }
-            }
-        } catch {
-            windows = []
-            alertMessage = String(localized: "窓の一覧を取得できません: \(error.localizedDescription)")
         }
         // ローカル LLM サーバー ([providers.local.<名前>]) も主枠に選べる
         // (config --json の providers.local から。表示名は label、無ければ名前)。
