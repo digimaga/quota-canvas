@@ -326,7 +326,7 @@ def worker_limits(agent, worker, options, agents):
 
 
 def valid_worker(worker):
-    return (isinstance(worker, str) and worker != "off" and not worker.startswith("-") and
+    return (isinstance(worker, str) and worker not in ("off", ".", "..") and not worker.startswith("-") and
             re.fullmatch(r"[A-Za-z0-9._-]{1,40}", worker) is not None)
 
 
@@ -362,7 +362,53 @@ def read_regular_text(path, limit=1024 * 1024):
         os.close(fd)
 
 
+def check_json_verdict(worker):
+    """Use the launch check command, retaining quota-gate's full-mode fallback path."""
+    try:
+        command = check_command()
+        if not command:
+            return None
+        env = child_environment()
+        if Path(command[0]).name == "quota-gate" and command[1:] == ["check"]:
+            gate_path = command[0] if os.path.dirname(command[0]) else find_executable(command[0])
+            if not gate_path or not os.access(gate_path, os.X_OK):
+                return None
+            executable = HOME / "dev/quota-canvas/.venv/bin/quota-canvas"
+            if not executable.is_file() or not os.access(str(executable), os.X_OK):
+                return None
+            command = [str(executable), "routing", "check"]
+            env.setdefault("QUOTA_STATUS_FALLBACK", str(HOME / "Library/Application Support/quota-canvas/remote/status.json"))
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            process = subprocess.Popen(command + [worker, "--json"], stdin=subprocess.DEVNULL,
+                                       stdout=out, stderr=err, start_new_session=True, env=env)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+                return None
+            if process.returncode not in (0, 3) or os.fstat(out.fileno()).st_size > 65536:
+                return None
+            data = json.loads(bounded_text(out))
+        if (not isinstance(data, dict) or data.get("name") != worker or
+                data.get("verdict") not in ("stop", "reserve", "go", "boost", "unknown") or
+                not isinstance(data.get("stale"), bool) or
+                (process.returncode == 3) != (data["verdict"] == "stop")):
+            return None
+        return {"worker": worker, "verdict": data["verdict"], "reason": data.get("reason", ""),
+                "remaining": data.get("remaining"), "resets_at": data.get("resets_at"),
+                "stale": data["stale"], "source": "check"}
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
 def read_verdict(worker):
+    checked = check_json_verdict(worker)
+    if checked is not None:
+        return checked
     result = {"worker": worker, "verdict": "unknown", "reason": "status.json が無い",
               "remaining": None, "resets_at": None, "stale": True, "source": "none"}
     root = HOME / "Library/Application Support/quota-canvas"
@@ -501,7 +547,7 @@ def opendesign_key(options, env, launch):
         return "off(command-failed)"
     worker = settings.get("worker")
     command = settings.get("command")
-    if (not valid_worker(worker) or worker in (".", "..") or
+    if (not valid_worker(worker) or
             not isinstance(command, list) or not command or not command[0] or
             any(not isinstance(arg, str) for arg in command)):
         return "off(command-failed)"
@@ -722,7 +768,7 @@ def main(argv):
         if not isinstance(options, dict):
             raise ValueError("agent の設定は JSON オブジェクトにしてください")
         worker = options.get("worker", DEFAULT_WORKERS.get(agent))
-        if worker is not None and (not valid_worker(worker) or worker in (".", "..")):
+        if worker is not None and not valid_worker(worker):
             raise ValueError("worker は英数字・記号 . _ - の 1〜40 文字（先頭の -、off、.、.. を除く）にしてください")
         off = options.get("off", False)
         if not isinstance(off, bool):
