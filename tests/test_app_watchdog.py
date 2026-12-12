@@ -211,3 +211,69 @@ def test_ps_failure_counts_as_alive(tmp_path, monkeypatch, calls):
     monkeypatch.setattr(app_watchdog.subprocess, "run", fake_run)
     app_watchdog.check()
     assert _open_calls(calls) == []
+
+
+def test_quit_wins_when_state_lock_is_held(tmp_path, monkeypatch, calls):
+    import threading
+    from contextlib import contextmanager
+    from quotacanvas.platform_support.config_lock import config_lock
+
+    bundle = tmp_path / "QuotaCanvas.app"
+    bundle.mkdir()
+    _write_state(tmp_path, bundle_path=str(bundle))
+    monkeypatch.setattr(os, "kill", _dead_kill)
+    started = threading.Event()
+    @contextmanager
+    def observed_lock(path):
+        started.set()
+        with config_lock(path):
+            yield
+    monkeypatch.setattr(app_watchdog, "config_lock", observed_lock)
+    with config_lock(app_watchdog.APP_STATE_PATH):
+        worker = threading.Thread(target=app_watchdog.check)
+        worker.start()
+        assert started.wait(2)
+        _write_state(tmp_path, bundle_path=str(bundle), user_quit=True)
+    worker.join(5)
+    assert not worker.is_alive()
+    assert _open_calls(calls) == []
+
+
+def test_two_watchdogs_share_reservation(tmp_path, monkeypatch):
+    import multiprocessing
+    from contextlib import contextmanager
+    from quotacanvas.platform_support.config_lock import config_lock
+
+    bundle = tmp_path / "QuotaCanvas.app"
+    bundle.mkdir()
+    _write_state(tmp_path, bundle_path=str(bundle))
+    monkeypatch.setattr(os, "kill", _dead_kill)
+    context = multiprocessing.get_context("fork")
+    ready = context.Queue()
+    opened = context.Queue()
+    def fake_run(args, **kwargs):
+        if args[0] == "open":
+            opened.put(args)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(app_watchdog.subprocess, "run", fake_run)
+    @contextmanager
+    def observed_lock(path):
+        ready.put(True)
+        with config_lock(path):
+            yield
+    monkeypatch.setattr(app_watchdog, "config_lock", observed_lock)
+    def run():
+        app_watchdog.check()
+    with config_lock(app_watchdog.APP_STATE_PATH):
+        workers = [context.Process(target=run) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for _ in workers:
+            assert ready.get(timeout=5)
+    for worker in workers:
+        worker.join(5)
+        assert worker.exitcode == 0
+    assert opened.get(timeout=2) == ["open", "-g", str(bundle)]
+    import queue
+    with pytest.raises(queue.Empty):
+        opened.get(timeout=0.2)

@@ -1,5 +1,7 @@
 import Foundation
 import AppKit
+import Darwin
+import os.log
 
 /// 常駐エンジン（Python の watchdog）がアプリの予期しない終了を検知して
 /// 起動し直すための生存状態ファイル。`AppPaths.supportDir/app-state.json` に書く。
@@ -23,15 +25,28 @@ enum AppStateFile {
     /// supportDir が無ければ作り、app-state.json を原子的に書く。
     /// .app バンドルから起動したときだけ書く（swift run などでは何もしない。
     /// NotificationsGate.available と同じ判定）。失敗してもアプリを止めないため
-    /// 全て try? で握りつぶす。
+    /// 失敗はログに記録する。
     static func write(userQuit: Bool, launchedAt: Date,
                       bundleURL: URL = Bundle.main.bundleURL,
                       directory: URL = AppPaths.supportDir,
-                      pid: Int32 = ProcessInfo.processInfo.processIdentifier) {
+                      pid: Int32 = ProcessInfo.processInfo.processIdentifier,
+                      report: (String) -> Void = { message in
+                          os_log("Failed to write app state: %{public}@", log: .default, type: .error, message)
+                      }) {
         guard bundleURL.pathExtension == "app" else { return }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let data = encode(bundlePath: bundleURL.path, pid: pid, launchedAt: launchedAt, userQuit: userQuit)
-        try? data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let lockPath = directory.appendingPathComponent("." + fileName + ".lock").path
+            let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(fd) }
+            guard flock(fd, LOCK_EX) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { flock(fd, LOCK_UN) }
+            let data = encode(bundlePath: bundleURL.path, pid: pid, launchedAt: launchedAt, userQuit: userQuit)
+            try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
+        } catch {
+            report(error.localizedDescription)
+        }
     }
 }
 

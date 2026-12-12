@@ -2393,6 +2393,62 @@ struct RegressionTests {
         DisplaySettingsView.applyAppleLanguages("en", defaults: isolatedDefaults)
         check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == ["en"], "reloaded confirmed language replaces previous value")
 
+        let blockedStateDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("block".utf8).write(to: blockedStateDir)
+        defer { try? FileManager.default.removeItem(at: blockedStateDir) }
+        var stateWriteError: String?
+        AppStateFile.write(userQuit: true, launchedAt: Date(), bundleURL: URL(fileURLWithPath: "/example/Test.app"),
+                           directory: blockedStateDir, report: { stateWriteError = $0 })
+        check(stateWriteError != nil, "state write failures are reported")
+
+        // Agent switching is exercised with isolated files and a fake launchctl.
+        let agentTestDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: agentTestDir) }
+        try FileManager.default.createDirectory(at: agentTestDir, withIntermediateDirectories: true)
+        let oldAgent = "com.digimaga.quota-canvas.app"
+        let newAgent = "com.digimaga.quota-canvas.app-headless"
+        let oldPath = agentTestDir.appendingPathComponent(oldAgent + ".plist")
+        let oldData = Data("old definition".utf8)
+        try oldData.write(to: oldPath)
+        var runningAgents: Set<String> = [oldAgent]
+        var failNewBootstrap = true
+        var failOldBootstrap = false
+        let fakeAgent = AppEngineAgent(agentsDir: agentTestDir, logDir: agentTestDir, runner: { args in
+            let name = args.last!.components(separatedBy: "/").last!.replacingOccurrences(of: ".plist", with: "")
+            switch args[0] {
+            case "print": return (runningAgents.contains(name) ? 0 : 1, "")
+            case "bootout": runningAgents.remove(name); return (0, "")
+            case "bootstrap":
+                if (name == newAgent && failNewBootstrap) || (name == oldAgent && failOldBootstrap) { return (1, "bootstrap rejected") }
+                runningAgents.insert(name); return (0, "")
+            default: fatalError("unexpected command")
+            }
+        })
+        do { try fakeAgent.install(screen: false, bundle: "/example/engine"); fatalError("expected failure") }
+        catch { check(error.localizedDescription.contains("bootstrap rejected"), "bootstrap failure is reported") }
+        check(runningAgents == [oldAgent], "old agent is restored without a duplicate")
+        let restoredData = try Data(contentsOf: oldPath)
+        check(restoredData == oldData, "old definition is restored")
+        failOldBootstrap = true
+        do { try fakeAgent.install(screen: false, bundle: "/example/engine"); fatalError("expected failure") }
+        catch { check(error.localizedDescription.contains("restoration failed"), "restoration failure is reported") }
+        runningAgents = [oldAgent]
+        failNewBootstrap = false
+        let writeFailureAgent = AppEngineAgent(agentsDir: agentTestDir, logDir: agentTestDir, runner: { args in
+            let name = args.last!.components(separatedBy: "/").last!.replacingOccurrences(of: ".plist", with: "")
+            switch args[0] {
+            case "print": return (runningAgents.contains(name) ? 0 : 1, "")
+            case "bootout": runningAgents.remove(name); return (0, "")
+            case "bootstrap": runningAgents.insert(name); return (0, "")
+            default: fatalError("unexpected command")
+            }
+        }, writer: { _, _ in throw CocoaError(.fileWriteNoPermission) })
+        do { try writeFailureAgent.install(screen: false, bundle: "/example/engine"); fatalError("expected failure") }
+        catch { check(runningAgents == [oldAgent], "write failure restores the old agent") }
+        let commandStart = Date()
+        do { _ = try AppEngineAgent.runCommand(URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 0.1); fatalError("expected timeout") }
+        catch { check(error.localizedDescription.contains("timed out") && Date().timeIntervalSince(commandStart) < 3, "command timeout stops the child") }
+
         print("Regression checks: \(checks) passed")
     }
 }

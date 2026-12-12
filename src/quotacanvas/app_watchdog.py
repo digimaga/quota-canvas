@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from .status import DATA_DIR
+from .platform_support.config_lock import config_lock
 
 log = logging.getLogger("quotacanvas")
 
@@ -53,7 +54,7 @@ def _app_process_alive(pid: int) -> bool:
         return False
     try:
         proc = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True, timeout=2)
     except (OSError, subprocess.SubprocessError):
         return True  # pid は在る。名前を確かめられないときは生きているとみなす
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -84,6 +85,11 @@ def check() -> None:
 
 
 def _check() -> None:
+    with config_lock(APP_STATE_PATH):
+        _check_locked()
+
+
+def _check_locked() -> None:
     global _last_attempt_at
     try:
         state = json.loads(APP_STATE_PATH.read_text(encoding="utf-8"))
@@ -115,7 +121,7 @@ def _check() -> None:
         pass  # 書けなくても _last_attempt_at があるので起動し直しは続けられる
     try:
         proc = subprocess.run(["open", "-g", bundle_path],
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=2)
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("メニューバーアプリの起動し直しに失敗しました: %s", exc)
         return
