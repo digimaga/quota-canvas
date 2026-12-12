@@ -793,9 +793,20 @@ struct RoutingSettingsView: View {
     /// よく、保存が成功すれば表示どおりになる）。
     /// ワーカー行（rows・savedWorkers）は編集中の下書きと保存済みの
     /// 基準値なので読み直さない（「元に戻す」が効くよう baseline を壊さない）。
+    static func routingReloadError(_ error: Error, explicit: Bool) -> String? {
+        guard explicit else { return nil }
+        return String(localized: "設定を再確認できませんでした。") + " " + error.localizedDescription
+    }
+
     private func resyncRoutingState(reloadGeneration: Int, explicit: Bool = false) async {
         guard explicit || !sync.requiresExplicitReload else { return }
-        guard let fetched = try? await client.getConfig() else { return }
+        let fetched: ConfigDocument
+        do {
+            fetched = try await client.getConfig()
+        } catch {
+            if let message = Self.routingReloadError(error, explicit: explicit) { alertMessage = message }
+            return
+        }
         guard explicit || !sync.requiresExplicitReload else { return }
         doc = fetched
         if sync.shouldApplyReload(.enabled, reloadGeneration: reloadGeneration) {

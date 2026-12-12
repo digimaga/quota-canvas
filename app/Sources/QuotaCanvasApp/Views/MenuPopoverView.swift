@@ -44,6 +44,14 @@ struct MenuPopoverView: View {
         .onReceive(NotificationCenter.default.publisher(for: .engineArtifactsChanged)) { _ in
             if creditsUnconfirmed { Task { await reloadCredits() } }
         }
+        .onChange(of: statusStore.status?.paused) { old, new in
+            confirmedPause = Self.nextPauseOverride(confirmed: confirmedPause, oldStatus: old, newStatus: new)
+        }
+        .onChange(of: statusStore.status?.updatedAtRaw) { old, new in
+            let paused = statusStore.status?.paused
+            confirmedPause = Self.nextPauseOverride(confirmed: confirmedPause, oldStatus: paused,
+                                                     newStatus: paused, oldRevision: old, newRevision: new)
+        }
         .alert("エラー", isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
@@ -492,12 +500,29 @@ struct MenuPopoverView: View {
         return !actual
     }
 
+    static func nextPauseOverride(confirmed: Bool?, oldStatus: Bool?, newStatus: Bool?,
+                                  oldRevision: String? = nil, newRevision: String? = nil) -> Bool? {
+        guard newStatus != nil else { return confirmed }
+        return oldStatus != newStatus || oldRevision != newRevision ? nil : confirmed
+    }
+
+    static func resolvePauseDisplay(displayed: Bool?, fetch: () async throws -> Bool) async throws -> Bool {
+        if let displayed { return displayed }
+        return try await fetch()
+    }
+
     private func togglePause(displayed: Bool?) async {
         defer { pauseBusy = false }
         do {
             let client = EngineClient()
-            let saved = try await client.updateConfig { config in
-                guard let target = Self.pauseTarget(displayed: displayed, actual: config.paused) else {
+            var fetchedSource: ConfigDocument?
+            let reference = try await Self.resolvePauseDisplay(displayed: displayed) {
+                let fetched = try await client.getConfig()
+                fetchedSource = fetched
+                return fetched.paused
+            }
+            let saved = try await client.updateConfig(expectedSource: fetchedSource) { config in
+                guard let target = Self.pauseTarget(displayed: reference, actual: config.paused) else {
                     throw PauseChanged.mismatch(config.paused)
                 }
                 config.paused = target

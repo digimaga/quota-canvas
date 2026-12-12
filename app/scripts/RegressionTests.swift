@@ -2529,6 +2529,10 @@ struct RegressionTests {
         check(mixedPosts == ["good"] && mixedKeys == ["bad", "good"], "bad candidate does not stop or duplicate good notifications")
         check(mixed.error?.contains("future_kind") == true && !mixed.hasPendingWork,
               "bad candidate failure is visible and does not block later plans")
+        mixed.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await mixed.waitUntilIdle()
+        check(mixed.error == nil && mixedPosts == ["good"] && mixedKeys == ["bad", "good"],
+              "a later successful plan clears the formatting warning without resending")
 
         // 初回配置は復元後も検出が終わるまで編集できない。
         let initialLayout = try ConfigDocument(data: Data(#"{"layout":{"panels":[{"main":"alpha:week","size":"large"},{"main":"beta:day","size":"large"},{"main":"gamma:day","size":"large"}]}}"#.utf8))
@@ -2590,7 +2594,7 @@ struct RegressionTests {
         check(restoredData == oldData, "old definition is restored")
         failOldBootstrap = true
         do { try fakeAgent.install(screen: false, bundle: "/example/engine"); fatalError("expected failure") }
-        catch { check(error.localizedDescription.contains("restoration failed"), "restoration failure is reported") }
+        catch { check((error as? AgentError)?.kind == .restorationFailed, "restoration failure is reported") }
         runningAgents = [oldAgent]
         failNewBootstrap = false
         let writeFailureAgent = AppEngineAgent(agentsDir: agentTestDir, logDir: agentTestDir, runner: { args in
@@ -2606,7 +2610,7 @@ struct RegressionTests {
         catch { check(runningAgents == [oldAgent], "write failure restores the old agent") }
         let commandStart = Date()
         do { _ = try AppEngineAgent.runCommand(URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 0.1); fatalError("expected timeout") }
-        catch { check(error.localizedDescription.contains("timed out") && Date().timeIntervalSince(commandStart) < 3, "command timeout stops the child") }
+        catch { check((error as? AgentError)?.kind == .timeout && Date().timeIntervalSince(commandStart) < 3, "command timeout stops the child") }
 
         // WU-L2: out-of-order completions must not replace newer results.
         var requests = ViewRequestTracker()
@@ -2713,6 +2717,143 @@ struct RegressionTests {
         staleFailure.finishSave(field: .credits, generation: old, succeeded: false)
         check(staleFailure.unconfirmed.contains(.credits), "late failed save remains unconfirmed")
 
+        try testMissingAgentDefinition()
+        try testAgentErrorTranslations()
+
+
+        check(MenuPopoverView.nextPauseOverride(confirmed: true, oldStatus: false, newStatus: true) == nil,
+              "a changed status releases the cached pause display")
+        check(MenuPopoverView.nextPauseOverride(confirmed: true, oldStatus: false, newStatus: false) == true,
+              "an unchanged status does not replace a fresh configuration result")
+        check(MenuPopoverView.nextPauseOverride(confirmed: true, oldStatus: false, newStatus: false,
+                                                oldRevision: "one", newRevision: "two") == nil,
+              "a newer status releases the override even when the pause value is unchanged")
+        var pauseFetchCount = 0
+        let resolvedPause = try await MenuPopoverView.resolvePauseDisplay(displayed: nil) {
+            pauseFetchCount += 1
+            return true
+        }
+        check(resolvedPause && pauseFetchCount == 1
+              && MenuPopoverView.pauseTarget(displayed: resolvedPause, actual: true) == false,
+              "missing status fetches the current pause state and permits the first action")
+        let existingPause = try await MenuPopoverView.resolvePauseDisplay(displayed: false) {
+            pauseFetchCount += 1
+            return true
+        }
+        check(!existingPause && pauseFetchCount == 1
+              && MenuPopoverView.pauseTarget(displayed: existingPause, actual: true) == nil,
+              "an existing stale display is still checked before saving")
+
+        let reloadError = EngineError(message: "test reload failure")
+        check(RoutingSettingsView.routingReloadError(reloadError, explicit: true)?.contains("test reload failure") == true,
+              "an explicit routing reload failure is reported")
+        check(RoutingSettingsView.routingReloadError(reloadError, explicit: false) == nil,
+              "an automatic routing reload failure does not interrupt the user")
+
+        var loadSteps: [String] = []
+        var duringLoad: LayoutSettingsView.LayoutControlState?
+        let loadGate = DeliveryGate()
+        let loadingTask = Task { @MainActor in
+            try await LayoutSettingsView.loadWithRestoration(
+                fetch: { loadSteps.append("fetch"); return initialLayout },
+                restore: { doc in
+                    loadSteps.append("restore")
+                    duringLoad = LayoutSettingsView.controlState(confirmed: doc, status: [])
+                },
+                detect: { loadSteps.append("detect"); await loadGate.deliver() })
+        }
+        await loadGate.waitForStart()
+        check(loadSteps == ["fetch", "restore", "detect"], "layout is restored before detection can finish")
+        check(duringLoad.map { LayoutSettingsView.panelsForSave(slots: $0.slots, splits: $0.splits).count } == 3,
+              "all manual panels are restored while detection is waiting")
+        loadGate.accept()
+        try await loadingTask.value
+        let layoutSourcePath = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_CANVAS_TEST_REPO"]!)
+            .appendingPathComponent("app/Sources/QuotaCanvasApp/Views/LayoutSettingsView.swift")
+        let layoutSource = try String(contentsOf: layoutSourcePath, encoding: .utf8)
+        let layoutLoad = layoutSource.components(separatedBy: "private func load() async {").dropFirst().first?
+            .components(separatedBy: "static func restoreLayout(").first ?? ""
+        let loadCall = layoutLoad.range(of: "try await Self.loadWithRestoration(")
+        let restoreCall = layoutLoad.range(of: "restore: { fetched in")
+        let applyRestored = layoutLoad.range(of: "applyControlState(Self.controlState(confirmed: fetched")
+        let detectCall = layoutLoad.range(of: "detect: {")
+        let detectFetch = layoutLoad.range(of: "await client.detectCached()")
+        check(loadCall != nil && restoreCall != nil && applyRestored != nil && detectCall != nil && detectFetch != nil
+              && loadCall!.lowerBound < restoreCall!.lowerBound
+              && restoreCall!.lowerBound < applyRestored!.lowerBound
+              && applyRestored!.lowerBound < detectCall!.lowerBound
+              && detectCall!.lowerBound < detectFetch!.lowerBound,
+              "the view load connects restoration before detection")
         print("Regression checks: \(checks) passed")
     }
+    static func testMissingAgentDefinition() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = "com.digimaga.quota-canvas.app"
+        var running: Set<String> = [target]
+        var commands: [String] = []
+        var missingReports: [String] = []
+        let agent = AppEngineAgent(agentsDir: dir, logDir: dir, runner: { args in
+            let label = args.last!.components(separatedBy: "/").last!.replacingOccurrences(of: ".plist", with: "")
+            commands.append(args[0] + ":" + label)
+            switch args[0] {
+            case "print": return (running.contains(label) ? 0 : 1, "")
+            case "bootout": running.remove(label); return (0, "")
+            case "bootstrap": running.insert(label); return (0, "")
+            default: fatalError("unexpected command")
+            }
+        }, reportMissing: { missingReports.append($0) })
+        try agent.install(screen: true, bundle: "/example/engine")
+        check(missingReports == [target], "missing definition is recorded")
+        check(running == [target], "missing target plist is repaired without a duplicate")
+        check(FileManager.default.fileExists(atPath: dir.appendingPathComponent(target + ".plist").path),
+              "missing target plist is recreated")
+        check(commands.contains("bootout:" + target) && commands.contains("bootstrap:" + target),
+              "missing target is stopped before it is registered again")
+
+        let other = "com.digimaga.quota-canvas.app-headless"
+        try FileManager.default.removeItem(at: dir.appendingPathComponent(target + ".plist"))
+        running = [other]
+        commands = []
+        do { try agent.install(screen: true, bundle: "/example/engine"); fatalError("expected missing definition") }
+        catch { check((error as? AgentError)?.kind == .missingDefinition, "missing other definition is rejected") }
+        check(running == [other] && !commands.contains(where: { $0.hasPrefix("bootout:") }),
+              "missing other definition leaves existing registration untouched")
+
+        running = [target]
+        commands = []
+        let failing = AppEngineAgent(agentsDir: dir, logDir: dir, runner: { args in
+            let name = args.last!.components(separatedBy: "/").last!.replacingOccurrences(of: ".plist", with: "")
+            switch args[0] {
+            case "print": return (running.contains(name) ? 0 : 1, "")
+            case "bootout": running.remove(name); return (0, "")
+            case "bootstrap": running.insert(name); return (0, "")
+            default: fatalError("unexpected command")
+            }
+        }, writer: { _, _ in throw CocoaError(.fileWriteNoPermission) }, reportMissing: { _ in })
+        do { try failing.install(screen: true, bundle: "/example/engine"); fatalError("expected write failure") }
+        catch { check((error as? AgentError)?.kind == .restorationFailed, "missing definition prevents restoration and is reported") }
+        check(running.isEmpty, "failed repair does not start a duplicate")
+    }
+
+    static func testAgentErrorTranslations() throws {
+        let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_CANVAS_TEST_REPO"]!)
+        let translations = [
+            ("コマンド出力を保存できません。", "Could not save command output."),
+            ("launchctl が時間切れになり、停止できませんでした。", "The launchctl command timed out and could not be stopped."),
+            ("launchctl の実行が時間切れになりました。", "The launchctl command timed out."),
+            ("以前の定義が見つからないため復旧できません: %@", "Cannot restore the previous definition because it is missing: %@"),
+            ("%@ コマンドが実行中の可能性があるため、復旧を見送りました。", "%@ Restoration was skipped because the command may still be running."),
+            ("%@ 復旧にも失敗しました: %@", "%@ Restoration also failed: %@"),
+        ]
+        for language in ["ja", "en"] {
+            let bundle = Bundle(url: root.appendingPathComponent("app/Resources/\(language).lproj"))!
+            for (key, english) in translations {
+                let translated = bundle.localizedString(forKey: key, value: "MISSING", table: nil)
+                check(translated == (language == "ja" ? key : english), "agent error message is translated for \(language)")
+            }
+        }
+    }
+
 }
