@@ -104,3 +104,8 @@ bad_value = "保存する値が不正です (空・前後の空白・改行は�
 write_failed = "キーチェーンに保存できませんでした (security rc={rc})"
 verify_failed = "キーチェーンの値を確認できませんでした"
 delete_failed = "キーチェーンから削除できませんでした (security rc={rc})"
+[daemon_failure]
+image = "画像を保存できません ({path}): {error}"
+watch_error = "Mac のシステムスリープ監視を開始できません: {error}"
+watch = "Mac のシステムスリープ監視を開始できません"
+watch_recovered = "Mac のシステムスリープ監視が復旧しました"

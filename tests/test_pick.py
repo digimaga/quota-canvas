@@ -40,7 +40,8 @@ def _argv(tmp_path, *extra):
 
 def _status_file(tmp_path, updated_at, recommendation=REC):
     path = tmp_path / "status.json"
-    payload = {"updated_at": updated_at.astimezone(UTC).isoformat(), "cards": []}
+    payload = {"updated_at": updated_at.astimezone(UTC).isoformat(), "cards": [],
+               "recommendation_mode": {"enabled": False, "workers": {}, "off": [], "burn": []}}
     if recommendation is not None:
         payload["recommendation"] = recommendation
     write_status(payload, path)

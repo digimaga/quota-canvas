@@ -155,6 +155,26 @@ def test_null_run_loop_source_reports_failure_and_unregisters(env, caplog):
     assert _wait_until(lambda: macpower._watching is False)
 
 
+def test_daemon_retries_failed_registration_and_recovers(env, monkeypatch, caplog):
+    from quotacanvas.cli import _SleepWatchRetry
+    monkeypatch.setattr(macpower, "start_watch", START_WATCH)
+    env.iokit.source = None
+    watch = _SleepWatchRetry(lambda: None, lambda: None)
+    with caplog.at_level("WARNING", logger="quotacanvas"):
+        watch.check()
+        first = len(caplog.records)
+        watch.check()
+        assert len(caplog.records) == first
+        env.iokit.source = SOURCE
+        watch.check()
+    assert env.iokit.registered == 3
+    assert macpower._watching is True
+    from quotacanvas.i18n import t
+    assert t("cli.daemon_failure.watch_recovered") in caplog.text
+    env.stop.set()
+    assert _wait_until(lambda: not macpower._watching)
+
+
 def test_thread_start_failure_unregisters_port(env, monkeypatch, caplog):
     def fail(target):
         raise RuntimeError("no thread")

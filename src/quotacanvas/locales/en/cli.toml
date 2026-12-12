@@ -104,3 +104,8 @@ bad_value = "Invalid value (must be non-empty, no surrounding whitespace, no new
 write_failed = "Could not save to the Keychain (security rc={rc})"
 verify_failed = "Could not verify the Keychain value"
 delete_failed = "Could not delete from the Keychain (security rc={rc})"
+[daemon_failure]
+image = "Could not save image ({path}): {error}"
+watch_error = "Could not start Mac system sleep monitoring: {error}"
+watch = "Could not start Mac system sleep monitoring"
+watch_recovered = "Mac system sleep monitoring recovered"
