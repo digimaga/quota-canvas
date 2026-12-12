@@ -1703,6 +1703,18 @@ def config_from_dict(data: Any, source: str = JSON_SOURCE) -> Config:
     return _build(data, Path(source))
 
 
+def _sync_config_directory(directory: Path) -> None:
+    """Persist config renames when directory fsync is supported."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        log.warning("Config directory sync unavailable (errno=%s)", exc.errno)
+
+
 def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accept_loss: bool = False, removed: Optional[List[str]] = None) -> Path:
     """format_toml の内容を設定ファイルに原子的に書き込む（一時ファイル → rename）。
 
@@ -1724,6 +1736,7 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accep
                 raise ConfigLossError(lost)
             backup = target.with_name(target.name + ".bak")
             atomic_write(backup, lambda handle: handle.write(original), mode=private_mode(target))
+            _sync_config_directory(backup.parent)
             cfg._backup_path = backup
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
@@ -1733,8 +1746,11 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accep
                                          delete=False) as file:
             tmp = Path(file.name)
             file.write(format_toml(cfg))
+            file.flush()
+            os.fsync(file.fileno())
         load_config(tmp)  # 書式・値の両方を読み戻してから元ファイルを置換する
         os.replace(tmp, target)
+        _sync_config_directory(target.parent)
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
