@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import stat
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -48,6 +49,7 @@ if TYPE_CHECKING:  # 循環 import を避ける (実行時は duck typing)
 KNOWN_PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "opencode", "devin", "muse", "opendesign", "commandcode")
 NON_ROUTING_PROVIDERS = frozenset(("openrouter", "deepseek", "kimi"))
 CREDIT_SOON = timedelta(days=7)
+STATUS_MAX_BYTES = 16 * 1024 * 1024
 # コーディングに使えず、振り分けでは自動的に「監視のみ」扱いにする provider。
 # providers.Provider.recommendable = False のサービスと同じ集合 (test で一致を見る)。
 AUTO_MONITOR_PROVIDERS = frozenset(("muse",))
@@ -304,11 +306,18 @@ def load_status(path: Path, stale_minutes: int = DEFAULT_STALE_MINUTES,
     if now is None:
         now = now_local()
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            raw = fh.read()
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > STATUS_MAX_BYTES:
+                return "stale", None, "unreadable"
+            raw = fh.read(STATUS_MAX_BYTES + 1)
+            if len(raw) > STATUS_MAX_BYTES:
+                return "stale", None, "unreadable"
+            raw = raw.decode("utf-8")
     except FileNotFoundError:
         return "stale", None, "missing"
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeError):
         return "stale", None, "unreadable"
     try:
         data = json.loads(raw)
@@ -1211,8 +1220,32 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
     窓が見つからない / provider がエラー / データが古いときは verdict "unknown"
     を返し、起動を止めない (fail-open)。
     """
-    windows = [rolled_entry(w, now) for w in status_windows(status)
-               if w.get("provider") not in NON_ROUTING_PROVIDERS]
+    windows = []
+    invalid = []
+    raw_windows = status.get("windows", status.get("cards")) if isinstance(status, dict) else None
+    if isinstance(raw_windows, list) and any(not isinstance(w, dict) for w in raw_windows):
+        invalid.append({})
+    for w in status_windows(status):
+        provider, wid = w.get("provider"), w.get("id")
+        if isinstance(provider, str) and provider in NON_ROUTING_PROVIDERS:
+            continue
+        try:
+            length = w.get("length")
+            if not isinstance(provider, str) or not isinstance(wid, str):
+                raise ValueError("invalid window identity")
+            for key in ("used", "remaining", "ideal_used", "projected_leftover", "leftover_tolerance"):
+                value = w.get(key)
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                          or not math.isfinite(value)
+                                          or (key in ("used", "remaining") and not 0 <= value <= 100)):
+                    raise ValueError("invalid window number")
+            if length is not None and (isinstance(length, bool) or not isinstance(length, (int, float))
+                                       or not math.isfinite(length) or length <= 0
+                                       or length > timedelta.max.total_seconds()):
+                raise ValueError("invalid window length")
+            windows.append(rolled_entry(w, now))
+        except (TypeError, ValueError, OverflowError):
+            invalid.append(w)
     errors = error_providers(status)
     floor = float(getattr(routing_cfg, "floor_percent", DEFAULT_FLOOR_PERCENT))
     floor_hours = float(getattr(routing_cfg, "floor_hours", DEFAULT_FLOOR_HOURS))
@@ -1323,6 +1356,15 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
                 local=local_fields(entry) if entry else None,
                 slack=slack, slack_window=slack_window))
             continue
+        # 識別できる異常窓は関連するワーカーだけを判定不能にする。
+        # 提供元も窓 ID も識別できない場合は影響先を特定できない。
+        if any((not isinstance(w.get("provider"), str) and not isinstance(w.get("id"), str))
+               or (isinstance(w.get("provider"), str) and w.get("provider") in providers)
+               or bool(_match_windows(list(patterns or []), [w])) for w in invalid):
+            workers.append(WorkerResult(name=name, verdict="unknown", reason="missing",
+                                        windows=[w["id"] for w in matched],
+                                        provider=_one_provider(providers)))
+            continue
         # 判定専用の窓 (devin:free / opencode:free。ローカルのファイルから毎回作り直す)
         # だけに結ばれたワーカーは、同じ provider の API の取得失敗・前回値 (stale) で
         # unknown にしない (API が落ちていても利用制限中なら stop を出す)
@@ -1354,25 +1396,31 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
             workers.append(WorkerResult(name=name, verdict="unknown", reason="missing",
                                         provider=_one_provider(providers)))
             continue
-        judged = _judge_all(matched, floor, floor_hours, now, previous_holds, margin_minutes, holds,
-                            long_margin_minutes, previous_spare_holds, spare_holds,
-                            previous_burst_holds, burst_holds,
-                            previous_burst_resets, burst_resets)
+        try:
+            judged = _judge_all(matched, floor, floor_hours, now, previous_holds, margin_minutes, holds,
+                                long_margin_minutes, previous_spare_holds, spare_holds,
+                                previous_burst_holds, burst_holds,
+                                previous_burst_resets, burst_resets)
+        except (TypeError, ValueError, OverflowError):
+            workers.append(WorkerResult(name=name, verdict="unknown", reason="missing",
+                                        windows=[w["id"] for w in matched],
+                                        provider=_one_provider(providers)))
+            continue
+        use_credits = set(getattr(routing_cfg, "use_credits", None) or ())
+        if use_credits and providers and all(p in use_credits for p in providers):
+            adjusted = []
+            for candidate, candidate_verdict, candidate_reason in judged:
+                remaining = norm_remaining(candidate.get("remaining"))
+                provider = candidate.get("provider")
+                if (candidate_verdict == "stop"
+                        and (candidate_reason == "exhausted" or (remaining is not None and remaining <= 0))
+                        and provider in providers and _credit_balance(status, provider) is not None):
+                    candidate_verdict, candidate_reason = "go", "credits"
+                adjusted.append((candidate, candidate_verdict, candidate_reason))
+            judged = adjusted
         picked, (slack, slack_window) = _pick_worker(judged, matched, now)
         assert picked is not None
         entry, verdict, reason = picked
-        # 上限到達 (全窓を使い切った) でも、その provider のクレジット残高があれば
-        # 使い続けられる。残り % が下限未満の stop (below_floor) は対象外。
-        use_credits = set(getattr(routing_cfg, "use_credits", None) or ())
-        remaining = norm_remaining(entry.get("remaining"))
-        if (verdict == "stop" and use_credits
-                and (reason == "exhausted" or (remaining is not None and remaining <= 0))
-                and providers and all(p in use_credits for p in providers)):
-            balance_provider = entry.get("provider")
-            if not isinstance(balance_provider, str) or balance_provider not in providers:
-                balance_provider = _one_provider(providers)
-            if _credit_balance(status, balance_provider) is not None:
-                verdict, reason = "go", "credits"
         until = burn.get(name)
         # local 枠だけのワーカーは「使い切りモードで reserve/stop を boost に格上げ」
         # の対象外 (ローカルサーバーに残量の概念が無く、待ち・満杯は実測なので)。

@@ -1590,3 +1590,11 @@ def _assert_local_card_text(monkeypatch, slots, want):
            layout=[PanelSpec(main="local:test-server", size="large")])
     assert want in drawn
     assert render_mod.t("render.local.free_word") in drawn
+
+
+def test_default_worker_assigns_cloud_window_ids_not_local_window():
+    cloud = {'id': 'glm:5h', 'provider': 'glm', 'remaining': 50,
+             'status': 'on_track', 'fetched_at': NOW.isoformat()}
+    result = evaluate(_status(local_win(1, 0), cloud), _no_workers(), {}, NOW)
+    assert result.worker('glm').windows == ['glm:5h']
+    assert all('local:test-server' not in worker.windows for worker in result.workers)
