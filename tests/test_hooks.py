@@ -353,7 +353,12 @@ def test_run_loop_connects_hook_runner(monkeypatch, tmp_path, paused):
     monkeypatch.setattr(cli.app_watchdog, "check", lambda: None)
     monkeypatch.setattr(providers, "fetch_all", lambda now=None, enabled=None: [])
     written = []
-    monkeypatch.setattr(cli, "_render_frame", lambda cards, now, cfg, layout, recommendation=None, offset=None, service_status=None: Image.new("RGB", (8, 8)))
+    rendered = []
+    def render(cards, now, cfg, layout, recommendation=None, offset=None,
+               service_status=None, scale=1.0, burn_mode=frozenset()):
+        rendered.append((scale, burn_mode))
+        return Image.new("RGB", (8, 8))
+    monkeypatch.setattr(cli, "_render_frame", render)
     monkeypatch.setattr(cli, "_output", lambda *args: None)
     monkeypatch.setattr(cli, "write_frame", lambda img: None)
     monkeypatch.setattr(cli, "write_status", lambda payload: written.append(payload))
@@ -377,6 +382,7 @@ def test_run_loop_connects_hook_runner(monkeypatch, tmp_path, paused):
     with pytest.raises(StopLoop):
         cli.main(["--config", str(config), "--no-screen",
                   "--history", str(tmp_path / "history.jsonl"), "run"])
+    assert rendered == ([] if paused else [(1.0, frozenset())])
     assert len(written) == 1
     assert len(calls) == 1  # run の status 保存成功後にだけ評価される
     assert closed == [True]  # 例外・終了時に実行中 hook を片付ける
