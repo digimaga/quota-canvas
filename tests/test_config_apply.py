@@ -199,7 +199,7 @@ def test_removing_color_does_not_warn_for_generated_comments(tmp_path):
     del edited["providers"]["glm"]["color"]
     result = apply_config_changes(original, edited, path)
     assert "color" not in config_to_dict(result)["providers"]["glm"]
-    assert not path.with_suffix(".toml.bak").exists()
+    assert not list(path.parent.glob(path.name + ".bak*"))
 
 
 def test_removing_color_counts_only_custom_comment(tmp_path):
@@ -216,4 +216,4 @@ def test_removing_color_counts_only_custom_comment(tmp_path):
         apply_config_changes(original, edited, path)
     assert error.value.lost == {"unknown_keys": [], "comment_lines": 1}
     assert path.read_bytes() == before
-    assert not path.with_suffix(".toml.bak").exists()
+    assert not list(path.parent.glob(path.name + ".bak*"))

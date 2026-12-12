@@ -451,4 +451,4 @@ Swift の検査には macOS と Swift Command Line Tools が必要で、アプ�
 
 MIT（[LICENSE](LICENSE)）。TURZX 通信には [phstudy/turing-smart-screen-cli](https://github.com/phstudy/turing-smart-screen-cli)（MIT）を固定コミットの依存として使用する。利用枠表示は [nuitsjp/token-dashboard](https://github.com/nuitsjp/token-dashboard)（Windows 版）を参考にした。
 
-設定保存で未知の項目やコメントが消える場合は警告し、了承すると元のファイルを `config.toml.bak` に残します。
+設定保存で未知の項目やコメントが消える場合は警告し、了承すると元のファイルを `config.toml.bak-YYYYmmdd-HHMMSS` に残し、新しい方から5個まで保存します。

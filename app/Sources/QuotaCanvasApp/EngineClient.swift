@@ -541,7 +541,9 @@ final class EngineClient: @unchecked Sendable {
 
     private static func engineError(stdout: Data, stderr: Data, status: Int32) -> EngineError {
         if let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: stdout), !envelope.error.isEmpty {
-            return EngineError(message: envelope.error, lost: envelope.code == "config_loss" ? envelope.lost : nil)
+            var loss = envelope.code == "config_loss" ? envelope.lost : nil
+            loss?.source_hash = envelope.source_hash
+            return EngineError(message: envelope.error, lost: loss)
         }
         let errText = String(data: stderr, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -598,7 +600,7 @@ final class EngineClient: @unchecked Sendable {
         let data = try await retryConfigLoss(confirm: Self.confirmConfigLoss) { accepted in
             guard self.resolvedEnginePath() == source else { throw EngineSourceChanged() }
             var args = ["config", "--apply-json"]
-            if accepted { args.append("--accept-loss") }
+            if let accepted { args.append("--accept-loss=\(accepted)") }
             return try await self.run(args, stdin: input, path: source)
         }
         var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
@@ -610,7 +612,7 @@ final class EngineClient: @unchecked Sendable {
         let alert = NSAlert()
         alert.messageText = String(localized: "設定の保存で情報が失われます")
         let keys = loss.unknown_keys.isEmpty ? String(localized: "なし") : loss.unknown_keys.joined(separator: "\n")
-        alert.informativeText = String(localized: "失われる設定項目:\n\(keys)\nコメント: \(loss.comment_lines) 行\n続けると元のファイルを config.toml.bak に残します。")
+        alert.informativeText = String(localized: "失われる設定項目:\n\(keys)\nコメント: \(loss.comment_lines) 行\n続けると元のファイルを config.toml.bak-日時 として残します（新しい方から5個まで保存）。")
         alert.addButton(withTitle: String(localized: "続ける"))
         alert.addButton(withTitle: String(localized: "キャンセル"))
         return alert.runModal() == .alertFirstButtonReturn
@@ -737,11 +739,12 @@ extension EngineClient: RoutingModeClient {}
 private extension JSONDecoder {}
 
 func retryConfigLoss<T>(confirm: @MainActor (ConfigLoss) -> Bool,
-                        save: (Bool) async throws -> T) async throws -> T {
-    do { return try await save(false) }
+                        save: (String?) async throws -> T) async throws -> T {
+    do { return try await save(nil) }
     catch let error as EngineError {
         guard let loss = error.lost else { throw error }
         guard await confirm(loss) else { throw ConfigSaveCancelled() }
-        return try await save(true)
+        guard let hash = loss.source_hash else { throw error }
+        return try await save(hash)
     }
 }

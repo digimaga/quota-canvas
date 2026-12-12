@@ -445,9 +445,11 @@ struct RoutingModeEntry: Decodable {
 struct ConfigLoss: Decodable {
     let unknown_keys: [String]
     let comment_lines: Int
+    var source_hash: String? = nil
 }
 
 struct ErrorEnvelope: Decodable {
+    var source_hash: String?
     var error: String
     var code: String?
     var lost: ConfigLoss?
