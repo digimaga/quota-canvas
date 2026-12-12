@@ -370,9 +370,10 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
     quota の取得失敗 (errors) とは別の情報で、判定には使わない。
     """
     # routing 無効でも、自動で監視のみの provider (Muse) は off=None で拾える
-    monitor = off_providers(cfg.routing, off if cfg.routing.enabled else None)
+    available = {usage.provider for usage in usages}
+    monitor = off_providers(cfg.routing, off if cfg.routing.enabled else None, available)
     credits = credit_in_use(cfg, usages)
-    burning = burn_providers(cfg.routing, burn, now=now) if cfg.routing.enabled and burn else set()
+    burning = burn_providers(cfg.routing, burn, now=now, available=available) if cfg.routing.enabled and burn else set()
     card_items = []
     for pu, pace in cards:
         if pace is not None and pace.window.part_of is not None:

@@ -1255,3 +1255,16 @@ def test_mode_transition_preserves_error_when_rollback_fails(tmp_path, monkeypat
     with pytest.raises(OSError, match="second write failed") as caught:
         cli._mode_transition(gate.BURN_PATH, lambda: None, fail_second)
     assert str(caught.value.__cause__) == "rollback failed"
+
+
+@pytest.mark.parametrize('kind', ['burn', 'off'])
+def test_corrupt_mode_state_error_explains_recovery(tmp_path, monkeypatch, kind):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    path = gate.BURN_PATH if kind == 'burn' else gate.OFF_PATH
+    path.write_text('{ broken', encoding='utf-8')
+    before = path.read_bytes()
+    rc, _, err = _run(tmp_path, ['routing', 'mode', 'grok', 'standard'])
+    assert rc == 2
+    assert '~/' + path.name in err
+    assert '退避' in err and '再実行' in err
+    assert path.read_bytes() == before

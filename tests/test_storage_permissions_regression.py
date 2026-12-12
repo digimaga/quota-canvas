@@ -43,3 +43,26 @@ def test_private_storage_and_shared_export(tmp_path):
         assert stat.S_IMODE(export.stat().st_mode) == 0o666
     finally:
         os.umask(old)
+
+
+def test_routing_state_files_are_private_on_create_and_replace(tmp_path):
+    from quotacanvas import gate
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    burn, off = tmp_path / 'burn.json', tmp_path / 'off.json'
+    old = os.umask(0)
+    try:
+        gate.store_burn(burn, 'grok', now + timedelta(hours=1), now)
+        gate.store_off(off, 'grok')
+        for path in (burn, off):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            path.chmod(0o644)
+        gate.store_burn(burn, 'glm', now + timedelta(hours=1), now)
+        gate.store_off(off, 'glm')
+        for path in (burn, off):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            path.chmod(0o400)
+        gate.clear_burn(burn, 'glm', now)
+        gate.clear_off(off, 'glm')
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o400 for path in (burn, off))
+    finally:
+        os.umask(old)

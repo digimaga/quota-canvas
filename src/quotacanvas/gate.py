@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
 from .accounts import account_identity
-from .atomic import atomic_write
+from .atomic import atomic_write, private_mode
 from .models import ROUTING_ONLY_WINDOWS, monthly_base_map
 from .platform_support.paths import data_dir
 from .i18n import t
@@ -197,7 +197,11 @@ def parse_until(value: str, now: datetime) -> Optional[datetime]:
         if not (0 <= hh <= 23 and 0 <= mm <= 59):
             return None
         from .pacing import _local_zone
-        zone = _local_zone()
+        from zoneinfo import ZoneInfoNotFoundError
+        try:
+            zone = _local_zone()
+        except (OSError, ValueError, ZoneInfoNotFoundError):
+            zone = now.astimezone().tzinfo
         local_now = now.astimezone(zone)
         day = local_now.date()
         for _ in range(2):
@@ -421,25 +425,27 @@ def routing_state_lock():
 def _strict_state(path: Path, kind: str) -> Any:
     """Validate existing state before a read-modify-write operation."""
     try:
-        with open(path, encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except FileNotFoundError:
-        return {} if kind == "burn" else []
-    except (ValueError, UnicodeError) as exc:
-        raise OSError("invalid routing state") from exc
-    if kind == "burn":
-        if not isinstance(raw, dict):
-            raise OSError("invalid burn state")
-        for name, value in raw.items():
-            if not safe_worker_name(name):
-                raise OSError("invalid burn worker")
-            try:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except FileNotFoundError:
+            return {} if kind == "burn" else []
+        if kind == "burn":
+            if not isinstance(raw, dict):
+                raise ValueError("invalid burn state")
+            for name, value in raw.items():
+                if not safe_worker_name(name):
+                    raise ValueError("invalid burn worker")
                 _normalize_burn(value)
-            except (ValueError, TypeError) as exc:
-                raise OSError("invalid burn target") from exc
-    elif not isinstance(raw, list) or any(not safe_worker_name(name) for name in raw):
-        raise OSError("invalid off state")
-    return raw
+        elif not isinstance(raw, list) or any(not safe_worker_name(name) for name in raw):
+            raise ValueError("invalid off state")
+        return raw
+    except (OSError, ValueError, TypeError) as exc:
+        try:
+            display = "~/" + str(path.relative_to(Path.home()))
+        except ValueError:
+            display = str(path)
+        raise OSError(f"状態ファイル {display} を読み取れません。ファイルを退避して再実行してください") from exc
 
 
 def load_burn(path: Path, now: Optional[datetime] = None, *, strict: bool = False) -> Dict[str, Any]:
@@ -468,7 +474,7 @@ def load_burn(path: Path, now: Optional[datetime] = None, *, strict: bool = Fals
 
 def _write_burn(path: Path, data: Dict[str, Any]) -> None:
     encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    atomic_write(path, lambda handle: handle.write(encoded))
+    atomic_write(path, lambda handle: handle.write(encoded), mode=private_mode(path))
 
 
 def _update_burn(path: Path, name: str, until: Optional[Any], now: datetime) -> None:
@@ -538,10 +544,8 @@ def load_off(path: Path) -> Set[str]:
 
 
 def _write_off(path: Path, names: Set[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(sorted(names), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    encoded = (json.dumps(sorted(names), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write(path, lambda handle: handle.write(encoded), mode=private_mode(path))
 
 
 def store_off(path: Path, name: str) -> None:

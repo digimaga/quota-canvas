@@ -3093,3 +3093,21 @@ def test_parse_until_crosses_dst_and_preserves_explicit_offset(monkeypatch):
 def test_burn_glob_resolves_available_account():
     routing = cfg(workers={'main': ['opencode*']})
     assert gate.burn_providers(routing, {'main'}, NOW, {'opencode@work'}) == {'opencode', 'opencode@work'}
+
+
+@pytest.mark.parametrize('failure', [FileNotFoundError('missing localtime'), ValueError('invalid zone')])
+def test_parse_until_falls_back_when_regional_zone_unavailable(monkeypatch, failure):
+    from quotacanvas import pacing
+    def fail():
+        raise failure
+    monkeypatch.setattr(pacing, '_local_zone', fail)
+    now = datetime(2026, 6, 1, 12, tzinfo=timezone.utc)
+    result = gate.parse_until('18:00', now)
+    assert result is not None and result > now
+    assert (result.hour, result.minute) == (18, 0)
+    assert result.utcoffset() == now.astimezone().utcoffset()
+
+
+def test_parse_until_posix_tz_does_not_raise(monkeypatch):
+    monkeypatch.setenv('TZ', 'JST-9')
+    assert gate.parse_until('18:00', datetime(2026, 6, 1, 12, tzinfo=timezone.utc)) is not None
