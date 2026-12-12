@@ -3,6 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if ! command -v brew >/dev/null 2>&1; then
+  echo "Homebrew is required to install libusb; install Homebrew first." >&2
+  exit 1
+fi
+
 if ! brew list libusb >/dev/null 2>&1; then
   brew install libusb
 fi
@@ -34,13 +39,20 @@ install_package() {
     .venv/bin/python -m pip install -q -e . || return 1
     return 0
   fi
-  return 1
+  return 2
 }
 
-if ! install_package; then
-  echo "Could not install this package: .venv/bin/pip is missing and neither uv" >&2
-  echo "nor a pip module is available. Install uv or recreate .venv with" >&2
-  echo "'python3 -m venv .venv' and run this script again." >&2
+if install_package; then
+  :
+else
+  result=$?
+  if [ "$result" -eq 2 ]; then
+    echo "Could not install this package: .venv/bin/pip is missing and neither uv" >&2
+    echo "nor a pip module is available. Install uv or provide pip in the existing" >&2
+    echo "environment, then run this script again." >&2
+  else
+    echo "Package installation failed; see the error above." >&2
+  fi
   exit 1
 fi
 

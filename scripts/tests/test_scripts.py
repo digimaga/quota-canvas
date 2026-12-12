@@ -279,6 +279,17 @@ printf '%s\\n' "$*" >> "$TEST_DIR/pip.log"
         self.assertIn('install -q -e .', log)
         self.assertFalse((Path(self.env['TEST_DIR']) / 'uv.log').exists())
 
+    def test_setup_reports_pip_failure_without_claiming_pip_is_missing(self):
+        self.prepare_setup()
+        pip = self.repo / '.venv/bin/pip'
+        pip.write_text('#!/bin/bash\necho "synthetic install failure" >&2\nexit 1\n')
+        pip.chmod(0o755)
+        result = self.run_script('setup.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('synthetic install failure', result.stderr)
+        self.assertIn('installation failed', result.stderr)
+        self.assertNotIn('pip is missing', result.stderr)
+
     def test_setup_without_pip_or_uv_fails_with_hint(self):
         self.prepare_setup()
         homes = [self.home / '.local/bin/uv', self.home / '.cargo/bin/uv']

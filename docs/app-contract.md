@@ -1,12 +1,14 @@
 # Menu-bar app ⇄ engine contract
 
 The Python engine (`quota-canvas`, runs as a LaunchAgent) fetches usage and draws the
-TURZX screen. The SwiftUI menu-bar app (`app/`, "QuotaCanvas.app") is only a front end:
-it never talks to the AI services or the USB screen itself. Everything goes through the
-CLI below and two files. All JSON is UTF-8; times are ISO 8601 with offset.
+TURZX screen. The SwiftUI menu-bar app (`app/`, "QuotaCanvas.app") controls it through
+the CLI and shared files below; the app does not communicate with the USB screen.
+Muse is an exception to service access: the app uses its dedicated WebKit session to
+log in and fetch Muse usage, then passes the response to `muse-ingest`. All JSON is
+UTF-8; times are ISO 8601 with offset.
 
-The app finds the CLI at the path stored in its settings (default
-`~/dev/quota-canvas/.venv/bin/quota-canvas`).
+The app uses the CLI path saved in its settings. Without an override it prefers the
+bundled engine, falling back to `~/dev/quota-canvas/.venv/bin/quota-canvas` if absent.
 
 ## Files (in `~/Library/Application Support/quota-canvas/`)
 
@@ -366,7 +368,8 @@ The app finds the CLI at the path stored in its settings (default
   (a failed delete is only logged) and starts its next loop immediately, so a saved config
   or a refresh request shows up on screen within 1–2 seconds. Content is ignored. On a
   refresh request the engine fetches usage again — unless the last fetch was less than
-  30 seconds ago (HTTP 429 protection), in which case it only redraws; a fetch moves the
+  30 seconds ago (HTTP 429 protection), in which case it redraws and defers the fetch until
+  30 seconds after the last one; a fetch moves the
   next periodic fetch to `poll.interval` after it. A config change alone never refetches.
   Independently of `refresh-request`, `run` schedules one extra fetch 30 seconds after the
   earliest `resets_at` of the fetched windows it has not tried yet, instead of waiting for
@@ -822,9 +825,9 @@ such as `glm-work = ["glm@work:*"]`.
 | `display.week_start` | `"sunday"` \| `"monday"`, default `"sunday"` | 表示: 週の始まり picker（日曜 / 月曜）。カレンダーパネル (`layout.panels` の `main = "calendar"`) の週の先頭列 |
 | `display.brightness` | 0–100 | 表示: slider |
 | `display.night` | `{start, end, brightness}` or absent | 表示: 夜間は暗くする toggle + times + slider |
-| `display.sleep_with_mac` | bool, default `true` | — (engine only; UI なし). Mac がスリープしたら黒 1 枚 + 明るさ 0 で画面を消灯し、復帰したら明るさと表示を戻す |
+| `display.sleep_with_mac` | bool, default `true` | 表示: Mac のスリープに合わせる toggle。Mac がスリープしたら黒 1 枚 + 明るさ 0 で画面を消灯し、復帰したら明るさと表示を戻す |
 | `service_status.enabled` | bool（既定 `true`） | — (engine only; UI なし。`config.toml` に直接書く)。公式 status 源（Claude / OpenAI(Codex) / Gemini）の障害情報を画面のサービス名の横の小さな印と status.json の `service_status` に添える（情報提供だけ。routing / gate の判定は変えない）。`false` で取得も表示もしない。30 分ごと、失敗時は 5 分後に取り直す |
-| `layout.panels` | array of `{main, subs, size}`, `[]` = auto placement | 表示: 配置エディタ (placement). `main` = window id (`"claude:weekly"`) or provider id (`"gemini"`, engine picks the service's best window / shows a balance-only or error slot) or `"calendar"`（今日の属する月のカレンダーパネル。small/large とも可・サブなし（`subs` は無視）、印は ≥ 1 日の窓のリセット日、週の始まりは `display.week_start`）or `"local:<name>"`（ローカル LLM サーバー 1 枚、small/large とも可・サブなし）or `""` (small のみ可: その段は空き枠になり位置を保つ); `subs` = sub window ids (large panels only, ≤ 3). キー省略または `null` = 自動（主枠と同じサービスの残りの窓、最大 3、ほかのパネルで使った窓は除く。small パネルとローカル・カレンダーはサブなし）、`[]` = 明示的にサブなし。status.json の `layout[].subs` は解決後の配列; `size` = `"large"` \| `"small"`; optional `second_bar` (bool, small only; key absent or `null` = auto: shown for OpenCode Go / OpenDesign Go / Gemini / Devin, `true` = show, `false` = hide) draws a second thin bar for the service's shorter window (5h / daily) under the small panel. status.json `layout[]` carries `second_bar` only when it is set explicitly. Columns are assembled in panel order — 1 `large` or 2 consecutive `small`s per column, at most 5 columns (all-small = up to 10 panels); the engine rejects more with `config --set-json`. status.json の `layout[]` は同じ順序なので、同じ規則 (`render.group_columns`) で列構成を復元できる |
+| `layout.panels` | array of `{main, subs, size}`, `[]` = auto placement | 表示: 配置エディタ (placement). `main` = window id (`"claude:weekly"`) or provider id (`"gemini"`, engine picks the service's best window / shows a balance-only or error slot) or `"calendar"`（今日の属する月のカレンダーパネル。small/large とも可・サブなし（`subs` は無視）、印は ≥ 1 日の窓のリセット日、週の始まりは `display.week_start`）or `"local:<name>"`（ローカル LLM サーバー 1 枚、small/large とも可・サブなし）or `""` (small のみ可: その段は空き枠になり位置を保つ); `subs` = sub window ids (large panels only, ≤ 3). キー省略または `null` = 自動（主枠と同じサービスの残りの窓、最大 3、ほかのパネルで使った窓は除く。small パネルとローカル・カレンダーはサブなし）、`[]` = 明示的にサブなし。status.json の `layout[].subs` は解決後の配列; `size` = `"large"` \| `"small"`; optional `second_bar` (bool, small only; key absent or `null` = auto: shown for OpenCode Go / OpenDesign Go / Gemini / Devin, `true` = show, `false` = hide) draws a second thin bar under the small panel. Optional `second_window` selects a window of the same service; absent, null or empty selects automatically. status.json `layout[]` carries `second_bar` only when it is set explicitly. Columns are assembled in panel order — 1 `large` or 2 consecutive `small`s per column, at most 5 columns (all-small = up to 10 panels); the engine rejects more with `config --set-json`. status.json の `layout[]` は同じ順序なので、同じ規則 (`render.group_columns`) で列構成を復元できる |
 | `providers.<p>.enabled` | bool | サービス: toggle per detected service |
 | `providers.claude.token_refresh` | `"cli"` \| `"exec"` \| `"off"`, default `"cli"` | Claude の OAuth トークンの自動更新（`run` のあいだだけ動作し、通常は 30 分に 1 回まで。更新されずに終わったときだけ短い再試行をし、成功したら反映要求を出して 1 秒以内に取り直す）。`"cli"` = 期限切れ間近 / HTTP 401/403 で `claude` の対話画面を PTY で短く開き `/status` を送る（終了時には Escape と `/exit` も送る）。モデルへは質問せず利用枠を使わない。PTY を使えない・画面が信頼などの確認を求める・入力欄を確認できないときは、Enter で許可せず閉じて更新失敗にする（`claude -p` には切り替えない。ただし `/status` 送信後に `expiresAt` が進んでいれば成功）。`"exec"` = 明示したときだけ従来の `claude -p` を軽く 1 回実行し、利用枠をわずかに使う。`"off"` = 自動更新しない（401/403 は「トークン期限切れ（claude を一度起動してください）」のエラー表示） |
 | `providers.codex.token_refresh` | `"cli"` \| `"exec"` \| `"off"`, default `"cli"` | — (engine only; UI なし。`config.toml` に直接書く)。Codex の認証更新（`run` のあいだだけ動作）。`"cli"` = 認証情報が無いとき / HTTP 401/403 で `codex app-server` を起動し、`account/read`（必要ならトークン更新を要求。要求は 30 分に 1 回まで）と `account/rateLimits/read` だけを使う。モデルを呼ばず、その応答から利用枠も組み立てる。`"exec"` = 明示したときだけ従来の `codex exec … ok`（利用枠をわずかに使い、30 分に 1 回まで）。`"off"` = 起動しない（401/403 は HTTP エラーのまま。キー省略時は既定の `"cli"`） |

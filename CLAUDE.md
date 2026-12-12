@@ -18,3 +18,13 @@ This repository is public on GitHub. Everything committed (including history) is
 - Commit author email must be the GitHub noreply address (`<id>+<user>@users.noreply.github.com`).
 - Keep machine-specific notes in `CLAUDE.local.md` / `AGENTS.local.md` (git-ignored), not in tracked files.
 - Before committing, check the diff for the items above (e.g. `git diff --cached | grep -nE '/Users/|@[a-z0-9-]+\.[a-z]|sk-|token'`).
+
+## Implementation and test map
+
+- Provider fetch and registration: `src/quotacanvas/providers/`, `src/quotacanvas/cli.py`; tests: `tests/test_<provider>.py` and `tests/test_provider_validation.py`.
+- Configuration and accounts: `src/quotacanvas/config.py`, `src/quotacanvas/accounts.py`; tests: `tests/test_config.py`, `tests/test_api_accounts.py`.
+- Windows, display and persistence: `src/quotacanvas/models.py`, `src/quotacanvas/render.py`, `src/quotacanvas/status.py`, `src/quotacanvas/history.py`, `src/quotacanvas/periods.py`; tests include `tests/test_status.py`, `tests/test_second_bar.py`, `tests/test_history.py`.
+- Routing: `src/quotacanvas/gate.py`, `integrations/`, `plugins/`; tests include `tests/test_gate.py` and the integration checks in the README.
+- App and engine interface: `app/Sources/QuotaCanvasApp/` and [contract](docs/app-contract.md); app checks: `app/scripts/test.sh`.
+
+When adding a provider, register it and check, where applicable, authentication and key handling, configuration and localization, quota windows or balances, extra accounts, display and routing behavior, and corresponding tests. Not every provider needs every path.
