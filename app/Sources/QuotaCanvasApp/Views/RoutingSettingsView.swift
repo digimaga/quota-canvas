@@ -91,6 +91,7 @@ struct RoutingSettingsView: View {
     // ワーカーの編集（保存ボタンで明示的に保存する）
     @ViewState private var rows: [WorkerRow] = []
     @ViewState private var savedWorkers: [ConfigDocument.RoutingWorker] = []
+    @ViewState private var workersSource: ConfigDocument?
     @ViewState private var showResetConfirm = false
 
     // 現在の判定（status.json の "routing"）とモード一覧（CLI）
@@ -704,6 +705,7 @@ struct RoutingSettingsView: View {
             staleMinutes = fetched.routingStaleMinutes
             useCodexCredits = fetched.routingUsesCodexCredits
             savedWorkers = fetched.routingWorkers
+            workersSource = fetched
             rows = savedWorkers.map {
                 WorkerRow(name: $0.name, windowsText: $0.windows.joined(separator: ","))
             }
@@ -841,14 +843,20 @@ struct RoutingSettingsView: View {
         return (editedAt ?? 0) <= reloadGeneration
     }
 
+    static func workerSaveBaseline(doc: ConfigDocument?, workersSource: ConfigDocument?) -> ConfigDocument? {
+        workersSource
+    }
+
     private func saveWorkersValue(_ workers: [ConfigDocument.RoutingWorker]) {
-        guard doc != nil else { return }
+        guard let baseline = Self.workerSaveBaseline(doc: doc, workersSource: workersSource) else { return }
         busy = true
         Task {
             defer { busy = false }
             do {
-                _ = try await client.updateConfig { $0.routingWorkers = workers }
+                let saved = try await client.updateConfig(expectedSource: baseline) { $0.routingWorkers = workers }
+                doc = saved
                 savedWorkers = workers
+                workersSource = saved
                 EngineClient.scheduleArtifactReload()
             } catch { alertMessage = error.localizedDescription }
         }
