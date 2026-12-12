@@ -2673,6 +2673,70 @@ struct RegressionTests {
         try testMissingAgentDefinition()
         try testAgentErrorTranslations()
 
+
+        check(MenuPopoverView.nextPauseOverride(confirmed: true, oldStatus: false, newStatus: true) == nil,
+              "a changed status releases the cached pause display")
+        check(MenuPopoverView.nextPauseOverride(confirmed: true, oldStatus: false, newStatus: false) == true,
+              "an unchanged status does not replace a fresh configuration result")
+        check(MenuPopoverView.nextPauseOverride(confirmed: true, oldStatus: false, newStatus: false,
+                                                oldRevision: "one", newRevision: "two") == nil,
+              "a newer status releases the override even when the pause value is unchanged")
+        var pauseFetchCount = 0
+        let resolvedPause = try await MenuPopoverView.resolvePauseDisplay(displayed: nil) {
+            pauseFetchCount += 1
+            return true
+        }
+        check(resolvedPause && pauseFetchCount == 1
+              && MenuPopoverView.pauseTarget(displayed: resolvedPause, actual: true) == false,
+              "missing status fetches the current pause state and permits the first action")
+        let existingPause = try await MenuPopoverView.resolvePauseDisplay(displayed: false) {
+            pauseFetchCount += 1
+            return true
+        }
+        check(!existingPause && pauseFetchCount == 1
+              && MenuPopoverView.pauseTarget(displayed: existingPause, actual: true) == nil,
+              "an existing stale display is still checked before saving")
+
+        let reloadError = EngineError(message: "test reload failure")
+        check(RoutingSettingsView.routingReloadError(reloadError, explicit: true)?.contains("test reload failure") == true,
+              "an explicit routing reload failure is reported")
+        check(RoutingSettingsView.routingReloadError(reloadError, explicit: false) == nil,
+              "an automatic routing reload failure does not interrupt the user")
+
+        var loadSteps: [String] = []
+        var duringLoad: LayoutSettingsView.LayoutControlState?
+        let loadGate = DeliveryGate()
+        let loadingTask = Task { @MainActor in
+            try await LayoutSettingsView.loadWithRestoration(
+                fetch: { loadSteps.append("fetch"); return initialLayout },
+                restore: { doc in
+                    loadSteps.append("restore")
+                    duringLoad = LayoutSettingsView.controlState(confirmed: doc, status: [])
+                },
+                detect: { loadSteps.append("detect"); await loadGate.deliver() })
+        }
+        await loadGate.waitForStart()
+        check(loadSteps == ["fetch", "restore", "detect"], "layout is restored before detection can finish")
+        check(duringLoad.map { LayoutSettingsView.panelsForSave(slots: $0.slots, splits: $0.splits).count } == 3,
+              "all manual panels are restored while detection is waiting")
+        loadGate.accept()
+        try await loadingTask.value
+        let layoutSourcePath = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_CANVAS_TEST_REPO"]!)
+            .appendingPathComponent("app/Sources/QuotaCanvasApp/Views/LayoutSettingsView.swift")
+        let layoutSource = try String(contentsOf: layoutSourcePath, encoding: .utf8)
+        let layoutLoad = layoutSource.components(separatedBy: "private func load() async {").dropFirst().first?
+            .components(separatedBy: "static func restoreLayout(").first ?? ""
+        let loadCall = layoutLoad.range(of: "try await Self.loadWithRestoration(")
+        let restoreCall = layoutLoad.range(of: "restore: { fetched in")
+        let applyRestored = layoutLoad.range(of: "applyControlState(Self.controlState(confirmed: fetched")
+        let detectCall = layoutLoad.range(of: "detect: {")
+        let detectFetch = layoutLoad.range(of: "await client.detectCached()")
+        check(loadCall != nil && restoreCall != nil && applyRestored != nil && detectCall != nil && detectFetch != nil
+              && loadCall!.lowerBound < restoreCall!.lowerBound
+              && restoreCall!.lowerBound < applyRestored!.lowerBound
+              && applyRestored!.lowerBound < detectCall!.lowerBound
+              && detectCall!.lowerBound < detectFetch!.lowerBound,
+              "the view load connects restoration before detection")
         print("Regression checks: \(checks) passed")
     }
     static func testMissingAgentDefinition() throws {
