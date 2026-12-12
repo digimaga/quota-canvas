@@ -338,3 +338,7 @@
 "ログイン情報" = "Login data";
 "利用状況" = "Usage data";
 "削除できなかった項目があります。もう一度削除してください。" = "Some items could not be deleted. Please try deleting again.";
+
+"設定の保存結果を確認できません。表示中の値は未確認です。" = "The save result could not be confirmed. The displayed values are unconfirmed.";
+"設定を再確認" = "Check settings again";
+"停止状態が変更されたため、最新の設定を表示しました。もう一度操作してください。" = "The pause state changed. The latest setting is displayed; please try again.";
