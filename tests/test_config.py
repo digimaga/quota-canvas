@@ -1661,3 +1661,30 @@ def test_invalid_worker_name_hides_input():
     with pytest.raises(ConfigError) as caught:
         config_from_dict({'routing': {'workers': [{'name': 'private-marker-value/secret', 'windows': ['glm:5h']}]}})
     assert 'private-marker-value' not in str(caught.value)
+
+
+def test_syntax_error_shows_file_and_position_without_input(tmp_path):
+    from quotacanvas.config import ConfigError, load_config
+    path = tmp_path / 'alternate.toml'
+    path.write_text('[private_marker]\n[private_marker]\n')
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    message = str(caught.value)
+    assert str(path) in message
+    assert 'line 2' in message and 'column 16' in message
+    assert 'private_marker' not in message
+
+
+def test_syntax_error_shows_home_relative_file_and_end_position(tmp_path, monkeypatch):
+    from quotacanvas.config import ConfigError, load_config
+    monkeypatch.setenv('HOME', str(tmp_path))
+    path = tmp_path / 'settings' / 'alternate.toml'
+    path.parent.mkdir()
+    path.write_text('key = "private_marker')
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    message = str(caught.value)
+    assert '~/settings/alternate.toml' in message
+    assert str(tmp_path) not in message
+    assert 'line 1' in message and 'column 22' in message
+    assert 'private_marker' not in message
