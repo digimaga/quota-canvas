@@ -19,8 +19,27 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 LOGDIR="$HOME/Library/Logs/quota-canvas"
 
+# A missing service is different from an error querying launchd.
+stop_agent() {
+    local status
+    if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+        if ! launchctl bootout "gui/$(id -u)/$LABEL"; then
+            echo "failed to stop $LABEL; definition retained" >&2
+            return 1
+        fi
+        was_loaded=true
+    else
+        status=$?
+        if [[ $status -ne 113 ]]; then
+            echo "failed to query $LABEL (launchctl print: $status)" >&2
+            return 1
+        fi
+        was_loaded=false
+    fi
+}
+
 if "$uninstall"; then
-    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+    stop_agent
     rm -f "$PLIST"
     echo "removed $LABEL"
     exit 0
@@ -33,7 +52,8 @@ xml_escape() {
 repo_xml="$(xml_escape "$REPO")"
 log_xml="$(xml_escape "$LOGDIR")"
 temp_plist="$(mktemp "$(dirname "$PLIST")/.${LABEL}.XXXXXX")"
-trap 'rm -f "$temp_plist"' EXIT
+backup_plist=""
+trap 'rm -f "$temp_plist"; if [[ -n "$backup_plist" ]]; then rm -f "$backup_plist"; fi' EXIT
 headless_arg=""
 out_log=out.log
 err_log=err.log
@@ -63,7 +83,39 @@ cat > "$temp_plist" <<EOF
 </plist>
 EOF
 plutil -lint "$temp_plist"
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-mv -f "$temp_plist" "$PLIST"
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+if [[ -e "$PLIST" ]]; then
+    backup_plist="$(mktemp "$(dirname "$PLIST")/.${LABEL}.backup.XXXXXX")"
+    cp -p "$PLIST" "$backup_plist"
+fi
+stop_agent
+restore_agent() {
+    if [[ -n "$backup_plist" ]]; then
+        if ! mv -f "$backup_plist" "$PLIST"; then
+            echo "recovery failed: old definition retained at $backup_plist" >&2
+            backup_plist=""
+            return 1
+        fi
+        backup_plist=""
+        if "$was_loaded" && ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+            echo "recovery failed: could not register old definition for $LABEL" >&2
+            return 1
+        fi
+    else
+        rm -f "$PLIST"
+        if "$was_loaded"; then
+            echo "recovery failed: no old definition for $LABEL" >&2
+            return 1
+        fi
+    fi
+}
+if ! mv -f "$temp_plist" "$PLIST"; then
+    echo "failed to place new definition for $LABEL" >&2
+    restore_agent || true
+    exit 1
+fi
+if ! launchctl bootstrap "gui/$(id -u)" "$PLIST"; then
+    echo "failed to register new definition for $LABEL" >&2
+    restore_agent || true
+    exit 1
+fi
 echo "installed $LABEL (logs: $LOGDIR)"
