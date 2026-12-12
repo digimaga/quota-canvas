@@ -175,13 +175,15 @@ export default function (pi: ExtensionAPI): void {
   };
   const acquire = async (gate: Gate, ctx: ExtensionContext, signal: AbortSignal): Promise<{ held: Lease; deadline: number }> => {
     if (ctx.hasUI) ctx.ui.setStatus("ds-gate", "GX10 待ち: 順番確認中");
+    const statusController = new AbortController();
+    const statusSignal = AbortSignal.any([signal, statusController.signal]);
     let polling = false;
     let finished = false;
     const update = async () => {
       if (polling || signal.aborted) return;
       polling = true;
       try {
-        const status = await gateRequest<Status>(gate, "/gate/status", undefined, signal);
+        const status = await gateRequest<Status>(gate, "/gate/status", undefined, statusSignal);
         if (!finished && !signal.aborted && ctx.hasUI) ctx.ui.setStatus("ds-gate", waitingText(status, gate.client));
       } catch { /* Acquire reports the authoritative failure. */ }
       finally { polling = false; }
@@ -207,7 +209,7 @@ export default function (pi: ExtensionAPI): void {
       // ゲートは発行時から TTL を数える。FIFO で待った時間は含めず、受信時刻から通信の遅れ分の余裕を引く
       const ttlMs = result.ttl * 1000;
       return { held: result, deadline: Date.now() + ttlMs - Math.min(5000, ttlMs / 10) };
-    } finally { clearTimeout(timeoutTimer!); finished = true; clearInterval(timer); clearStatus(ctx); }
+    } finally { clearTimeout(timeoutTimer!); finished = true; clearInterval(timer); statusController.abort(); clearStatus(ctx); }
   };
   const startHeartbeat = (gate: Gate, ctx: ExtensionContext, held: Lease, epoch: number, initialDeadline: number) => {
     const ttlMs = held.ttl * 1000;

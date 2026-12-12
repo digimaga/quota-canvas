@@ -294,6 +294,21 @@ test("acquire TTL is not consumed by the FIFO wait", async () => withFixture(asy
   assert.equal(f.calls.filter((p: string) => p === "/gate/release").length, 1);
 }));
 
+test("completed acquire cancels its unfinished status request", async () => withFixture(async (f) => {
+  let statusAborted = false;
+  f.setHandler(async (path: string, options: RequestInit) => {
+    if (path === "/gate/status") {
+      try { return await hanging(options.signal as AbortSignal); }
+      finally { statusAborted = true; }
+    }
+    if (path === "/gate/acquire") return Response.json({ lease_id: "lease", ttl: 60 });
+    return Response.json({});
+  });
+  await f.handlers.before_provider_request({}, f.ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(statusAborted, true);
+}));
+
 test("missing ctx.signal still aborts when acquire fails", async () => withFixture(async (f) => {
   f.setHandler(async (path: string) => {
     if (path === "/gate/acquire") return new Response("{}", { status: 409 });
