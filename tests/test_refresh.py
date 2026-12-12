@@ -255,6 +255,45 @@ def test_run_defers_refetch_to_30s_after_last_fetch(monkeypatch, tmp_path):
     assert 30.0 <= calls[1][0] < 35.0  # 延期分は前回の取得の 30 秒後に 1 回だけ
 
 
+def test_refresh_handled_timestamp_waits_for_fetch_completion(monkeypatch, tmp_path):
+    clock = FakeClock(limit=70)
+    request = tmp_path / "refresh-request"
+    clock.plan = [(2.0, request.touch), (33.0, request.touch)]
+    _patch_clock(monkeypatch, clock)
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    class ClockDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (base + timedelta(seconds=clock.now)).astimezone(tz)
+
+    monkeypatch.setattr(cli, "datetime", ClockDateTime)
+    calls, written = [], []
+
+    def fetch_all(now=None, enabled=None):
+        calls.append(clock.now)
+        clock.now += 0.8
+        return [ProviderUsage("claude", "Claude", [], None, now)]
+
+    monkeypatch.setattr(providers, "fetch_all", fetch_all)
+    monkeypatch.setattr(cli, "write_status", lambda payload, *a, **k: written.append((clock.now, payload)))
+    monkeypatch.setattr(cli, "write_frame", lambda *a, **k: None)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text("[display]\npaused = true\n" + CONFIG_TOML, encoding="utf-8")
+    with pytest.raises(StopLoop):
+        cli.main(["--config", str(cfg), "--no-screen", "--history", str(tmp_path / "history.jsonl"), "run"])
+    before = [p for at, p in written if 2 <= at < calls[1]]
+    after = [p for at, p in written if at >= calls[1] + 0.8]
+    assert before and all(p["refresh_handled_at"] is None for p in before)
+    handled = after[0]["refresh_handled_at"]
+    assert handled == (base + timedelta(seconds=calls[1] + 0.8)).isoformat(timespec="microseconds")
+    assert datetime.fromisoformat(handled) > datetime.fromisoformat(after[0]["updated_at"])
+    deferred_again = [p for at, p in written if 33 <= at < calls[2]]
+    assert deferred_again and all(p["refresh_handled_at"] == handled for p in deferred_again)
+    final = next(p for at, p in written if at >= calls[2] + 0.8)
+    assert final["refresh_handled_at"] == (base + timedelta(seconds=calls[2] + 0.8)).isoformat(timespec="microseconds")
+
+
 def test_run_refetches_when_request_is_30s_after_last_fetch(monkeypatch, tmp_path):
     request = tmp_path / "refresh-request"
     # t=0 に取得 → t=36 に反映要求: 30 秒以上あいたので取り直す

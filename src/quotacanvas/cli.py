@@ -854,7 +854,8 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
                      service_status: Optional[List[Dict[str, Any]]] = None,
                      hook_runner: Optional[HookRunner] = None,
                      burn: Optional[Dict[str, Any]] = None,
-                     recommendation_mode: Optional[dict] = None) -> None:
+                     recommendation_mode: Optional[dict] = None,
+                     refresh_handled_at: Optional[datetime] = None) -> None:
     """status.json と frame.png を書く (app 連携用、docs/app-contract.md)。
     書けなくても run は止めない。layout は render に渡した配置 (None = 自動配置)、
     recommendation は recommend.recommend の返り値 (None = 推奨なし)、
@@ -888,6 +889,8 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
                                recommendation=recommendation, all_windows=all_windows,
                                burn=burn, previous=previous, off=off,
                                service_status=service_status)
+        payload["refresh_handled_at"] = (refresh_handled_at.isoformat(timespec="microseconds")
+                                         if refresh_handled_at is not None else None)
         if recommendation_mode is not None:
             payload["recommendation_mode"] = recommendation_mode
         write_status(payload)
@@ -2485,6 +2488,7 @@ def main(argv=None) -> int:
     last_fetch: Optional[float] = None  # 最後に利用量を取り直した monotonic 時刻
     last_local_fetch: Optional[float] = None  # 最後にローカル枠だけを取り直した monotonic 時刻
     deferred_fetch: Optional[float] = None  # 延期した反映要求で取り直す monotonic 時刻
+    refresh_handled_at: Optional[datetime] = None
     reset_fetches = ResetFetches()  # リセット境界ごとの追加取得の予定 (1 回だけ)
     # 公式 status 源 (Claude / Codex / Gemini) の障害情報。利用量の取得とは
     # 別の間隔 (service_status.STATUS_INTERVAL = 30 分、失敗時は 5 分) で
@@ -2639,6 +2643,8 @@ def main(argv=None) -> int:
                 # しないので、その provider は次の成功まで境界を残す。
                 reset_before = _boundary_usages(cfg, boundary_usages)
                 usages = poller.fetch(now)
+                if requested or deferred_fetch is not None:
+                    refresh_handled_at = datetime.now(timezone.utc)
                 boundary_usages = poller.boundary_usages
                 reset_fetches.mark_result(reset_before, boundary_usages, now)
                 last_fetch = time.monotonic()
@@ -2728,7 +2734,8 @@ def main(argv=None) -> int:
                     # 一時停止中: 画面には何も送らず status.json だけ更新する (frame.png はそのまま)
                     _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
                                      recommendation=rec, all_windows=windows_all,
-                                     service_status=service_entries, hook_runner=hook_runner, burn=burn, recommendation_mode=rec_mode)
+                                     service_status=service_entries, hook_runner=hook_runner, burn=burn, recommendation_mode=rec_mode,
+                                     refresh_handled_at=refresh_handled_at)
                 elif sleeping:
                     # Mac が眠っている: 黒 1 枚と明るさ 0 を送ってからは黙る
                     # (frame.png はそのまま、status.json は更新し続ける)
@@ -2737,7 +2744,8 @@ def main(argv=None) -> int:
                             guard.dimmed = _sleep_screen(screen)
                     _write_app_files(cfg, cards, visible_usages, now, None, layout=layout,
                                      recommendation=rec, all_windows=windows_all,
-                                     service_status=service_entries, hook_runner=hook_runner, burn=burn, recommendation_mode=rec_mode)
+                                     service_status=service_entries, hook_runner=hook_runner, burn=burn, recommendation_mode=rec_mode,
+                                     refresh_handled_at=refresh_handled_at)
                 else:
                     # ロックは USB 操作 (_open_screen / 明るさ / 送画) の短い区間だけで
                     # 使う。render と status.json への書き込みはロックの外で行う。
@@ -2775,7 +2783,8 @@ def main(argv=None) -> int:
                     # 送ったフレームだけ frame.png に書く (黒で消したときはそのまま)
                     _write_app_files(cfg, cards, visible_usages, now, sent, layout=layout,
                                      recommendation=rec, all_windows=windows_all, offset=shift,
-                                     service_status=service_entries, hook_runner=hook_runner, burn=burn, recommendation_mode=rec_mode)
+                                     service_status=service_entries, hook_runner=hook_runner, burn=burn, recommendation_mode=rec_mode,
+                                     refresh_handled_at=refresh_handled_at)
                 next_draw = time.monotonic() + redraw
             # 待ち時間を 1 秒刻みに分け、設定変更・反映要求・スリープ状態の変化を監視する。
             # 次の描画期限・次のローカル取得時刻・延期した取り直しの最も早いものまで待つ

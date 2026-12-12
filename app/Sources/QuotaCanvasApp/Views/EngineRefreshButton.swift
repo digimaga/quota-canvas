@@ -6,9 +6,11 @@ import SwiftUI
 enum RefreshConfirmation {
     enum State { case waiting, current, unconfirmed }
 
-    static func state(requestedAt: Date, updatedAt: Date?, now: Date) -> State {
-        if let updatedAt, updatedAt > requestedAt, updatedAt <= now { return .current }
-        return now.timeIntervalSince(requestedAt) >= 6 ? .unconfirmed : .waiting
+    static func state(requestedAt: Date, updatedAt: Date?, refreshHandledAt: Date? = nil,
+                      hasRefreshHandledAt: Bool = false, now: Date) -> State {
+        let confirmedAt = hasRefreshHandledAt ? refreshHandledAt : updatedAt
+        if let confirmedAt, confirmedAt > requestedAt, confirmedAt <= now { return .current }
+        return now.timeIntervalSince(requestedAt) >= 45 ? .unconfirmed : .waiting
     }
 }
 
@@ -57,8 +59,10 @@ struct EngineRefreshButton: View {
             confirmation = .waiting
             while true {
                 await reload()
+                let status = StatusStore.loadStatusSnapshot()
                 let state = RefreshConfirmation.state(requestedAt: requestedAt,
-                    updatedAt: StatusStore.loadStatusSnapshot()?.updatedAt, now: Date())
+                    updatedAt: status?.updatedAt, refreshHandledAt: status?.refreshHandledAt,
+                    hasRefreshHandledAt: status?.hasRefreshHandledAt ?? false, now: Date())
                 confirmation = state
                 if state != .waiting { break }
                 try await Task.sleep(nanoseconds: 1_000_000_000)

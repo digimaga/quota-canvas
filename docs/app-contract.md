@@ -25,6 +25,7 @@ bundled engine, falling back to `~/dev/quota-canvas/.venv/bin/quota-canvas` if a
 ```json
 {
   "updated_at": "2026-10-24T21:30:00+09:00",
+  "refresh_handled_at": "2026-10-24T21:29:59.123456+09:00",
   "paused": false,
   "gauge": "remaining",
   "layout": [
@@ -132,6 +133,12 @@ bundled engine, falling back to `~/dev/quota-canvas/.venv/bin/quota-canvas` if a
   `auto_refresh_started_at` tracks only consecutive failures reporting automatic refresh.
   The failure classification is saved only in `status.json`, not in `last-good.json`.
   Routing continues to use `windows`.
+
+- `refresh_handled_at` — the time a fetch responding to a refresh request completed,
+  in ISO 8601 with microseconds and a timezone. It is `null` until such a fetch has
+  completed since engine startup, stays unchanged during deferred requests and redraws,
+  and advances even when the fetch reports an error. Older engines omit this field;
+  clients may fall back to `updated_at` only when the field is absent.
 
 - `fetched_at` on a card — optional; when the card's data was actually fetched from the
   service. Unlike the top-level `updated_at` (bumped on every redraw), it does not move

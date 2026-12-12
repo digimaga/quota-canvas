@@ -11,6 +11,8 @@ private func isExtraAccount(_ provider: String?) -> Bool {
 
 struct EngineStatus: Decodable {
     var updatedAtRaw: String?
+    var refreshHandledAtRaw: String?
+    var hasRefreshHandledAt: Bool
     var paused: Bool?
     var gauge: String?
     var cards: [StatusCard]?
@@ -33,6 +35,7 @@ struct EngineStatus: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case updatedAtRaw = "updated_at"
+        case refreshHandledAtRaw = "refresh_handled_at"
         case paused, gauge, cards, errors, balances, layout, colors
         case recommendation, resetCredits = "reset_credits"
         case routing, windows
@@ -46,6 +49,8 @@ struct EngineStatus: Decodable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         updatedAtRaw = try c.decodeIfPresent(String.self, forKey: .updatedAtRaw)
+        hasRefreshHandledAt = c.contains(.refreshHandledAtRaw)
+        refreshHandledAtRaw = try? c.decodeIfPresent(String.self, forKey: .refreshHandledAtRaw)
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused)
         gauge = try c.decodeIfPresent(String.self, forKey: .gauge)
         cards = try c.decodeIfPresent([StatusCard].self, forKey: .cards)
@@ -74,6 +79,12 @@ struct EngineStatus: Decodable {
     var updatedAt: Date? {
         guard let raw = updatedAtRaw else { return nil }
         return ISO8601Support.parse(raw)
+    }
+
+    var refreshHandledAt: Date? {
+        guard let raw = refreshHandledAtRaw else { return nil }
+        return try? Date.ISO8601FormatStyle(timeZoneSeparator: .colon,
+                                           includingFractionalSeconds: true).parse(raw)
     }
 }
 
