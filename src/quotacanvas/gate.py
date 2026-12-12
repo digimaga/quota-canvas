@@ -445,7 +445,7 @@ def _strict_state(path: Path, kind: str) -> Any:
             display = "~/" + str(path.relative_to(Path.home()))
         except ValueError:
             display = str(path)
-        raise OSError(f"状態ファイル {display} を読み取れません。ファイルを退避して再実行してください") from exc
+        raise OSError(t("routing.state_unreadable", path=display)) from exc
 
 
 def load_burn(path: Path, now: Optional[datetime] = None, *, strict: bool = False) -> Dict[str, Any]:

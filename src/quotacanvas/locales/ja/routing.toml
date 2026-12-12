@@ -4,6 +4,8 @@
 usage = "usage: quota-canvas routing line [--json] | quota-canvas routing check <ワーカー名> [--json] | quota-canvas routing local-check <名前> | quota-canvas routing burn [ワーカー名 on|off [--until HH:MM|ISO]] | quota-canvas routing mode [NAME standard|burn|off] [--until HH:MM|ISO] [--json] | quota-canvas routing hook [--event NAME]"
 state_error = "routing の状態を保存できません: {detail}"
 
+state_unreadable = "状態ファイル {path} を読み取れません。ファイルを退避して再実行してください"
+
 [gate]
 burn_indefinite = "使い切り"
 disabled = "監視のみ"

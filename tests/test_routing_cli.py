@@ -1258,13 +1258,19 @@ def test_mode_transition_preserves_error_when_rollback_fails(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('kind', ['burn', 'off'])
-def test_corrupt_mode_state_error_explains_recovery(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize('language', ['ja', 'en'])
+def test_corrupt_mode_state_error_explains_recovery(tmp_path, monkeypatch, kind, language):
     monkeypatch.setenv('HOME', str(tmp_path))
     path = gate.BURN_PATH if kind == 'burn' else gate.OFF_PATH
     path.write_text('{ broken', encoding='utf-8')
     before = path.read_bytes()
-    rc, _, err = _run(tmp_path, ['routing', 'mode', 'grok', 'standard'])
+    config = _write_config(tmp_path / 'language.toml')
+    config.write_text(config.read_text().replace('language = "ja"', f'language = "{language}"'))
+    rc, _, err = _run(tmp_path, ['routing', 'mode', 'grok', 'standard'], config=config)
     assert rc == 2
     assert '~/' + path.name in err
-    assert '退避' in err and '再実行' in err
+    if language == 'ja':
+        assert '退避' in err and '再実行' in err
+    else:
+        assert 'Move the file aside' in err and 'run the command again' in err
     assert path.read_bytes() == before
