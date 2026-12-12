@@ -20,6 +20,7 @@ final class NotificationCoordinator: ObservableObject {
 
     @Published private(set) var error: String?
     private var planningError: String?
+    private var formattingErrors: [String: String] = [:]
     private var deliveryErrors: [String: String] = [:]
     private let client: EngineClient
     private let enabled: () -> Bool
@@ -91,18 +92,18 @@ final class NotificationCoordinator: ObservableObject {
     var hasPendingWork: Bool { !queue.isEmpty || !undelivered.isEmpty }
 
     private func updateError() {
-        error = planningError ?? deliveryErrors.keys.sorted().first.flatMap { deliveryErrors[$0] }
+        error = planningError ?? formattingErrors.keys.sorted().first.flatMap { formattingErrors[$0] }
+            ?? deliveryErrors.keys.sorted().first.flatMap { deliveryErrors[$0] }
     }
 
     private func drain() async {
         while !queue.isEmpty {
             // Keep the head in place across suspension: enqueue can only append on MainActor.
             let item = queue[0]
-            let planned: [NotificationPresentation.Planned]
+            let candidates: [NotificationCandidate]
             do {
-                let candidates = try await client.notificationCandidates(previous: item.previous, current: item.current,
-                                                                          now: item.now, notified: readKeys())
-                planned = try candidates.map { try NotificationPresentation.format($0, now: item.now) }
+                candidates = try await client.notificationCandidates(previous: item.previous, current: item.current,
+                                                                      now: item.now, notified: readKeys())
             } catch {
                 planningError = error.localizedDescription
                 updateError()
@@ -111,6 +112,17 @@ final class NotificationCoordinator: ObservableObject {
                 break
             }
             planningError = nil
+            var planned: [NotificationPresentation.Planned] = []
+            for candidate in candidates {
+                do {
+                    planned.append(try NotificationPresentation.format(candidate, now: item.now))
+                } catch {
+                    let message = "Notification \(candidate.key): \(error.localizedDescription)"
+                    formattingErrors[candidate.key] = message
+                    NSLog("%@", message)
+                    recordKeys([candidate.key])
+                }
+            }
             updateError()
             queue.removeFirst()
             await deliver(planned)
@@ -126,7 +138,10 @@ final class NotificationCoordinator: ObservableObject {
     /// 再送する。受理済み（記録済み）のキーは再送しない。
     private func deliver(_ planned: [NotificationPresentation.Planned]) async {
         if planned.isEmpty {
-            guard enabled(), available() else { return }
+            guard enabled(), available() else {
+                dropUndelivered()
+                return
+            }
             guard await authorized() else {
                 dropUndelivered()
                 return
@@ -141,6 +156,7 @@ final class NotificationCoordinator: ObservableObject {
         // false のときは呼ばない。
         if !enabled() || !available() {
             recordWithoutDelivery(planned.map(\.key))
+            dropUndelivered()
             return
         }
         guard await authorized() else {
