@@ -2547,7 +2547,7 @@ struct RegressionTests {
         check(restoredData == oldData, "old definition is restored")
         failOldBootstrap = true
         do { try fakeAgent.install(screen: false, bundle: "/example/engine"); fatalError("expected failure") }
-        catch { check(error.localizedDescription.contains("restoration failed"), "restoration failure is reported") }
+        catch { check((error as? AgentError)?.kind == .restorationFailed, "restoration failure is reported") }
         runningAgents = [oldAgent]
         failNewBootstrap = false
         let writeFailureAgent = AppEngineAgent(agentsDir: agentTestDir, logDir: agentTestDir, runner: { args in
@@ -2563,7 +2563,7 @@ struct RegressionTests {
         catch { check(runningAgents == [oldAgent], "write failure restores the old agent") }
         let commandStart = Date()
         do { _ = try AppEngineAgent.runCommand(URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 0.1); fatalError("expected timeout") }
-        catch { check(error.localizedDescription.contains("timed out") && Date().timeIntervalSince(commandStart) < 3, "command timeout stops the child") }
+        catch { check((error as? AgentError)?.kind == .timeout && Date().timeIntervalSince(commandStart) < 3, "command timeout stops the child") }
 
         // WU-L2: out-of-order completions must not replace newer results.
         var requests = ViewRequestTracker()
@@ -2670,6 +2670,79 @@ struct RegressionTests {
         staleFailure.finishSave(field: .credits, generation: old, succeeded: false)
         check(staleFailure.unconfirmed.contains(.credits), "late failed save remains unconfirmed")
 
+        try testMissingAgentDefinition()
+        try testAgentErrorTranslations()
+
         print("Regression checks: \(checks) passed")
     }
+    static func testMissingAgentDefinition() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = "com.digimaga.quota-canvas.app"
+        var running: Set<String> = [target]
+        var commands: [String] = []
+        var missingReports: [String] = []
+        let agent = AppEngineAgent(agentsDir: dir, logDir: dir, runner: { args in
+            let label = args.last!.components(separatedBy: "/").last!.replacingOccurrences(of: ".plist", with: "")
+            commands.append(args[0] + ":" + label)
+            switch args[0] {
+            case "print": return (running.contains(label) ? 0 : 1, "")
+            case "bootout": running.remove(label); return (0, "")
+            case "bootstrap": running.insert(label); return (0, "")
+            default: fatalError("unexpected command")
+            }
+        }, reportMissing: { missingReports.append($0) })
+        try agent.install(screen: true, bundle: "/example/engine")
+        check(missingReports == [target], "missing definition is recorded")
+        check(running == [target], "missing target plist is repaired without a duplicate")
+        check(FileManager.default.fileExists(atPath: dir.appendingPathComponent(target + ".plist").path),
+              "missing target plist is recreated")
+        check(commands.contains("bootout:" + target) && commands.contains("bootstrap:" + target),
+              "missing target is stopped before it is registered again")
+
+        let other = "com.digimaga.quota-canvas.app-headless"
+        try FileManager.default.removeItem(at: dir.appendingPathComponent(target + ".plist"))
+        running = [other]
+        commands = []
+        do { try agent.install(screen: true, bundle: "/example/engine"); fatalError("expected missing definition") }
+        catch { check((error as? AgentError)?.kind == .missingDefinition, "missing other definition is rejected") }
+        check(running == [other] && !commands.contains(where: { $0.hasPrefix("bootout:") }),
+              "missing other definition leaves existing registration untouched")
+
+        running = [target]
+        commands = []
+        let failing = AppEngineAgent(agentsDir: dir, logDir: dir, runner: { args in
+            let name = args.last!.components(separatedBy: "/").last!.replacingOccurrences(of: ".plist", with: "")
+            switch args[0] {
+            case "print": return (running.contains(name) ? 0 : 1, "")
+            case "bootout": running.remove(name); return (0, "")
+            case "bootstrap": running.insert(name); return (0, "")
+            default: fatalError("unexpected command")
+            }
+        }, writer: { _, _ in throw CocoaError(.fileWriteNoPermission) }, reportMissing: { _ in })
+        do { try failing.install(screen: true, bundle: "/example/engine"); fatalError("expected write failure") }
+        catch { check((error as? AgentError)?.kind == .restorationFailed, "missing definition prevents restoration and is reported") }
+        check(running.isEmpty, "failed repair does not start a duplicate")
+    }
+
+    static func testAgentErrorTranslations() throws {
+        let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_CANVAS_TEST_REPO"]!)
+        let translations = [
+            ("コマンド出力を保存できません。", "Could not save command output."),
+            ("launchctl が時間切れになり、停止できませんでした。", "The launchctl command timed out and could not be stopped."),
+            ("launchctl の実行が時間切れになりました。", "The launchctl command timed out."),
+            ("以前の定義が見つからないため復旧できません: %@", "Cannot restore the previous definition because it is missing: %@"),
+            ("%@ コマンドが実行中の可能性があるため、復旧を見送りました。", "%@ Restoration was skipped because the command may still be running."),
+            ("%@ 復旧にも失敗しました: %@", "%@ Restoration also failed: %@"),
+        ]
+        for language in ["ja", "en"] {
+            let bundle = Bundle(url: root.appendingPathComponent("app/Resources/\(language).lproj"))!
+            for (key, english) in translations {
+                let translated = bundle.localizedString(forKey: key, value: "MISSING", table: nil)
+                check(translated == (language == "ja" ? key : english), "agent error message is translated for \(language)")
+            }
+        }
+    }
+
 }
