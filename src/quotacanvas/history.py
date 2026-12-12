@@ -82,15 +82,20 @@ def decode_line(line: str) -> Optional[Sample]:
         at = _parse_iso(obj["t"])
         if at is None:
             return None
+        if not isinstance(obj.get("w"), str) or isinstance(obj.get("u"), bool):
+            return None
         used = float(obj["u"])
         if not math.isfinite(used):
             return None  # NaN/inf は JSON としても表示値としても扱わない
         resets_raw = obj.get("r")
+        resets = _parse_iso(resets_raw)
+        if resets_raw is not None and resets is None:
+            return None
         return Sample(
-            str(obj["w"]),
+            obj["w"],
             at,
             used,
-            _parse_iso(resets_raw) if resets_raw else None,
+            resets,
         )
     except (KeyError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
         return None

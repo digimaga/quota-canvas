@@ -21,9 +21,8 @@ def _parse_iso(value: Any) -> Optional[datetime]:
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     try:
-        parsed = datetime.fromisoformat(text)
+        return _as_utc(datetime.fromisoformat(text))
     except (ValueError, OverflowError):
         return None
-    return _as_utc(parsed)
 
 

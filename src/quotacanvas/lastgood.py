@@ -76,11 +76,15 @@ def _decode_window(provider: str, entry: Any) -> Optional[Window]:
     if not isinstance(entry, dict):
         return None  # 壊れた要素 (文字列など) はその窓だけ飛ばす
     try:
-        key = str(entry["key"])
-        label = str(entry["label"])
+        key = entry["key"]
+        label = entry["label"]
+        if not isinstance(key, str) or not isinstance(label, str):
+            return None
         raw_used = entry["used_percent"]
         raw_length = entry["length"]
     except (KeyError, TypeError):
+        return None
+    if isinstance(raw_used, bool) or isinstance(raw_length, bool):
         return None
     try:
         used = float(raw_used)
@@ -93,7 +97,11 @@ def _decode_window(provider: str, entry: Any) -> Optional[Window]:
                     _safe_repr(raw_used), _safe_repr(raw_length))
         return None
     resets_at = _parse_iso(entry.get("resets_at"))
+    if entry.get("resets_at") is not None and resets_at is None:
+        return None
     part_of = entry.get("part_of")      # キーが無い古いファイルは None
+    if part_of is not None and not isinstance(part_of, str):
+        return None
     # NaN/inf をそのまま Window に入れると、表示や再保存で非標準 JSON になる。
     # length は timedelta の範囲外だと OverflowError でここより下が落ちるため、
     # 非有限・範囲外はその窓だけ警告付きで除外する (起動を止めない)。
@@ -119,17 +127,18 @@ def _decode_window(provider: str, entry: Any) -> Optional[Window]:
         used,
         resets_at,
         length,
-        None if part_of is None else str(part_of),
+        part_of,
     )
 
 
 def _decode_credit(entry: Any) -> Optional[ResetCredit]:
     try:
-        return ResetCredit(
-            str(entry.get("title") or ""),
-            _parse_iso(entry.get("granted_at")),
-            _parse_iso(entry.get("expires_at")),
-        )
+        granted = _parse_iso(entry.get("granted_at"))
+        expires = _parse_iso(entry.get("expires_at"))
+        if (entry.get("granted_at") is not None and granted is None) or \
+                (entry.get("expires_at") is not None and expires is None):
+            return None
+        return ResetCredit(str(entry.get("title") or ""), granted, expires)
     except (AttributeError, TypeError, ValueError):
         return None
 
@@ -156,7 +165,12 @@ def _decode_usage(provider: str, entry: Any) -> Optional[ProviderUsage]:
     if not isinstance(entry, dict):
         return None
     try:
+        fetched_at = _parse_iso(entry.get("fetched_at"))
+        if entry.get("fetched_at") is not None and fetched_at is None:
+            return None
         retry_after = entry.get("retry_after")
+        if isinstance(retry_after, bool):
+            retry_after = None
         if retry_after is not None:
             try:
                 retry_after = float(retry_after)
@@ -175,7 +189,7 @@ def _decode_usage(provider: str, entry: Any) -> Optional[ProviderUsage]:
             windows=[w for w in (_decode_window(provider, e) for e in entry.get("windows") or [])
                      if w is not None],
             error=entry.get("error"),
-            fetched_at=_parse_iso(entry.get("fetched_at")),
+            fetched_at=fetched_at,
             reset_credits=[c for c in (_decode_credit(e) for e in entry.get("reset_credits") or [])
                            if c is not None],
             retry_after=retry_after,

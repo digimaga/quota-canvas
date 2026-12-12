@@ -73,12 +73,18 @@ def decode_entry(obj: Any) -> Optional[ClosedPeriod]:
     closed_at = _parse_iso(obj.get("closed_at"))
     if closed_at is None:
         return None
+    if not isinstance(obj.get("window_id"), str) or isinstance(obj.get("used"), bool):
+        return None
+    resets_raw = obj.get("resets_at")
+    resets = _parse_iso(resets_raw)
+    if resets_raw is not None and resets is None:
+        return None
     used = float(obj["used"])
     if not math.isfinite(used):
         return None  # NaN/inf は「前回の使用率」として扱わない
     return ClosedPeriod(
-        str(obj["window_id"]),
-        _parse_iso(obj.get("resets_at")),
+        obj["window_id"],
+        resets,
         used,
         closed_at,
     )
