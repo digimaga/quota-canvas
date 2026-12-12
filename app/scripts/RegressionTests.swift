@@ -2306,6 +2306,71 @@ struct RegressionTests {
             beforeEdit: srSplitStash, confirmedSlots: srOtherCol.slots).isEmpty,
               "a stash is not restored into a different column")
 
+        // WU-L1: freshness must agree with the Python engine in both views.
+        for (offset, stale) in [(120.0, false), (120.1, true), (86400.0, true), (-300.0, false), (-300.1, true)] {
+            let stamp = now.addingTimeInterval(offset)
+            check(StatusStore.engineIsStale(updatedAt: stamp, now: now) == stale, "engine timestamp boundary \(offset)")
+            check(RoutingSettingsView.verdictIsStale(stamp, now: now) == stale, "routing timestamp boundary \(offset)")
+        }
+        check(RoutingSettingsView.verdictIsStale(nil, now: now), "missing routing timestamp is stale")
+
+        let frameDir = dir.appendingPathComponent("overlay-test")
+        try FileManager.default.createDirectory(at: frameDir, withIntermediateDirectories: true)
+        let frameURL = frameDir.appendingPathComponent("frame.png")
+        let desktopURL = frameDir.appendingPathComponent("desktop.png")
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aXcAAAAASUVORK5CYII=")!
+        try png.write(to: frameURL)
+        try Data("broken".utf8).write(to: desktopURL)
+        if case let .image(_, identity) = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
+            check(identity.url == frameURL, "broken desktop falls back to current frame identity")
+        } else { check(false, "broken desktop falls back to frame") }
+        try FileManager.default.removeItem(at: frameURL)
+        if case .unavailable = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
+            check(true, "missing frame is unavailable")
+        } else { check(false, "missing frame is unavailable") }
+
+        var disabledKeys = Set<String>()
+        var disabledEnabled = true
+        var disabledPosts = 0
+        let disabledRetry = NotificationCoordinator(client: client, enabled: { disabledEnabled }, available: { true },
+            readKeys: { disabledKeys }, recordKeys: { disabledKeys.formUnion($0) }, authorized: { true },
+            post: { _ in disabledPosts += 1; throw EngineError(message: "delivery failed") })
+        disabledRetry.enqueue(previous: nil, current: current, now: now)
+        await disabledRetry.waitUntilIdle()
+        check(disabledRetry.error != nil, "failed notification remains pending")
+        disabledEnabled = false
+        disabledRetry.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await disabledRetry.waitUntilIdle()
+        check(disabledRetry.error == nil && !disabledRetry.hasPendingWork && disabledKeys.count == 1,
+              "disabling records and clears pending notifications")
+        disabledEnabled = true
+        disabledRetry.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await disabledRetry.waitUntilIdle()
+        check(disabledPosts == 1, "re-enabling does not retry discarded notification")
+
+        let mixedScript = dir.appendingPathComponent("mixed-notifications")
+        let mixedPython = #"""
+        #!/usr/bin/python3
+        import json, sys
+        payload = json.load(sys.stdin)
+        candidates = [{"key":"bad", "kind":"future_kind"},
+                      {"key":"good", "kind":"relogin", "name":"Example"}]
+        print(json.dumps({"candidates": [x for x in candidates if x["key"] not in payload["notified"]]}))
+        """#
+        try Data(mixedPython.utf8).write(to: mixedScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mixedScript.path)
+        var mixedKeys = Set<String>()
+        var mixedPosts: [String] = []
+        let mixed = NotificationCoordinator(client: EngineClient(enginePathOverride: mixedScript.path),
+            enabled: { true }, available: { true }, readKeys: { mixedKeys },
+            recordKeys: { mixedKeys.formUnion($0) }, authorized: { true }, post: { mixedPosts.append($0.key) })
+        mixed.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        mixed.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await mixed.waitUntilIdle()
+        check(mixedPosts == ["good"] && mixedKeys == ["bad", "good"], "bad candidate does not stop or duplicate good notifications")
+        check(mixed.error?.contains("future_kind") == true && !mixed.hasPendingWork,
+              "bad candidate failure is visible and does not block later plans")
+
         print("Regression checks: \(checks) passed")
     }
 }

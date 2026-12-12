@@ -101,8 +101,13 @@ final class StatusStore: ObservableObject {
     }
 
     static func engineIsStale(updatedAt: Date?, now: Date) -> Bool {
-        guard let updatedAt else { return true }
-        return now.timeIntervalSince(updatedAt) > staleInterval
+        timestampIsStale(updatedAt, now: now, maxAge: staleInterval)
+    }
+
+    static func timestampIsStale(_ timestamp: Date?, now: Date, maxAge: TimeInterval) -> Bool {
+        guard let timestamp else { return true }
+        let age = now.timeIntervalSince(timestamp)
+        return age < -120 || age > maxAge
     }
 
     private struct ReadResult {

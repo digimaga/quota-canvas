@@ -205,15 +205,18 @@ final class DesktopOverlayController {
         let desktopAttributes = try? FileManager.default.attributesOfItem(atPath: desktopURL.path)
         let desktopModified = desktopAttributes?[.modificationDate] as? Date
         let useDesktop = desktopModified.map { frameModified.timeIntervalSince($0) <= 15 } ?? false
-        let selectedURL = useDesktop ? desktopURL : url
-        let attributes = useDesktop ? desktopAttributes : frameAttributes
-        guard let attributes, let modified = attributes[.modificationDate] as? Date,
-              let size = (attributes[.size] as? NSNumber)?.uint64Value else { return .unavailable }
-        let identity = FrameIdentity(modified: modified, size: size, url: selectedURL)
-        if identity == previous { return .unchanged }
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        guard let source = CGImageSourceCreateWithURL(selectedURL as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, options) else { return .unavailable }
-        return .image(image, identity)
+        let candidates = useDesktop ? [(desktopURL, desktopAttributes), (url, Optional(frameAttributes))]
+                                    : [(url, Optional(frameAttributes))]
+        for (selectedURL, attributes) in candidates {
+            guard let attributes, let modified = attributes[.modificationDate] as? Date,
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value else { continue }
+            let identity = FrameIdentity(modified: modified, size: size, url: selectedURL)
+            if identity == previous { return .unchanged }
+            guard let source = CGImageSourceCreateWithURL(selectedURL as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, options) else { continue }
+            return .image(image, identity)
+        }
+        return .unavailable
     }
 }
