@@ -75,7 +75,11 @@ if "$engine"; then
     cp -R "$REPO/src" "$BUILD_SRC/src"
     find "$BUILD_SRC/src" -type d \( -name __pycache__ -o -name '*.egg-info' \) -prune -exec rm -rf {} +
     "$PYTHON" -I -m pip install --no-cache-dir --no-compile --only-binary=:all: --require-hashes -r "$REPO/requirements/app-lock.txt"
-    "$PYTHON" -I -m pip install --no-cache-dir --no-compile --no-deps "$BUILD_SRC"
+    "$PYTHON" -I -m pip install --no-cache-dir --no-compile --only-binary=:all: --require-hashes -r "$REPO/requirements/app-build-lock.txt"
+    "$PYTHON" -I "$ROOT/scripts/check-engine-deps.py" "$BUILD_SRC/pyproject.toml" "$REPO/requirements/app-build-lock.txt" --build
+    "$PYTHON" -I -m pip check
+    "$PYTHON" -I -m pip install --no-cache-dir --no-compile --no-build-isolation --no-deps "$BUILD_SRC"
+    "$PYTHON" -I -m pip uninstall -y setuptools wheel packaging
     "$PYTHON" -I "$ROOT/scripts/check-engine-deps.py" "$BUILD_SRC/pyproject.toml" "$REPO/requirements/app-lock.txt"
     "$PYTHON" -I -m pip check
     rm -rf "$BUILD_SRC"
@@ -124,6 +128,9 @@ SCRIPT
         "$ENGINE/python/bin/idle3" "$ENGINE/python/bin/idle3.13" \
         "$ENGINE/python/bin/quota-canvas" "$ENGINE/python/bin/turzx" "$ENGINE/python/bin/turing-screen"
     find "$ENGINE/python" -type d -name __pycache__ -prune -exec rm -rf {} +
+
+    # Verify imports after removing build tools, using the Python shipped in the app.
+    "$PYTHON" -I -B -c 'import turingscreencli.transport, PIL, usb, Crypto, quotacanvas.cli'
 
     # Sign each bundled Mach-O before sealing the app.
     while IFS= read -r -d '' file; do
