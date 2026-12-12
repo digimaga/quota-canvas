@@ -148,9 +148,28 @@ struct RegressionTests {
     }
 
     @MainActor static func main() async throws {
+        testPythonFixtureAvailability()
+        try await testConfigLossRetry()
+        try testRefreshAndMuseActionID()
+        testValidationAndFreshness()
+        try testRoutingModelLedger()
+        try testStatusCardColors()
+        try testRoutingWorkerWindows()
+        try testLayoutRestoration()
+        try testLayoutSecondBar()
+        try testLayoutWindowChoices()
+        try testResolvedLayoutWindows()
+        try testEngineStatusDecoding()
+        try await testLargeEngineIO()
+        try await testEngineIntegration()
+    }
+
+    static func testPythonFixtureAvailability() {
         check(FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"),
               "the Python executable required by the regression fixtures is available")
-        try await testConfigLossRetry()
+    }
+
+    @MainActor static func testRefreshAndMuseActionID() throws {
         let museNow = Date(timeIntervalSince1970: 1_800_000_000)
         testRefreshConfirmation()
         try testMuseReplacement()
@@ -163,6 +182,9 @@ struct RegressionTests {
         let museInterval = MuseUsagePoller.refreshRetryInterval
         check(!MuseUsagePoller.shouldRefreshActionId(status: 409, lastFailedRefresh: museNow.addingTimeInterval(-museInterval + 1), now: museNow), "muse waits after a failed refresh")
         check(MuseUsagePoller.shouldRefreshActionId(status: 409, lastFailedRefresh: museNow.addingTimeInterval(-museInterval), now: museNow), "muse refreshes again after the interval")
+    }
+
+    @MainActor static func testValidationAndFreshness() {
         check(RoutingSettingsView.isValidWorkerName("worker-1.a_b"), "valid worker name")
         check(RoutingSettingsView.isValidWorkerName(String(repeating: "a", count: 40)), "40 characters")
         check(!RoutingSettingsView.isValidWorkerName(""), "empty worker name")
@@ -178,7 +200,9 @@ struct RegressionTests {
         check(!RoutingSettingsView.verdictIsStale(freshnessNow.addingTimeInterval(-300), now: freshnessNow), "fresh threshold")
         check(RoutingSettingsView.verdictIsStale(freshnessNow.addingTimeInterval(-301), now: freshnessNow), "stale threshold")
         check(RoutingSettingsView.verdictIsStale(nil, now: freshnessNow), "missing timestamp")
+    }
 
+    @MainActor static func testRoutingModelLedger() throws {
         // routing.models（モデル台帳）: 一覧は model_order 順、enabled が無い古い
         // JSON は true。enabled の更新は台帳の他のキーを壊さない。
         var ledger = try ConfigDocument(data: Data(#"""
@@ -234,8 +258,9 @@ struct RegressionTests {
         check(rolesB?["enabled"] as? Bool == false && rolesB?["roles"] as? [String] == ["impl"]
               && rolesModels?["model_order"] as? [String] == ["a", "b"],
               "setting roles leaves other entries and model_order untouched")
+    }
 
-
+    @MainActor static func testStatusCardColors() throws {
         // 監視のみのカード: monitor_only が true なら状態色ではなく専用色。無い・型違いは通常色。
         let monitorCards = try JSONDecoder().decode([StatusCard].self, from: Data(#"""
         [{"id":"a:w","status":"spare","status_label":"監視のみ","monitor_only":true},
@@ -280,7 +305,9 @@ struct RegressionTests {
               "a monitor-only over card does not raise the warning dot")
         check(StatusColor.worstStatus(of: [burnCards[6]]) == "exhausted",
               "a burn-mode exhausted card still raises the warning dot")
+    }
 
+    @MainActor static func testRoutingWorkerWindows() throws {
         // routing.workers[].window（代表窓）と残り % 表示: 半端な小数は四捨五入、
         // 代表窓のラベルが分かるときは括弧で添える。window は型違いなら nil。
         let windowWorkers = try JSONDecoder().decode([RoutingWorkerStatus].self, from: Data(#"""
@@ -331,7 +358,9 @@ struct RegressionTests {
         check(RoutingSettingsView.fallbackWindowLabel(for: "opencode:5h") == "5時間"
               && RoutingSettingsView.fallbackWindowLabel(for: "glm:30d") == "30日",
               "hour and day suffixes fall back to localized labels")
+    }
 
+    @MainActor static func testLayoutRestoration() throws {
         let configPanels = [
             ConfigDocument.PanelConfig(main: "alpha:week", subs: ["alpha:day"], size: "large"),
             ConfigDocument.PanelConfig(main: "", subs: nil, size: "small"),
@@ -359,7 +388,9 @@ struct RegressionTests {
         let matchingStatus = try JSONDecoder().decode([LayoutPanel].self, from: Data(#"[{"main":"alpha:week","size":"large","subs":["alpha:resolved"]}]"#.utf8))
         let matching = LayoutSettingsView.restoreLayout(config: configPanels, status: matchingStatus)
         check(matching.resolvedSubs["alpha:week"] == ["alpha:resolved"], "matching status supplies resolved subs")
+    }
 
+    @MainActor static func testLayoutSecondBar() throws {
         // second_bar（小パネルの 2 本目のバー）: nil = キー省略（自動）、true/false は
         // 往復で保持。large では書き出さない。NSNull・型違いは nil。
         let secondBarDoc = try ConfigDocument(data: Data(#"{"layout":{"panels":[{"main":"alpha:week","size":"large","second_bar":true},{"main":"beta:day","size":"small","second_bar":true},{"main":"gamma:day","size":"small","second_bar":false},{"main":"delta:day","size":"small"},{"main":"epsilon:day","size":"small","second_bar":null},{"main":"zeta:day","size":"small","second_bar":"yes"}]}}"#.utf8))
@@ -413,7 +444,9 @@ struct RegressionTests {
               && !LayoutSettingsView.acceptsSecondBar("calendar") && !LayoutSettingsView.acceptsSecondBar("local:x")
               && !LayoutSettingsView.acceptsSecondBar("") && !LayoutSettingsView.acceptsSecondBar(nil),
               "second bar is offered for windows and services but not calendar or local")
+    }
 
+    @MainActor static func testLayoutWindowChoices() throws {
         // ローカル LLM サーバー ([providers.local.<名前>]) は主枠の候補に出る。
         // 表示名は label、無ければ名前。enabled = false と壊れた形の台は外す。
         // サブ窓の候補には出さない。
@@ -498,7 +531,9 @@ struct RegressionTests {
               && LayoutSettingsView.secondWindowCandidates(main: "local:gx10", windows: subWindows, selected: nil).isEmpty
               && LayoutSettingsView.secondWindowCandidates(main: nil, windows: subWindows, selected: nil).isEmpty,
               "no second window for calendar, local or empty main")
+    }
 
+    @MainActor static func testResolvedLayoutWindows() throws {
         // main がサービス ID のとき、エンジンが自動で選ぶ実際のメイン窓（最長、
         // 同長は key=="weekly"）は 2 本目に選べないので候補から除く。
         // 内訳窓（partOf）も出さない。窓 ID 指定では main 自身だけを除く。
@@ -637,7 +672,9 @@ struct RegressionTests {
                                                   resolvedMain: "opencode:weekly").map(\.id)
               == ["opencode:5h", "opencode:weekly", "opencode:daily", "opencode:weekly_a"],
               "a substituted main window is not offered as a new sub but stays removable")
+    }
 
+    @MainActor static func testEngineStatusDecoding() throws {
         let statusJSON = #"{"updated_at":"2026-10-28T12:00:00Z","cards":[{"id":"one","fetched_at":"2026-10-28T10:00:00Z"},{"id":"two","fetched_at":42},{"id":"three"}]}"#
         let decoded = try JSONDecoder().decode(EngineStatus.self, from: Data(statusJSON.utf8))
         let reference = ISO8601Support.parse("2026-10-28T12:00:30Z")!
@@ -692,13 +729,18 @@ struct RegressionTests {
         check(accountsStatus.resetCredits?.keys.sorted() == ["glm"], "menu bar hides extra account reset credits")
         check(accountsStatus.routing?.workers?.compactMap(\.name) == ["glm", "other"],
               "menu bar hides routing with extra account providers or window providers only")
+    }
 
+    @MainActor static func testLargeEngineIO() async throws {
         let input = Data(repeating: 65, count: 1_000_000)
         let code = "import sys; sys.stderr.buffer.write(b'e'*1000000); sys.stderr.flush(); sys.stdout.buffer.write(b'o'*1000000); sys.stdout.flush(); data=sys.stdin.buffer.read(); sys.stdout.buffer.write(str(len(data)).encode())"
         let output = try await EngineClient(enginePathOverride: "/usr/bin/python3").run(["-c", code], stdin: input)
         check(output.count == 1_000_007, "large stdout")
         check(String(data: output.suffix(7), encoding: .utf8) == "1000000", "large stdin")
+    }
 
+    // 共有する一時ファイルとタイムアウト設定は、最後の試験が終わってから逆順に片付ける。
+    @MainActor static func testEngineIntegration() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -716,6 +758,138 @@ struct RegressionTests {
         try Data(python.utf8).write(to: script)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
         let client = EngineClient(enginePathOverride: script.path)
+        try await testConcurrentConfigUpdates(client: client)
+        let now = ISO8601Support.parse("2026-01-01T00:00:00Z")!
+        let current = Data(#"{"cards":[{"id":"glm:5h","provider":"glm","name":"GLM","status":"over","resets_at":"2026-01-02T00:00:00Z"}],"reset_credits":{"glm":[{"title":"reset","expires_at":"2026-01-02T00:00:00Z"}]}}"#.utf8)
+        let previous = Data(#"{"cards":[{"id":"glm:5h","status":"go","resets_at":"2026-01-02T00:00:00Z"}]}"#.utf8)
+        try await testNotificationPlanning(client: client, now: now, current: current, previous: previous)
+        await testNotificationDelivery(dir: dir, client: client, now: now, current: current)
+        try await testNotificationPlanningRetry(dir: dir, now: now, current: current)
+        try testMenuCardOrdering()
+        try testBurnDeadlines()
+        try await testRoutingModeChanges()
+        await testVerdictPolling()
+
+        let stateLaunched = Date(timeIntervalSince1970: 1_800_000_000)
+        try testAppStateSerialization(stateLaunched: stateLaunched)
+        let stateDir = dir.appendingPathComponent("app-state-test")
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        try testAppStateWriting(stateDir: stateDir, stateLaunched: stateLaunched)
+
+        let coordDir = dir.appendingPathComponent("muse-coordinator")
+        try FileManager.default.createDirectory(at: coordDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: coordDir) }
+        try await testMuseCredentialCoordination(coordDir: coordDir)
+
+        testServiceWindowSelection()
+        try await testServiceSettingsSaveResync()
+
+        let resyncDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: resyncDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: resyncDir) }
+        let (resyncClient, applyOnceFails) = try await testServiceSettingsSaveRecovery(resyncDir: resyncDir)
+
+        await testRoutingSettingsReload()
+        testDisplaySettingsControlState()
+        try await testLayoutSettingsSaveResync()
+
+        let layoutResyncDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: layoutResyncDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: layoutResyncDir) }
+        try await testLayoutSettingsSaveRecovery(layoutResyncDir: layoutResyncDir, applyOnceFails: applyOnceFails)
+
+        // MARK: swift-engine 担当分の追加テスト（指摘 1〜5）
+
+        testNotificationPlanningSchedule(now: now)
+        testBundledAgentActions()
+        testEngineDefaultTimeouts()
+        let savedGrace = EngineClient.killGrace
+        let savedReadTimeout = EngineClient.readTimeout
+        defer {
+            EngineClient.killGrace = savedGrace
+            EngineClient.readTimeout = savedReadTimeout
+        }
+        await testEngineTimeoutCutoffs()
+
+        EngineClient.readTimeout = savedReadTimeout
+        var reviewFailures: [String] = []
+        if EngineClient.readTimeout != savedReadTimeout { reviewFailures.append("default timeout was not restored") }
+
+        // 指摘 1 (2 回目): 孫プロセスが stdout / stderr を握ったまま残っても、
+        // 子の終了後 readGrace で読み取りを打ち切り、continuation が完了する。
+        // （直し前は readDataToEndOfFile が EOF を待って止まり、run が戻らない）
+        let savedReadGrace = EngineClient.readGrace
+        let savedKillGrace = EngineClient.killGrace
+        defer {
+            EngineClient.readGrace = savedReadGrace
+            EngineClient.killGrace = savedKillGrace
+        }
+        EngineClient.readGrace = 0.6
+        EngineClient.killGrace = 0.3
+        let gcDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: gcDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: gcDir) }
+        let grandchildScript = try await testGrandchildPipesAndGroupTimeout(gcDir: gcDir)
+
+        // 指摘 1〜3 (3 回目): fd の所有管理・stdin の期限付き nonblocking 書き込み・
+        // SIGPIPE 抑制。
+        let savedStdinGrace = EngineClient.stdinWriteGrace
+        defer { EngineClient.stdinWriteGrace = savedStdinGrace }
+        EngineClient.stdinWriteGrace = 0.6
+
+        let testRepo = try await testEngineStdinAndPipeCleanup(
+            gcDir: gcDir, grandchildScript: grandchildScript, reviewFailures: &reviewFailures)
+        testDetectionTimeoutBudgets()
+        await testNotificationAuthorizationAndRetry(client: client, now: now)
+        testLastWindowSelection()
+
+        let srNoSplits = [Bool](repeating: false, count: LayoutSettingsView.columnCount)
+        testLayoutSubStashing()
+        testLayoutSubsAfterSplitEdits(srNoSplits: srNoSplits)
+
+        try await testEngineSourceChangeDuringUpdate(gcDir: gcDir)
+        try await testEngineResponseContract(gcDir: gcDir)
+        try testSessionHookPartialOutput(gcDir: gcDir, testRepo: testRepo)
+        try await testStaleEngineConfigSaves(gcDir: gcDir)
+        testEngineTimestampFreshness(now: now)
+        try testDesktopOverlayFrameFallback(dir: dir)
+        await testDisabledNotificationRetry(client: client, current: current, now: now)
+
+        try await testBoundedDeliveryFailures(dir: dir, now: now)
+
+        try await testNotificationsWithUnknownKind(dir: dir, now: now)
+
+        // 初回配置は復元後も検出が終わるまで編集できない。
+        let initialLayout = try ConfigDocument(data: Data(#"{"layout":{"panels":[{"main":"alpha:week","size":"large"},{"main":"beta:day","size":"large"},{"main":"gamma:day","size":"large"}]}}"#.utf8))
+        testLayoutEditingDuringDetection(initialLayout: initialLayout)
+        let suiteName = "quota-canvas-regression-\(UUID().uuidString)"
+        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        testConfirmedDisplayLanguage(defaults: isolatedDefaults, suiteName: suiteName)
+        let blockedStateDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("block".utf8).write(to: blockedStateDir)
+        defer { try? FileManager.default.removeItem(at: blockedStateDir) }
+        testStateWriteFailure(directory: blockedStateDir)
+        // Agent switching is exercised with isolated files and a fake launchctl.
+        let agentTestDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: agentTestDir) }
+        try FileManager.default.createDirectory(at: agentTestDir, withIntermediateDirectories: true)
+        try testAgentSwitching(directory: agentTestDir)
+        testDetectionAndWindowSelection()
+        try testFrameReadDuringReplacement(dir: dir)
+        try await testMuseCredentialDeletion()
+        testRoutingSaveConfirmation()
+        try await testStalePauseUpdate(resyncClient: resyncClient, savedReadTimeout: savedReadTimeout)
+        await testRoutingSaveRetry()
+        try testMissingAgentDefinition()
+        try testAgentErrorTranslations()
+        try await testPauseDisplay()
+        testRoutingReloadErrors()
+        try await testLayoutRestorationBeforeDetection(initialLayout: initialLayout)
+        print("Regression checks: \(checks) passed")
+    }
+
+    @MainActor static func testConcurrentConfigUpdates(client: EngineClient) async throws {
         async let pause = client.updateConfig { $0.paused = true }
         async let brightness = client.updateConfig { $0.brightness = 25 }
         _ = try await (pause, brightness)
@@ -728,10 +902,9 @@ struct RegressionTests {
         _ = try await client.updateConfig { $0.paused = false }
         let saved = try await client.saveChanges(from: original, to: edited)
         check(!saved.paused && saved.brightness == 40, "draft merges with latest through Python CLI")
+    }
 
-        let now = ISO8601Support.parse("2026-01-01T00:00:00Z")!
-        let current = Data(#"{"cards":[{"id":"glm:5h","provider":"glm","name":"GLM","status":"over","resets_at":"2026-01-02T00:00:00Z"}],"reset_credits":{"glm":[{"title":"reset","expires_at":"2026-01-02T00:00:00Z"}]}}"#.utf8)
-        let previous = Data(#"{"cards":[{"id":"glm:5h","status":"go","resets_at":"2026-01-02T00:00:00Z"}]}"#.utf8)
+    @MainActor static func testNotificationPlanning(client: EngineClient, now: Date, current: Data, previous: Data) async throws {
         let first = try await client.notificationCandidates(previous: nil, current: current, now: now, notified: [])
         check(first.count == 1 && first[0].kind == "credit", "first snapshot only credit")
         let boundary = Data(#"{"reset_credits":{"glm":[{"expires_at":"2026-01-01T00:00:00Z"}]}}"#.utf8)
@@ -760,7 +933,9 @@ struct RegressionTests {
         check(leftoverPlanned.body.contains("週間") && leftoverPlanned.body.contains("25%")
               && leftoverPlanned.body.contains("リセット"),
               "leftover notification body names the window, projected percent and reset")
+    }
 
+    @MainActor static func testNotificationDelivery(dir: URL, client: EngineClient, now: Date, current: Data) async {
         var keys = Set<String>()
         var isEnabled = false
         var isAuthorized = true
@@ -813,6 +988,9 @@ struct RegressionTests {
         broken.enqueue(previous: nil, current: current, now: now)
         await broken.waitUntilIdle()
         check(keys.isEmpty && broken.error != nil, "planning failure is visible and records no key")
+    }
+
+    @MainActor static func testNotificationPlanningRetry(dir: URL, now: Date, current: Data) async throws {
         // A real CLI wrapper fails once, then forwards to the actual Python engine.
         let flakyPython = #"""
         #!/usr/bin/python3
@@ -913,6 +1091,9 @@ struct RegressionTests {
         failureCoordinator.enqueue(previous: nil, current: current, now: now)
         await failureCoordinator.waitUntilIdle()
         check(failureCoordinator.error == nil && failureKeys.count == 2, "same key acceptance resolves delivery error")
+    }
+
+    @MainActor static func testMenuCardOrdering() throws {
         let menuCards = try JSONDecoder().decode([StatusCard].self, from: Data("""
             [{"id":"claude:weekly","provider":"claude"},{"id":"claude:5h","provider":"claude"},
              {"id":"codex:weekly","provider":"codex"},{"id":"gemini:weekly","provider":"gemini"},
@@ -1028,7 +1209,9 @@ struct RegressionTests {
         check(fallbackMenu.map { $0.card.id ?? "" } == ["devin:weekly", "devin:free"]
               && fallbackMenu.map(\.inLayout) == [true, false],
               "a fallback panel places its main_window card in the popover")
+    }
 
+    @MainActor static func testBurnDeadlines() throws {
         // 使い切り期限: 当日は HH:mm、別日（数日先のリセットを含む）は MM/dd HH:mm。
         var burnCalendar = Calendar(identifier: .gregorian)
         burnCalendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
@@ -1074,7 +1257,9 @@ struct RegressionTests {
               "a multi-day ISO burn deadline displays its date and time")
         check(RoutingSettingsView.burnUntilText(for: burnModeEntries[3]) == nil,
               "non-burn modes have no burn deadline text")
+    }
 
+    @MainActor static func testRoutingModeChanges() async throws {
         // RoutingModeModel（振り分けタブのモード切り替え）を偽のクライアントで動かす。
         let routingClient = FakeRoutingModeClient()
         var scheduledReloads = 0
@@ -1160,7 +1345,9 @@ struct RegressionTests {
         await heldReload
         check(staleGateModel.modeEntries.count == 1 && staleGateModel.modeEntries[0].name == "w3",
               "a stale routingModes reply does not overwrite the setMode reply")
+    }
 
+    @MainActor static func testVerdictPolling() async {
         // pollVerdicts: sleep が投げるまで sleep → reload を繰り返す。
         var pollSleeps = 0
         var pollReloads = 0
@@ -1181,11 +1368,12 @@ struct RegressionTests {
             reload: { cancelledReloads += 1 })
         check(cancelledSleeps == 0 && cancelledReloads == 0,
               "a poll cancelled from the start never sleeps or reloads")
+    }
 
+    @MainActor static func testAppStateSerialization(stateLaunched: Date) throws {
         // app-state.json（エンジンの watchdog が読む生存状態）: キーと値の型、
         // user_quit の真偽。pid は Python 側で isinstance(int) を要求するので
         // 整数リテラルでなければならない。
-        let stateLaunched = Date(timeIntervalSince1970: 1_800_000_000)
         let stateRunning = AppStateFile.encode(bundlePath: "/Applications/QuotaCanvas.app",
                                                pid: 1234, launchedAt: stateLaunched, userQuit: false)
         let stateRunningJSON = try JSONSerialization.jsonObject(with: stateRunning) as? [String: Any]
@@ -1213,11 +1401,11 @@ struct RegressionTests {
               "a quit Apple Event (logout, system or another process) is not the user's quit")
         check(String(decoding: stateQuit, as: UTF8.self).contains("\"user_quit\":true"),
               "quit state serializes user_quit as a true literal")
+    }
 
+    @MainActor static func testAppStateWriting(stateDir: URL, stateLaunched: Date) throws {
         // write() は .app 以外の bundleURL では何も書かず、.app では存在しない
         // ディレクトリごと app-state.json を作る（原子的書き込み）。
-        let stateDir = dir.appendingPathComponent("app-state-test")
-        defer { try? FileManager.default.removeItem(at: stateDir) }
         let stateFile = stateDir.appendingPathComponent(AppStateFile.fileName)
         AppStateFile.write(userQuit: false, launchedAt: stateLaunched,
                            bundleURL: URL(fileURLWithPath: "/usr/local/bin/quota-canvas"),
@@ -1232,14 +1420,13 @@ struct RegressionTests {
               && writtenState?["pid"] as? Int == 4321
               && writtenState?["user_quit"] as? Bool == false,
               "state file holds the running app identity")
+    }
 
+    @MainActor static func testMuseCredentialCoordination(coordDir: URL) async throws {
         // MuseCredentialCoordinator: 削除と取得（muse-ingest）の直列化。削除は実行中の
         // 取得の完了を待ってからエンジンを呼び、削除中は新しい取得が始まらない。
         // これで muse-ingest --clear の後に古い・新しい取得が着地して
         // muse-usage.json（利用枠と「検出」表示）が復活しない。
-        let coordDir = dir.appendingPathComponent("muse-coordinator")
-        try FileManager.default.createDirectory(at: coordDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: coordDir) }
         let coordScript = coordDir.appendingPathComponent("engine")
         // 呼ばれた引数を QC_COORD_LOG に追記し、--delete（set-key muse --delete）は
         // release ファイルができるまで返らない（削除の進行を止めて状態を見る）。
@@ -1291,7 +1478,9 @@ struct RegressionTests {
         try Data().write(to: coordRelease)
         try await deleteTask2.value
         check(!coord2.deleting, "a muse delete clears the running mark when finished")
+    }
 
+    @MainActor static func testServiceWindowSelection() {
         // ServiceSettingsView.windowKeysForSave: Set の並びのまま config.toml に書かずに
         // 必ずソートする（Set の順で書くと保存ごとに順番が変わり、同じ内容の差分が付く）。
         check(ServiceSettingsView.windowKeysForSave(selected: ["win-b", "win-a"], all: ["win-a", "win-b", "win-c"])
@@ -1301,7 +1490,9 @@ struct RegressionTests {
               "a full window selection is stored as the empty array contract")
         check(ServiceSettingsView.windowKeysForSave(selected: [], all: ["win-a"]) == [],
               "an empty window selection keeps the empty array contract")
+    }
 
+    @MainActor static func testServiceSettingsSaveResync() async throws {
         // ServiceSettingsView.saveAndResync: 保存に失敗したら、失敗した編集の下書きでは
         // なく実際の設定の読み直しを画面に使う（下書きを残すと、それが次の保存の
         // original になり、差分なしとみなされて二度と送られない）。
@@ -1347,12 +1538,11 @@ struct RegressionTests {
               "a save and reload both failing keeps the unsaved edit on screen")
         check(!bothFailedMerge.synced.paused,
               "a save and reload both failing keeps the baseline for the next diff")
+    }
 
+    @MainActor static func testServiceSettingsSaveRecovery(resyncDir: URL) async throws -> (EngineClient, String) {
         // 実際の CLI でも確かめる: 保存と読み直しの両方が失敗したあと、復旧して
         // 別の項目を含む保存をすると、基準値からの差分に失敗した変更が入って届く。
-        let resyncDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: resyncDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: resyncDir) }
         try Data("[display]\npaused = false\nbrightness = 50\n".utf8)
             .write(to: resyncDir.appendingPathComponent("config.toml"))
         let resyncEngine = resyncDir.appendingPathComponent("engine")
@@ -1394,7 +1584,10 @@ struct RegressionTests {
         let recoveredConfig = try await resyncClient.getConfig()
         check(recoveredConfig.paused && recoveredConfig.brightness == 75,
               "the recovered engine config really contains the failed edit")
+        return (resyncClient, applyOnceFails)
+    }
 
+    @MainActor static func testRoutingSettingsReload() async {
         // 指摘: 振り分けタブの読み直しは、それより新しい操作の値を上書きしない。
         // 項目ごとの編集の世代（editGeneration）と、保存がまだ着地していない
         // 項目（pendingFields）で反映の可否を決める。
@@ -1518,7 +1711,9 @@ struct RegressionTests {
               && !earlyTracker.shouldApplyReload(.floor, reloadGeneration: earlyReloadGenerations[0])
               && earlyTracker.shouldApplyReload(.stale, reloadGeneration: earlyReloadGenerations[0]),
               "a reload started before save B landed keeps B's display and reverts only A")
+    }
 
+    @MainActor static func testDisplaySettingsControlState() {
         // 指摘（手直しラウンド）: 表示タブは保存失敗後の読み直しで doc / synced だけ
         // でなく操作部品の @State（brightness など）も確認済みの設定に揃える。
         var confirmedDisplay = ConfigDocument(object: [:])
@@ -1549,7 +1744,9 @@ struct RegressionTests {
               && noNightControls.nightStart == DisplaySettingsView.DisplayControlState.defaultNightStart
               && noNightControls.nightEnd == DisplaySettingsView.DisplayControlState.defaultNightEnd,
               "a config without night resets the night controls to their defaults")
+    }
 
+    @MainActor static func testLayoutSettingsSaveResync() async throws {
         // 指摘: 配置タブ（LayoutSettingsView）も同じ synced 方針。保存は
         // 「基準値 → 編集中の値」の差分。controlState(confirmed:status:) が
         // config → 表示値の変換（restoreLayout）を包んで初回読み込みと、
@@ -1679,12 +1876,11 @@ struct RegressionTests {
             outcome: layoutBothFailedOutcome, status: [])
         check(bothFailedControls == nil && emptySplitSplits[2] == true,
               "the failed layout draft stays on screen while the engine is unreachable")
+    }
 
+    @MainActor static func testLayoutSettingsSaveRecovery(layoutResyncDir: URL, applyOnceFails: String) async throws {
         // 実際の CLI でも確かめる: 配置の保存と読み直しが両方失敗したあと復旧して
         // 次の保存をすると、基準値からの差分に失敗した配置が入って届く。
-        let layoutResyncDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: layoutResyncDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: layoutResyncDir) }
         try Data("[display]\npaused = false\n".utf8)
             .write(to: layoutResyncDir.appendingPathComponent("config.toml"))
         let layoutEngine = layoutResyncDir.appendingPathComponent("engine")
@@ -1711,9 +1907,9 @@ struct RegressionTests {
         let layoutRecoveredConfig = try await layoutClient.getConfig()
         check(layoutRecoveredConfig.layoutPanels.map(\.main) == ["alpha:week"],
               "the recovered engine config really contains the failed placement")
+    }
 
-        // MARK: swift-engine 担当分の追加テスト（指摘 1〜5）
-
+    @MainActor static func testNotificationPlanningSchedule(now: Date) {
         // 指摘 4: 通知計画は内容が変わったとき、保留 work の再試行、もしくは
         // 低頻度の定期実行（planningRetryInterval）のときだけ起こす。
         let planCurrent = Data(#"{"cards":[]}"#.utf8)
@@ -1737,7 +1933,9 @@ struct RegressionTests {
                                                   lastPlanAt: now.addingTimeInterval(-StatusStore.planningRetryInterval),
                                                   hasPendingWork: false, now: now),
               "the periodic replan runs after the interval")
+    }
 
+    @MainActor static func testBundledAgentActions() {
         // 指摘 2: .app バンドルの外では LaunchAgent を一切調整しない。
         // bundledEnginePath が無い（swift run など）ことを無効化と誤認して
         // 常駐エンジンを bootout しないようにする。
@@ -1764,7 +1962,9 @@ struct RegressionTests {
         check(AppEngineAgent.agentAction(enabled: false, bundledEngine: agentBundle, selectedEngine: agentBundle,
                                          hasConflict: false, screen: true, inAppBundle: true) == .removeAll,
               "a disabled bundled engine removes the agents")
+    }
 
+    @MainActor static func testEngineDefaultTimeouts() {
         // 指摘 1: コマンドごとの既定タイムアウト。読み取りは短く、保存は長め、
         // detect（ネットワーク）はさらに長め。
         check(EngineClient.defaultTimeout(for: ["config", "--json"]) == EngineClient.readTimeout,
@@ -1787,15 +1987,11 @@ struct RegressionTests {
               "other commands use the read timeout")
         check(EngineClient.readTimeout < EngineClient.saveTimeout && EngineClient.saveTimeout < EngineClient.detectTimeout,
               "read, save and detect timeouts are ordered short to long")
+    }
 
+    @MainActor static func testEngineTimeoutCutoffs() async {
         // 指摘 1: SIGTERM を無視する子プロセスは猶予後に SIGKILL され、continuation が
         // 必ず一度だけ完了する（明示 timeout と既定 timeout の両方）。
-        let savedGrace = EngineClient.killGrace
-        let savedReadTimeout = EngineClient.readTimeout
-        defer {
-            EngineClient.killGrace = savedGrace
-            EngineClient.readTimeout = savedReadTimeout
-        }
         let ignoreTermCode = """
         import signal, time
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1825,25 +2021,9 @@ struct RegressionTests {
         }
         check(defaultTimeoutError?.contains("打ち切りました") == true,
               "run applies the default timeout when none is passed")
+    }
 
-        EngineClient.readTimeout = savedReadTimeout
-        var reviewFailures: [String] = []
-        if EngineClient.readTimeout != savedReadTimeout { reviewFailures.append("default timeout was not restored") }
-
-        // 指摘 1 (2 回目): 孫プロセスが stdout / stderr を握ったまま残っても、
-        // 子の終了後 readGrace で読み取りを打ち切り、continuation が完了する。
-        // （直し前は readDataToEndOfFile が EOF を待って止まり、run が戻らない）
-        let savedReadGrace = EngineClient.readGrace
-        let savedKillGrace = EngineClient.killGrace
-        defer {
-            EngineClient.readGrace = savedReadGrace
-            EngineClient.killGrace = savedKillGrace
-        }
-        EngineClient.readGrace = 0.6
-        EngineClient.killGrace = 0.3
-        let gcDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: gcDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: gcDir) }
+    @MainActor static func testGrandchildPipesAndGroupTimeout(gcDir: URL) async throws -> URL {
         let grandchildScript = gcDir.appendingPathComponent("grandchild-engine")
         try Data(#"""
         #!/bin/sh
@@ -1893,13 +2073,12 @@ struct RegressionTests {
         let stoppedSizeAgain = (try? Data(contentsOf: gcLog))?.count ?? 0
         check(stoppedSize > 0 && stoppedSize == stoppedSizeAgain,
               "the deadline stops the whole process group including the grandchild")
+        return grandchildScript
+    }
 
-        // 指摘 1〜3 (3 回目): fd の所有管理・stdin の期限付き nonblocking 書き込み・
-        // SIGPIPE 抑制。
-        let savedStdinGrace = EngineClient.stdinWriteGrace
-        defer { EngineClient.stdinWriteGrace = savedStdinGrace }
-        EngineClient.stdinWriteGrace = 0.6
-
+    @MainActor static func testEngineStdinAndPipeCleanup(
+        gcDir: URL, grandchildScript: URL, reviewFailures: inout [String]
+    ) async throws -> URL {
         // 指摘 2: 子は stdin を読まず、読み口を握る孫（python の Popen は fd 0 を
         // 子に継承する）を残してすぐ終わる。stdin は 8MB で pipe バッファ（64KB）を
         // 超えるので、blocking な書き込みは永遠に戻らない。子の終了後の猶予で
@@ -1977,6 +2156,15 @@ struct RegressionTests {
         } catch { unreadFailed = error.localizedDescription.contains("入力を送信できません") }
         check(unreadFailed, "unread stdin fails without SIGPIPE death")
 
+        try await testEnginePipeDescriptors(
+            grandchildScript: grandchildScript, stdinHolderScript: stdinHolderScript,
+            exitScript: exitScript, bigStdin: bigStdin)
+        return testRepo
+    }
+
+    @MainActor static func testEnginePipeDescriptors(
+        grandchildScript: URL, stdinHolderScript: URL, exitScript: URL, bigStdin: Data
+    ) async throws {
         // 指摘 1: EOF を迎えた読み口は open から外れるだけで閉じられていなかった。
         // 通常終了・エラー終了・stdin あり・読み取り打ち切り・書き込み打ち切りの
         // どの経路でも、実行の前後で開いている fd の数が増えないこと。
@@ -2008,7 +2196,9 @@ struct RegressionTests {
         let afterFdCount = openFdCount()
         check(baselineFdCount > 0 && afterFdCount == baselineFdCount,
               "pipe fds are closed exactly once on every path (before \(baselineFdCount), after \(afterFdCount))")
+    }
 
+    @MainActor static func testDetectionTimeoutBudgets() {
         // 指摘 2 (2 回目): detect の既定タイムアウトは detect_all の最悪直列時間を
         // 覆えること。12 サービス直列: HTTP 15s×10 + gemini 30s + muse 20s +
         // opendesign 51s ≒ 251s。muse の既定は RESOLVE_BUDGET=60s の解決を覆えること。
@@ -2016,7 +2206,9 @@ struct RegressionTests {
               "detect timeout covers the worst-case serial detect_all (~251s)")
         check(EngineClient.museTimeout >= 75,
               "muse timeout covers a full action-id resolve (RESOLVE_BUDGET 60s)")
+    }
 
+    @MainActor static func testNotificationAuthorizationAndRetry(client: EngineClient, now: Date) async {
         // 指摘 5: post に失敗した候補は undelivered に保持され、計画が同じキューを
         // 作り直せない読み取り（同じ status の再読み取り）で再送される。
         var lostKeys = Set<String>()
@@ -2128,7 +2320,9 @@ struct RegressionTests {
         await probe.waitUntilIdle()
         check(probeCalls == 0 && probeKeys.count == 1,
               "unavailable notifications record without asking for authorization")
+    }
 
+    @MainActor static func testLastWindowSelection() {
         // last-window: 窓が 2 つ以上あるサービスでは、チェックが 1 つだけのとき
         // その最後の 1 つを外させない（空配列 = 全窓表示に戻り、「チェックした
         // 窓だけ表示」と食い違うため）。全部隠したいときはサービスをオフにする。
@@ -2173,7 +2367,9 @@ struct RegressionTests {
               "an empty saved array still means all windows checked")
         check(ServiceSettingsView.effectiveWindowSelection(saved: ["win-b"], all: twoWindows) == ["win-b"],
               "a partial saved selection is shown as is")
+    }
 
+    @MainActor static func testLayoutSubStashing() {
         // MARK: subs-restore 担当分の追加テスト（split 切り替えでの明示サブの退避・復元）
         //
         // splitBinding・mainBinding・clearSlot・resetSubsToAuto・swapSlots・save の
@@ -2185,7 +2381,6 @@ struct RegressionTests {
             LayoutSettingsView.LayoutSlot(id: id, column: column, size: size,
                                           title: id, main: main, subs: subs)
         }
-        let srNoSplits = [Bool](repeating: false, count: LayoutSettingsView.columnCount)
 
         // 退避: 大スロットの明示 subs を「退避元の列 → 主枠の窓 ID」の組で覚える。
         // 自動（subs == nil）・主枠なし・小スロットは退避しない。同じ列・主枠は
@@ -2264,7 +2459,9 @@ struct RegressionTests {
             of: srSlot("c2:large", 2, "large", nil, nil), in: srDiscarded)
         check(srDiscarded == [3: ["delta:week": []]],
               "discarding a column without a stash leaves the others untouched")
+    }
 
+    @MainActor static func testLayoutSubsAfterSplitEdits(srNoSplits: [Bool]) {
         // split の往復（splitBinding の on → off と同じ呼び出し順）: 大 → 2 段で
         // 退避して消え、同じ主枠で 1 段に戻ると復元されて保存に載る。主枠が変わったら
         // 自動のまま（退避があっても主枠が違うと復元しない）。
@@ -2391,13 +2588,18 @@ struct RegressionTests {
               && srSwappedSaved.allSatisfy { $0.subs == nil },
               "swapped mains come back automatic in both columns")
 
+        testLayoutSubsAfterFailedSave(
+            srNoSplits: srNoSplits, srLargeIdx: srLargeIdx, srTopIdx: srTopIdx)
+    }
+
+    @MainActor static func testLayoutSubsAfterFailedSave(srNoSplits: [Bool], srLargeIdx: Int, srTopIdx: Int) {
         // 指摘 3・経路「save の失敗」: 小スロットを空にして退避を消した直後に保存が
         // 失敗し、読み直しで確認できた配置に小スロットの A が戻っても、退避は
         // 保存が最後に成功したときの状態に戻るので、1 段に戻すと subs が復元される。
         // save の失敗経路と同じ呼び出し順: revertedStash(beforeEdit: stashBeforeSave,
         // confirmedSlots: 読み直した配置のスロット)。
-        srSlots = LayoutSettingsView.emptySlots()
-        srSplits = srNoSplits
+        var srSlots = LayoutSettingsView.emptySlots()
+        var srSplits = srNoSplits
         srSlots[srLargeIdx].main = "alpha:week"
         srSlots[srLargeIdx].subs = ["alpha:day"]
         let srSplitStash = LayoutSettingsView.stashSubs(for: srSlots[srLargeIdx], into: [:])
@@ -2451,7 +2653,9 @@ struct RegressionTests {
         check(LayoutSettingsView.revertedStash(
             beforeEdit: srSplitStash, confirmedSlots: srOtherCol.slots).isEmpty,
               "a stash is not restored into a different column")
+    }
 
+    @MainActor static func testEngineSourceChangeDuringUpdate(gcDir: URL) async throws {
         // 1 回の設定更新では実行先の解決を途中で繰り返さない。
         let engineA = gcDir.appendingPathComponent("engine-a")
         let engineB = gcDir.appendingPathComponent("engine-b")
@@ -2471,7 +2675,9 @@ struct RegressionTests {
         catch is EngineSourceChanged { changedDuringUpdate = true }
         check(changedDuringUpdate && pathResolutions == 2 && !FileManager.default.fileExists(atPath: markerB.path),
               "a config update rejects an engine change before writing")
+    }
 
+    @MainActor static func testEngineResponseContract(gcDir: URL) async throws {
         // 子の応答契約と出力上限を一時 CLI で確認する。
         let emptyRefreshScript = gcDir.appendingPathComponent("empty-refresh")
         try Data("#!/bin/sh\nprintf '{}\\n'\n".utf8).write(to: emptyRefreshScript)
@@ -2497,7 +2703,9 @@ struct RegressionTests {
                 .run(["-c", "import sys; sys.stdout.write('x' * (9 * 1024 * 1024))"], timeout: 5)
         } catch { oversizedFailed = error.localizedDescription.contains("出力が上限を超えました") }
         check(oversizedFailed, "oversized output fails the run")
+    }
 
+    @MainActor static func testSessionHookPartialOutput(gcDir: URL, testRepo: URL) throws {
         let previousWorkingDirectory = FileManager.default.currentDirectoryPath
         check(FileManager.default.changeCurrentDirectoryPath(gcDir.path), "test changes its working directory")
         let hookScript = testRepo.appendingPathComponent("plugins/quota-canvas-routing/scripts/session-start.sh")
@@ -2516,6 +2724,9 @@ struct RegressionTests {
               "failed session hook discards partial output")
 
         check(FileManager.default.changeCurrentDirectoryPath(previousWorkingDirectory), "test restores its working directory")
+    }
+
+    @MainActor static func testStaleEngineConfigSaves(gcDir: URL) async throws {
         let staleDir = gcDir.appendingPathComponent("stale-config")
         try FileManager.default.createDirectory(at: staleDir, withIntermediateDirectories: true)
         let staleA = staleDir.appendingPathComponent("a")
@@ -2573,6 +2784,9 @@ struct RegressionTests {
         _ = try await staleClient.saveChanges(from: staleBaseline, to: staleDraft)
         check(FileManager.default.fileExists(atPath: writesA.path),
               "a draft can be saved to its original engine")
+    }
+
+    @MainActor static func testEngineTimestampFreshness(now: Date) {
         // WU-L1: freshness must agree with the Python engine in both views.
         for (offset, stale) in [(120.0, false), (120.1, true), (86400.0, true), (-300.0, false), (-300.1, true)] {
             let stamp = now.addingTimeInterval(offset)
@@ -2580,7 +2794,9 @@ struct RegressionTests {
             check(RoutingSettingsView.verdictIsStale(stamp, now: now) == stale, "routing timestamp boundary \(offset)")
         }
         check(RoutingSettingsView.verdictIsStale(nil, now: now), "missing routing timestamp is stale")
+    }
 
+    @MainActor static func testDesktopOverlayFrameFallback(dir: URL) throws {
         let frameDir = dir.appendingPathComponent("overlay-test")
         try FileManager.default.createDirectory(at: frameDir, withIntermediateDirectories: true)
         let frameURL = frameDir.appendingPathComponent("frame.png")
@@ -2595,7 +2811,9 @@ struct RegressionTests {
         if case .unavailable = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
             check(true, "missing frame is unavailable")
         } else { check(false, "missing frame is unavailable") }
+    }
 
+    @MainActor static func testDisabledNotificationRetry(client: EngineClient, current: Data, now: Date) async {
         var disabledKeys = Set<String>()
         var disabledEnabled = true
         var disabledPosts = 0
@@ -2614,9 +2832,9 @@ struct RegressionTests {
         disabledRetry.enqueue(previous: nil, current: Data("{}".utf8), now: now)
         await disabledRetry.waitUntilIdle()
         check(disabledPosts == 1, "re-enabling does not retry discarded notification")
+    }
 
-        try await testBoundedDeliveryFailures(dir: dir, now: now)
-
+    @MainActor static func testNotificationsWithUnknownKind(dir: URL, now: Date) async throws {
         let mixedScript = dir.appendingPathComponent("mixed-notifications")
         let mixedPython = #"""
         #!/usr/bin/python3
@@ -2643,18 +2861,17 @@ struct RegressionTests {
         await mixed.waitUntilIdle()
         check(mixed.error == nil && mixedPosts == ["good"] && mixedKeys == ["bad", "good"],
               "a later successful plan clears the formatting warning without resending")
+    }
 
-        // 初回配置は復元後も検出が終わるまで編集できない。
-        let initialLayout = try ConfigDocument(data: Data(#"{"layout":{"panels":[{"main":"alpha:week","size":"large"},{"main":"beta:day","size":"large"},{"main":"gamma:day","size":"large"}]}}"#.utf8))
+    @MainActor static func testLayoutEditingDuringDetection(initialLayout: ConfigDocument) {
         let restoredLayout = LayoutSettingsView.controlState(confirmed: initialLayout, status: [])
         check(LayoutSettingsView.panelsForSave(slots: restoredLayout.slots, splits: restoredLayout.splits).count == 3, "initial manual layout is restored")
         check(!LayoutSettingsView.canEdit(loading: true, busy: false), "detection blocks editing")
         check(LayoutSettingsView.canEdit(loading: false, busy: false), "detection completion permits editing")
         check(!LayoutSettingsView.canEdit(loading: false, busy: true), "saving blocks editing")
+    }
 
-        let suiteName = "quota-canvas-regression-\(UUID().uuidString)"
-        let isolatedDefaults = UserDefaults(suiteName: suiteName)!
-        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+    @MainActor static func testConfirmedDisplayLanguage(defaults isolatedDefaults: UserDefaults, suiteName: String) {
         for language in ["ja", "en", "auto"] {
             DisplaySettingsView.applyAppleLanguages(language, defaults: isolatedDefaults)
             let expected: [String]? = language == "auto" ? nil : [language]
@@ -2665,19 +2882,16 @@ struct RegressionTests {
         check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == ["ja"], "unconfirmed language does not replace confirmed language")
         DisplaySettingsView.applyAppleLanguages("en", defaults: isolatedDefaults)
         check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == ["en"], "reloaded confirmed language replaces previous value")
+    }
 
-        let blockedStateDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try Data("block".utf8).write(to: blockedStateDir)
-        defer { try? FileManager.default.removeItem(at: blockedStateDir) }
+    @MainActor static func testStateWriteFailure(directory blockedStateDir: URL) {
         var stateWriteError: String?
         AppStateFile.write(userQuit: true, launchedAt: Date(), bundleURL: URL(fileURLWithPath: "/example/Test.app"),
                            directory: blockedStateDir, report: { stateWriteError = $0 })
         check(stateWriteError != nil, "state write failures are reported")
+    }
 
-        // Agent switching is exercised with isolated files and a fake launchctl.
-        let agentTestDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: agentTestDir) }
-        try FileManager.default.createDirectory(at: agentTestDir, withIntermediateDirectories: true)
+    @MainActor static func testAgentSwitching(directory agentTestDir: URL) throws {
         let oldAgent = "com.digimaga.quota-canvas.app"
         let newAgent = "com.digimaga.quota-canvas.app-headless"
         let oldPath = agentTestDir.appendingPathComponent(oldAgent + ".plist")
@@ -2721,7 +2935,9 @@ struct RegressionTests {
         let commandStart = Date()
         do { _ = try AppEngineAgent.runCommand(URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 0.1); fatalError("expected timeout") }
         catch { check((error as? AgentError)?.kind == .timeout && Date().timeIntervalSince(commandStart) < 3, "command timeout stops the child") }
+    }
 
+    @MainActor static func testDetectionAndWindowSelection() {
         // WU-L2: out-of-order completions must not replace newer results.
         var requests = ViewRequestTracker()
         let firstRequest = requests.begin()
@@ -2736,7 +2952,9 @@ struct RegressionTests {
               == ["a", "b", "x"], "editing preserves undetected windows")
         check(ServiceSettingsView.effectiveWindowSelection(saved: ServiceSettingsView.allWindowKeys(),
               all: ["a", "b", "c"]) == ["a", "b", "c"], "explicit reset includes future windows")
+    }
 
+    @MainActor static func testFrameReadDuringReplacement(dir: URL) throws {
         let oldFrame = dir.appendingPathComponent("old-frame")
         let newFrame = dir.appendingPathComponent("new-frame")
         try Data("old".utf8).write(to: oldFrame)
@@ -2748,7 +2966,9 @@ struct RegressionTests {
         }
         check(frame.0 == Data("old".utf8) && frame.1.timeIntervalSince1970 == 1000,
               "frame bytes and date come from the same opened file after replacement")
+    }
 
+    @MainActor static func testMuseCredentialDeletion() async throws {
         enum DeleteTestError: Error { case failed }
         let deleteCoordinator = MuseCredentialCoordinator()
         var deleteSteps: [String] = []
@@ -2768,7 +2988,9 @@ struct RegressionTests {
             clearWebsiteData: { deleteSteps.append("website") },
             clearUsage: { deleteSteps.append("usage") })
         check(deleteSteps == ["key", "website", "usage"], "partial deletion can be retried")
+    }
 
+    @MainActor static func testRoutingSaveConfirmation() {
         let unresolved = RoutingSettingsView.RoutingSyncTracker()
         let failedGeneration = unresolved.beginSave(field: .credits)
         unresolved.finishSave(field: .credits, generation: failedGeneration, succeeded: false)
@@ -2779,6 +3001,9 @@ struct RegressionTests {
         check(unresolved.unconfirmed.contains(.credits), "older reload cannot confirm a newer edit")
         unresolved.finishSave(field: .credits, generation: newerGeneration, succeeded: true)
         check(!unresolved.unconfirmed.contains(.credits), "successful newer save confirms the edit")
+    }
+
+    @MainActor static func testStalePauseUpdate(resyncClient: EngineClient, savedReadTimeout: TimeInterval) async throws {
         check(MenuPopoverView.pauseTarget(displayed: false, actual: true) == nil,
               "stale pause display is never written")
         check(MenuPopoverView.pauseTarget(displayed: false, actual: false) == true,
@@ -2801,6 +3026,9 @@ struct RegressionTests {
         }
         let pauseAfter = try await resyncClient.getConfig().paused
         check(pauseMismatch && pauseAfter == pauseBefore, "stale pause action leaves configuration unchanged")
+    }
+
+    @MainActor static func testRoutingSaveRetry() async {
         for original in [false, true] {
             let state = RoutingSettingsView.RoutingSyncTracker()
             var displayed = !original
@@ -2826,11 +3054,9 @@ struct RegressionTests {
         staleFailure.finishSave(field: .credits, generation: newer, succeeded: true)
         staleFailure.finishSave(field: .credits, generation: old, succeeded: false)
         check(staleFailure.unconfirmed.contains(.credits), "late failed save remains unconfirmed")
+    }
 
-        try testMissingAgentDefinition()
-        try testAgentErrorTranslations()
-
-
+    @MainActor static func testPauseDisplay() async throws {
         check(MenuPopoverView.nextPauseOverride(confirmed: true, oldStatus: false, newStatus: true) == nil,
               "a changed status releases the cached pause display")
         check(MenuPopoverView.nextPauseOverride(confirmed: true, oldStatus: false, newStatus: false) == true,
@@ -2853,13 +3079,17 @@ struct RegressionTests {
         check(!existingPause && pauseFetchCount == 1
               && MenuPopoverView.pauseTarget(displayed: existingPause, actual: true) == nil,
               "an existing stale display is still checked before saving")
+    }
 
+    @MainActor static func testRoutingReloadErrors() {
         let reloadError = EngineError(message: "test reload failure")
         check(RoutingSettingsView.routingReloadError(reloadError, explicit: true)?.contains("test reload failure") == true,
               "an explicit routing reload failure is reported")
         check(RoutingSettingsView.routingReloadError(reloadError, explicit: false) == nil,
               "an automatic routing reload failure does not interrupt the user")
+    }
 
+    @MainActor static func testLayoutRestorationBeforeDetection(initialLayout: ConfigDocument) async throws {
         var loadSteps: [String] = []
         var duringLoad: LayoutSettingsView.LayoutControlState?
         let loadGate = DeliveryGate()
@@ -2894,8 +3124,8 @@ struct RegressionTests {
               && applyRestored!.lowerBound < detectCall!.lowerBound
               && detectCall!.lowerBound < detectFetch!.lowerBound,
               "the view load connects restoration before detection")
-        print("Regression checks: \(checks) passed")
     }
+
     static func testMissingAgentDefinition() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
