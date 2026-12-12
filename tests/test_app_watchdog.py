@@ -10,6 +10,8 @@ import json
 import os
 import sys
 from types import SimpleNamespace
+from pathlib import Path
+from contextlib import contextmanager
 
 import pytest
 
@@ -41,6 +43,10 @@ def calls(monkeypatch):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(app_watchdog.subprocess, "run", fake_run)
+    def fake_popen(args, **kw):
+        record.append(list(args))
+        return SimpleNamespace(returncode=0, wait=lambda timeout: 0)
+    monkeypatch.setattr(app_watchdog.subprocess, "Popen", fake_popen)
     return record
 
 
@@ -190,6 +196,7 @@ def test_open_failure_logs_warning_and_does_not_raise(tmp_path, monkeypatch,
         return SimpleNamespace(returncode=0, stdout=APP_COMM + "\n", stderr="")
 
     monkeypatch.setattr(app_watchdog.subprocess, "run", failing_run)
+    monkeypatch.setattr(app_watchdog.subprocess, "Popen", failing_run)
     with caplog.at_level("WARNING", logger="quotacanvas"):
         app_watchdog.check()  # 例外は外へ出さない
     assert "起動し直しに失敗" in caplog.text
@@ -239,41 +246,91 @@ def test_quit_wins_when_state_lock_is_held(tmp_path, monkeypatch, calls):
     assert _open_calls(calls) == []
 
 
-def test_two_watchdogs_share_reservation(tmp_path, monkeypatch):
+def _spawn_watchdog(directory, ready, opened):
+    from quotacanvas.platform_support.config_lock import config_lock
+
+    app_watchdog.APP_STATE_PATH = Path(directory) / "app-state.json"
+    app_watchdog.RELAUNCH_MARK_PATH = Path(directory) / "app-relaunch-at"
+    app_watchdog._last_attempt_at = None
+    sys.platform = "darwin"
+    os.kill = _dead_kill
+    def fake_popen(args, **kwargs):
+        opened.put(args)
+        return SimpleNamespace(returncode=0, wait=lambda timeout: 0)
+    app_watchdog.subprocess.Popen = fake_popen
+    @contextmanager
+    def observed_lock(path):
+        ready.put(True)
+        with config_lock(path):
+            yield
+    app_watchdog.config_lock = observed_lock
+    app_watchdog.check()
+
+
+def test_two_watchdogs_share_reservation(tmp_path):
     import multiprocessing
-    from contextlib import contextmanager
+    import queue
+    from quotacanvas.platform_support.config_lock import config_lock
+
+    bundle = tmp_path / "QuotaCanvas.app"
+    bundle.mkdir()
+    _write_state(tmp_path, bundle_path=str(bundle))
+    context = multiprocessing.get_context("spawn")
+    ready = context.Queue()
+    opened = context.Queue()
+    with config_lock(app_watchdog.APP_STATE_PATH):
+        workers = [context.Process(target=_spawn_watchdog, args=(str(tmp_path), ready, opened))
+                   for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for _ in workers:
+            assert ready.get(timeout=10)
+    for worker in workers:
+        worker.join(10)
+        assert worker.exitcode == 0
+    assert opened.get(timeout=2) == ["open", "-g", str(bundle)]
+    with pytest.raises(queue.Empty):
+        opened.get(timeout=0.2)
+
+
+def test_open_wait_releases_lock_and_timeout_keeps_reservation(tmp_path, monkeypatch, caplog):
+    import subprocess
+    import threading
     from quotacanvas.platform_support.config_lock import config_lock
 
     bundle = tmp_path / "QuotaCanvas.app"
     bundle.mkdir()
     _write_state(tmp_path, bundle_path=str(bundle))
     monkeypatch.setattr(os, "kill", _dead_kill)
-    context = multiprocessing.get_context("fork")
-    ready = context.Queue()
-    opened = context.Queue()
-    def fake_run(args, **kwargs):
-        if args[0] == "open":
-            opened.put(args)
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-    monkeypatch.setattr(app_watchdog.subprocess, "run", fake_run)
-    @contextmanager
-    def observed_lock(path):
-        ready.put(True)
-        with config_lock(path):
-            yield
-    monkeypatch.setattr(app_watchdog, "config_lock", observed_lock)
-    def run():
-        app_watchdog.check()
-    with config_lock(app_watchdog.APP_STATE_PATH):
-        workers = [context.Process(target=run) for _ in range(2)]
-        for worker in workers:
-            worker.start()
-        for _ in workers:
-            assert ready.get(timeout=5)
-    for worker in workers:
+    waiting, release, acquired = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    class SlowOpen:
+        returncode = None
+        def wait(self, timeout=None):
+            if timeout is not None:
+                calls.append(timeout)
+                waiting.set()
+                assert release.wait(5)
+                raise subprocess.TimeoutExpired("open", timeout)
+            return 0
+        def kill(self):
+            calls.append("kill")
+    monkeypatch.setattr(app_watchdog.subprocess, "Popen", lambda *a, **kw: SlowOpen())
+    worker = threading.Thread(target=app_watchdog.check)
+    worker.start()
+    assert waiting.wait(5)
+    def take_lock():
+        with config_lock(app_watchdog.APP_STATE_PATH):
+            acquired.set()
+    contender = threading.Thread(target=take_lock)
+    contender.start()
+    try:
+        assert acquired.wait(2), "open の完了待ち中にロックが解放されていない"
+    finally:
+        release.set()
         worker.join(5)
-        assert worker.exitcode == 0
-    assert opened.get(timeout=2) == ["open", "-g", str(bundle)]
-    import queue
-    with pytest.raises(queue.Empty):
-        opened.get(timeout=0.2)
+        contender.join(5)
+    assert calls == [30, "kill"]
+    assert "起動し直しに失敗" in caplog.text
+    app_watchdog.check()
+    assert calls == [30, "kill"]  # 時間切れでも5分間は再試行しない

@@ -86,10 +86,25 @@ def check() -> None:
 
 def _check() -> None:
     with config_lock(APP_STATE_PATH):
-        _check_locked()
+        launch = _check_locked()
+    if launch is None:
+        return
+    proc, bundle_path = launch
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        proc.wait()
+        log.warning("メニューバーアプリの起動し直しに失敗しました: %s", exc)
+        return
+    if proc.returncode == 0:
+        log.info("メニューバーアプリが動いていないため起動し直しました: %s", bundle_path)
+    else:
+        log.warning("メニューバーアプリの起動し直しに失敗しました (open rc=%s)",
+                    proc.returncode)
 
 
-def _check_locked() -> None:
+def _check_locked() -> Optional[tuple[subprocess.Popen, str]]:
     global _last_attempt_at
     try:
         state = json.loads(APP_STATE_PATH.read_text(encoding="utf-8"))
@@ -120,13 +135,9 @@ def _check_locked() -> None:
     except OSError:
         pass  # 書けなくても _last_attempt_at があるので起動し直しは続けられる
     try:
-        proc = subprocess.run(["open", "-g", bundle_path],
-                              capture_output=True, text=True, timeout=2)
+        proc = subprocess.Popen(["open", "-g", bundle_path],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return proc, bundle_path
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("メニューバーアプリの起動し直しに失敗しました: %s", exc)
-        return
-    if proc.returncode == 0:
-        log.info("メニューバーアプリが動いていないため起動し直しました: %s", bundle_path)
-    else:
-        log.warning("メニューバーアプリの起動し直しに失敗しました (open rc=%s)",
-                    proc.returncode)
+        return None
