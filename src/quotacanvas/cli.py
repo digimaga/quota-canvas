@@ -375,6 +375,7 @@ class Poller:
                  accounts: Optional[Dict[str, ApiAccount]] = None,
                  status_path: Optional[Path] = None):
         self.history = history
+        self.boundary_usages: List[ProviderUsage] = []  # 表示用推定を適用する前の取得結果
         self.enabled = enabled  # None なら全部、集合ならその provider だけ取得
         self.accounts = dict(accounts or {})
         # ローカル LLM サーバー ([providers.local.<名前>] の {名前: 設定})。
