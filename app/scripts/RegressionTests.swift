@@ -1840,7 +1840,7 @@ struct RegressionTests {
         let testRepo = URL(fileURLWithPath: ProcessInfo.processInfo.environment["QUOTA_CANVAS_TEST_REPO"]!)
         let routingSource = try String(contentsOf: testRepo.appendingPathComponent("app/Sources/QuotaCanvasApp/Views/RoutingSettingsView.swift"), encoding: .utf8)
         let workersSource = routingSource.components(separatedBy: "private func saveWorkersValue").last ?? ""
-        if !workersSource.contains("updateConfig(expectedSource: baseline") { reviewFailures.append("worker saves do not validate the source") }
+        if !workersSource.contains("workerSaveBaseline") || !workersSource.contains("updateConfig(expectedSource: baseline") { reviewFailures.append("worker saves do not validate the draft source") }
         for lang in ["en", "ja"] {
             let translations = try String(contentsOf: testRepo.appendingPathComponent("app/Resources/\(lang).lproj/Localizable.strings"), encoding: .utf8)
             for key in ["エンジンの出力が上限を超えました。", "エンジンの終了状態を確認できませんでした。", "エンジンに入力を送信できませんでした。"] {
@@ -2447,6 +2447,15 @@ struct RegressionTests {
         check(staleRejected && !FileManager.default.fileExists(atPath: writesB.path),
               "a draft read from another engine is rejected before writing")
         check(staleDraft.paused, "a rejected draft retains its edits")
+        let refreshedOtherEngine = try await staleClient.getConfig()
+        check(refreshedOtherEngine.engineSource != staleBaseline.engineSource,
+              "a reload after switching engines obtains the other source")
+        var staleWorkersRejected = false
+        let selectedWorkerSource = RoutingSettingsView.workerSaveBaseline(doc: refreshedOtherEngine, workersSource: staleBaseline)
+        do { _ = try await staleClient.updateConfig(expectedSource: selectedWorkerSource) { $0.routingWorkers = [] } }
+        catch is EngineSourceChanged { staleWorkersRejected = true }
+        check(staleWorkersRejected && !FileManager.default.fileExists(atPath: writesB.path),
+              "worker drafts from the original source cannot overwrite the reloaded engine")
         var staleUpdateRejected = false
         do { _ = try await staleClient.updateConfig(expectedSource: staleBaseline) { $0.paused = true } }
         catch is EngineSourceChanged { staleUpdateRejected = true }
