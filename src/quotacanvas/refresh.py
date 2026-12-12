@@ -71,6 +71,9 @@ def consume_refresh_request(path: Optional[PathLike] = None) -> bool:
         return False
     try:
         p.unlink()
+    except FileNotFoundError:
+        _failed_requests.pop(p, None)
+        return False
     except OSError as exc:
         _failed_requests[p] = state
         log.warning("反映要求ファイル %s を削除できません (%s)", p, exc)

@@ -1133,3 +1133,23 @@ def test_run_initial_expired_boundaries_refetched_once(monkeypatch, tmp_path, co
         windows={"claude": boundaries},
         config_text="[poll]\ninterval = 3600\nredraw = 600\n")
     assert [mono for mono, _ in calls] == [0.0, 0.0]
+
+
+def test_consume_request_deleted_by_other_consumer(monkeypatch, tmp_path):
+    target = tmp_path / "refresh-request"
+    target.touch()
+    unlink = Path.unlink
+    consumed = []
+
+    def racing_unlink(path, *args, **kwargs):
+        if path == target:
+            consumed.append(refresh.consume_refresh_request(target))
+        return unlink(path, *args, **kwargs)
+
+    def other_unlink(path, *args, **kwargs):
+        monkeypatch.setattr(Path, "unlink", unlink)
+        return racing_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", other_unlink)
+    assert refresh.consume_refresh_request(target) is False
+    assert consumed == [True]
