@@ -96,6 +96,7 @@ class FakeCoreFoundation:
 def env(monkeypatch):
     monkeypatch.setattr(macpower, "_watching", False)
     monkeypatch.setattr(macpower, "_watch_generation", 0)
+    monkeypatch.setattr(macpower, "_timed_out_thread", None)
     monkeypatch.setattr(macpower, "_keep_callbacks", [])
     monkeypatch.setattr(macpower, "_keep_port", [])
     monkeypatch.setattr(macpower, "_run_loop_default_mode", lambda libs: MODE)
@@ -156,7 +157,9 @@ def test_null_run_loop_source_reports_failure_and_unregisters(env, caplog):
 
 
 def test_daemon_retries_failed_registration_and_recovers(env, monkeypatch, caplog):
+    from quotacanvas import cli
     from quotacanvas.cli import _SleepWatchRetry
+    monkeypatch.setattr(cli, "_watch_retry_delay", lambda _: 0)
     monkeypatch.setattr(macpower, "start_watch", START_WATCH)
     env.iokit.source = None
     watch = _SleepWatchRetry(lambda: None, lambda: None)
@@ -269,11 +272,35 @@ def test_timeout_cancels_pending_watch_and_restart_is_clean(env, monkeypatch,
     assert macpower._keep_port == []
 
     # 重複なく再開始できる (古い登録の解除は 1 回だけ)
+    assert _wait_until(lambda: not macpower._timed_out_thread.is_alive())
     assert START_WATCH(lambda: None, lambda: None) is True
     assert env.iokit.registered == 2
     env.stop.set()
     assert _wait_until(lambda: macpower._watching is False)
     assert env.iokit.deregistered == [NOTIFIER, NOTIFIER]
+
+
+def test_timed_out_initialization_does_not_register_again_until_thread_exits(env, monkeypatch):
+    monkeypatch.setattr(macpower, "_START_TIMEOUT", 0.02)
+    gate = threading.Event()
+    original = env.cf.CFRunLoopAddSource
+
+    def blocked(*args):
+        original(*args)
+        gate.wait(5)
+
+    monkeypatch.setattr(env.cf, "CFRunLoopAddSource", blocked)
+    try:
+        assert START_WATCH(lambda: None, lambda: None) is False
+        assert START_WATCH(lambda: None, lambda: None) is False
+        assert env.iokit.registered == 1
+    finally:
+        gate.set()
+    assert _wait_until(lambda: env.iokit.destroyed == [PORT])
+    assert _wait_until(lambda: START_WATCH(lambda: None, lambda: None))
+    assert env.iokit.registered == 2
+    env.stop.set()
+    assert _wait_until(lambda: not macpower._watching)
 
 
 def test_watch_commit_wins_race_with_timeout(env, monkeypatch):

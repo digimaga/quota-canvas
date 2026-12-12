@@ -39,6 +39,7 @@ _watch_lock = threading.Lock()
 _watching = False
 #: 監視の世代番号。古いスレッドが新しい監視の _watching を消さないための識別子。
 _watch_generation = 0
+_timed_out_thread: Optional[threading.Thread] = None
 _watch_retry = threading.local()
 
 
@@ -224,7 +225,7 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
     監視を優先して True を返す (キャンセルと開始の確定は排他なので、False を
     返した監視が CFRunLoopRun に入り残ることはない)。
     """
-    global _watching, _watch_generation
+    global _watching, _watch_generation, _timed_out_thread
     quiet = getattr(_watch_retry, "quiet", False)
     def start_warning(message, *args):
         if not quiet:
@@ -232,6 +233,10 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
     with _watch_lock:
         if _watching:
             return True
+        if _timed_out_thread is not None:
+            if _timed_out_thread.is_alive():
+                return False
+            _timed_out_thread = None
         _watch_generation += 1
         generation = _watch_generation
         libs = _load_libs()
@@ -324,7 +329,7 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
         _keep_callbacks.append(callback)  # GC で回収されないように保持
         _keep_port.extend([port_ref, notifier, root_port])
         try:
-            _start_thread(_pump)
+            thread = _start_thread(_pump)
         except Exception as exc:
             start_warning("システムスリープ監視スレッドを開始できません: %s", exc)
             _unregister(libs, root_port, port_ref, notifier)
@@ -342,6 +347,7 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
                     _watching = True
                     return True
                 state["cancelled"] = True
+            _timed_out_thread = thread
             start_warning("システムスリープ監視スレッドの初期化が %.0f 秒以内に終わりません",
                         _START_TIMEOUT)
             return False

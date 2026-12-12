@@ -749,21 +749,43 @@ def _output(img, screen, out: Optional[Path]) -> object:
     return screen if _send(img, screen) else None
 
 
+class _DaemonOutput:
+    def __init__(self):
+        self.failed = False
+
+    def send(self, img, screen, out: Optional[Path]) -> object:
+        if out:
+            try:
+                img.save(out)
+            except Exception as exc:  # 補助処理の障害では送画を続ける
+                if not self.failed:
+                    log.warning(t("cli.daemon_failure.image", path=out, error=exc))
+                self.failed = True
+            else:
+                if self.failed:
+                    log.warning(t("cli.daemon_failure.image_recovered", path=out))
+                self.failed = False
+        return _output(img, screen, None)
+
+
 def _output_daemon(img, screen, out: Optional[Path]) -> object:
-    if out:
-        try:
-            img.save(out)
-        except Exception as exc:  # 保存が補助処理である常駐時だけ送画を続ける
-            log.warning(t("cli.daemon_failure.image", path=out, error=exc))
-    return _output(img, screen, None)
+    return _DaemonOutput().send(img, screen, out)
+
+
+def _watch_retry_delay(failures: int) -> int:
+    return min(10 * (2 ** min(max(failures - 1, 0), 8)), 1800)
 
 
 class _SleepWatchRetry:
     def __init__(self, on_sleep, on_wake):
         self.on_sleep, self.on_wake = on_sleep, on_wake
         self.failed = False
+        self.failures = 0
+        self.next_attempt = 0.0
 
     def check(self):
+        if self.failed and time.monotonic() < self.next_attempt:
+            return
         try:
             start = macpower.retry_watch if self.failed else macpower.start_watch
             ok = bool(start(self.on_sleep, self.on_wake))
@@ -776,6 +798,12 @@ class _SleepWatchRetry:
         elif ok and self.failed:
             log.warning(t("cli.daemon_failure.watch_recovered"))
         self.failed = not ok
+        if ok:
+            self.failures = 0
+            self.next_attempt = 0.0
+        else:
+            self.failures += 1
+            self.next_attempt = time.monotonic() + _watch_retry_delay(self.failures)
 
 
 def _read_status_json(path: Path) -> Optional[dict]:
@@ -2515,6 +2543,7 @@ def main(argv=None) -> int:
         return bool(sleeping) != dimmed
 
     sleep_watch = _SleepWatchRetry(on_system_sleep, on_system_wake)
+    daemon_output = _DaemonOutput()
 
     providers.claude.set_token_refresh(cfg.providers.claude_token_refresh)
     providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
@@ -2727,7 +2756,7 @@ def main(argv=None) -> int:
                                 if screen is not None:
                                     applied_brightness = None  # 新しく開いた画面には明るさを設定し直す
                             applied_brightness = _apply_brightness(screen, cfg, applied_brightness)
-                            sent_to = _output_daemon(img, screen, args.out)
+                            sent_to = daemon_output.send(img, screen, args.out)
                             if sent_to is not screen:
                                 # 開き直した (または失った) 画面には明るさを設定し直す
                                 applied_brightness = _apply_brightness(sent_to, cfg, None)
