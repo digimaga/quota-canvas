@@ -160,7 +160,7 @@ def test_chmod_failure_prevents_launch(monkeypatch, private_home, caplog):
     assert "claude CLI を起動できなかった" in caplog.text
 
 
-def test_stale_refresh_directories_are_selected_before_launch(
+def test_existing_refresh_directories_are_preserved_before_launch(
         monkeypatch, private_home, tmp_path):
     private_home.mkdir(parents=True)
     stale = private_home / "claude-refresh-stale"
@@ -197,7 +197,8 @@ def test_stale_refresh_directories_are_selected_before_launch(
             return 0
 
     def fake_popen(*args, **kwargs):
-        assert not stale.exists()
+        assert stale.is_dir()
+        assert (stale / "CLAUDE.md").read_text() == "stale"
         assert unrelated.is_dir()
         assert prefixed_file.is_file()
         assert prefixed_link.is_symlink()
