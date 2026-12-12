@@ -11,11 +11,6 @@ from quotacanvas.config import (ConfigError, apply_config_changes, config_from_d
                                 load_config, merge_config_changes, save_config)
 
 
-def _remove_generated_comments(path):
-    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    path.write_text("".join(line for line in lines if not line.lstrip().startswith("#")), encoding="utf-8")
-
-
 def test_merge_add_remove_null_lists_and_unchanged_concurrent():
     old = {'section': {'keep': 1, 'delete': 3, 'null': 1, 'array': [1, 2]}}
     edited = {'section': {'keep': 1, 'null': None, 'array': [2, 1]}}
@@ -30,7 +25,6 @@ def test_apply_preserves_known_concurrent_settings_and_worker_order(tmp_path):
     latest = copy.deepcopy(original)
     latest['display']['paused'] = True
     save_config(config_from_dict(latest), path)
-    _remove_generated_comments(path)
     edited = copy.deepcopy(original)
     edited['display']['brightness'] = 25
     edited['routing']['workers'] = [{'name': 'b', 'windows': ['glm:5h']}, {'name': 'a', 'windows': ['codex:weekly']}]
@@ -182,7 +176,6 @@ def test_apply_cli_deletes_optional_value_and_preserves_null(tmp_path):
     initial = config_from_dict({'providers': {'glm': {'color': '#123456'}},
                                 'routing': {'short_over_margin_minutes': 5}})
     save_config(initial, path)
-    _remove_generated_comments(path)
     original = config_to_dict(initial)
     edited = copy.deepcopy(original)
     del edited['providers']['glm']['color']
@@ -195,3 +188,32 @@ def test_apply_cli_deletes_optional_value_and_preserves_null(tmp_path):
 def test_new_object_keys_follow_edited_order():
     merged = merge_config_changes({}, {'routing': {'workers': {'z': [], 'a': []}}}, {})
     assert list(merged['routing']['workers']) == ['z', 'a']
+
+
+def test_removing_color_does_not_warn_for_generated_comments(tmp_path):
+    path = tmp_path / "config.toml"
+    initial = config_from_dict({"providers": {"glm": {"color": "#123456"}}})
+    save_config(initial, path)
+    original = config_to_dict(initial)
+    edited = copy.deepcopy(original)
+    del edited["providers"]["glm"]["color"]
+    result = apply_config_changes(original, edited, path)
+    assert "color" not in config_to_dict(result)["providers"]["glm"]
+    assert not path.with_suffix(".toml.bak").exists()
+
+
+def test_removing_color_counts_only_custom_comment(tmp_path):
+    from quotacanvas.config import ConfigLossError
+    path = tmp_path / "config.toml"
+    initial = config_from_dict({"providers": {"glm": {"color": "#123456"}}})
+    save_config(initial, path)
+    path.write_text(path.read_text(encoding="utf-8") + "# user note\n", encoding="utf-8")
+    before = path.read_bytes()
+    original = config_to_dict(initial)
+    edited = copy.deepcopy(original)
+    del edited["providers"]["glm"]["color"]
+    with pytest.raises(ConfigLossError) as error:
+        apply_config_changes(original, edited, path)
+    assert error.value.lost == {"unknown_keys": [], "comment_lines": 1}
+    assert path.read_bytes() == before
+    assert not path.with_suffix(".toml.bak").exists()

@@ -1765,11 +1765,10 @@ def test_config_loss_comment_scanner_ignores_multiline_string_hashes():
     assert detect_config_loss(source, rewritten) == {"unknown_keys": [], "comment_lines": 1}
 
 
-def test_config_loss_checks_comments_against_edited_output():
+def test_config_loss_ignores_generated_comments_in_baseline():
     from quotacanvas.config_loss import detect_config_loss
     original = '# generated\n[display]\nbrightness = 40\n'
-    rewritten = '[display]\nbrightness = 50\n'
-    assert detect_config_loss(original, original, rewritten)["comment_lines"] == 1
+    assert detect_config_loss(original, original)["comment_lines"] == 0
 
 
 def test_config_fsync_order_for_primary_and_backup(tmp_path, monkeypatch):

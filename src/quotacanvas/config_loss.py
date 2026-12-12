@@ -49,10 +49,10 @@ def _comments(text: str) -> Counter:
     return comments
 
 
-def detect_config_loss(original: str, rewritten: str, output: str | None = None) -> dict:
+def detect_config_loss(original: str, rewritten: str) -> dict:
     """Compare with the normalized unedited config, excluding intentional edits."""
     return {"unknown_keys": sorted(set(_missing_keys(tomllib.loads(original), tomllib.loads(rewritten)))),
-            "comment_lines": sum((_comments(original) - _comments(rewritten if output is None else output)).values())}
+            "comment_lines": sum((_comments(original) - _comments(rewritten)).values())}
 
 
 def removed_paths(original: dict, edited: dict, prefix: str = "") -> list[str]:

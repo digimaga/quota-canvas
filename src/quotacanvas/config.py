@@ -1727,7 +1727,7 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accep
         original = None
     if original is not None:
         baseline = load_config(target)
-        lost = detect_config_loss(original.decode("utf-8"), format_toml(baseline), format_toml(cfg))
+        lost = detect_config_loss(original.decode("utf-8"), format_toml(baseline))
         lost["unknown_keys"] = [key for key in lost["unknown_keys"]
                                 if not any(key == item or key.startswith(item + ".") or
                                            key.startswith(item + "[") for item in (removed or []))]
