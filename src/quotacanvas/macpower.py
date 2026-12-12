@@ -39,6 +39,16 @@ _watch_lock = threading.Lock()
 _watching = False
 #: 監視の世代番号。古いスレッドが新しい監視の _watching を消さないための識別子。
 _watch_generation = 0
+_watch_retry = threading.local()
+
+
+def retry_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bool:
+    """連続失敗中の再試行では、同じ開始失敗のログを繰り返さない。"""
+    _watch_retry.quiet = True
+    try:
+        return start_watch(on_sleep, on_wake)
+    finally:
+        _watch_retry.quiet = False
 
 
 class _Libs:
@@ -215,6 +225,10 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
     返した監視が CFRunLoopRun に入り残ることはない)。
     """
     global _watching, _watch_generation
+    quiet = getattr(_watch_retry, "quiet", False)
+    def start_warning(message, *args):
+        if not quiet:
+            log.warning(message, *args)
     with _watch_lock:
         if _watching:
             return True
@@ -222,7 +236,7 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
         generation = _watch_generation
         libs = _load_libs()
         if libs is None:
-            log.warning("Mac のシステムスリープ監視はこの環境では使えません")
+            start_warning("Mac のシステムスリープ監視はこの環境では使えません")
             return False
 
         root_port = ctypes.c_uint32(0)
@@ -255,10 +269,10 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
             root_port.value = libs.iokit.IORegisterForSystemPower(
                 None, ctypes.byref(port_ref), callback, ctypes.byref(notifier))
         except Exception as exc:
-            log.warning("IORegisterForSystemPower に失敗したためシステムスリープ監視は無効です: %s", exc)
+            start_warning("IORegisterForSystemPower に失敗したためシステムスリープ監視は無効です: %s", exc)
             return False
         if not root_port.value:  # MACH_PORT_NULL = 失敗
-            log.warning("IORegisterForSystemPower に失敗したためシステムスリープ監視は無効です")
+            start_warning("IORegisterForSystemPower に失敗したためシステムスリープ監視は無効です")
             return False
 
         ready = threading.Event()
@@ -297,7 +311,8 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
                 libs.cf.CFRunLoopRun()
                 log.warning("システムスリープ監視スレッドが終了しました")
             except Exception:
-                log.exception("システムスリープ監視スレッドが異常終了しました")
+                if state["ok"] or not quiet:
+                    log.exception("システムスリープ監視スレッドが異常終了しました")
             finally:
                 # 登録解除と保持リストの整理を終えてから開始側を起こす
                 # (初期化失敗時に、開始側が解除済みの状態を観測できるように)。
@@ -311,7 +326,7 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
         try:
             _start_thread(_pump)
         except Exception as exc:
-            log.warning("システムスリープ監視スレッドを開始できません: %s", exc)
+            start_warning("システムスリープ監視スレッドを開始できません: %s", exc)
             _unregister(libs, root_port, port_ref, notifier)
             _forget(callback, port_ref, notifier, root_port)
             return False
@@ -327,11 +342,11 @@ def start_watch(on_sleep: Callable[[], None], on_wake: Callable[[], None]) -> bo
                     _watching = True
                     return True
                 state["cancelled"] = True
-            log.warning("システムスリープ監視スレッドの初期化が %.0f 秒以内に終わりません",
+            start_warning("システムスリープ監視スレッドの初期化が %.0f 秒以内に終わりません",
                         _START_TIMEOUT)
             return False
         if not state["ok"]:
-            log.warning("システムスリープ監視を開始できませんでした")
+            start_warning("システムスリープ監視を開始できませんでした")
             return False
         _watching = True
         return True

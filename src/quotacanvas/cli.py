@@ -748,6 +748,35 @@ def _output(img, screen, out: Optional[Path]) -> object:
     return screen if _send(img, screen) else None
 
 
+def _output_daemon(img, screen, out: Optional[Path]) -> object:
+    if out:
+        try:
+            img.save(out)
+        except Exception as exc:  # 保存が補助処理である常駐時だけ送画を続ける
+            log.warning(t("cli.daemon_failure.image", path=out, error=exc))
+    return _output(img, screen, None)
+
+
+class _SleepWatchRetry:
+    def __init__(self, on_sleep, on_wake):
+        self.on_sleep, self.on_wake = on_sleep, on_wake
+        self.failed = False
+
+    def check(self):
+        try:
+            start = macpower.retry_watch if self.failed else macpower.start_watch
+            ok = bool(start(self.on_sleep, self.on_wake))
+        except Exception as exc:
+            if not self.failed:
+                log.warning(t("cli.daemon_failure.watch_error", error=exc))
+            ok = False
+        if not ok and not self.failed:
+            log.warning(t("cli.daemon_failure.watch"))
+        elif ok and self.failed:
+            log.warning(t("cli.daemon_failure.watch_recovered"))
+        self.failed = not ok
+
+
 def _read_status_json(path: Path) -> Optional[dict]:
     """前回の status.json を通常ファイルのときだけ読む。
 
@@ -2465,10 +2494,7 @@ def main(argv=None) -> int:
             system_asleep or macpower.display_asleep())
         return bool(sleeping) != dimmed
 
-    try:
-        macpower.start_watch(on_system_sleep, on_system_wake)
-    except Exception as exc:
-        log.warning("Mac のシステムスリープ監視を開始できません: %s", exc)
+    sleep_watch = _SleepWatchRetry(on_system_sleep, on_system_wake)
 
     providers.claude.set_token_refresh(cfg.providers.claude_token_refresh)
     providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
@@ -2480,6 +2506,7 @@ def main(argv=None) -> int:
         signal.signal(signal.SIGTERM, _sigterm_system_exit)
     try:
         while True:
+            sleep_watch.check()
             cfg, reloaded, now_lang = _refresh_config(cfg)
             if reloaded:
                 hook_runner.invalidate()
@@ -2678,7 +2705,7 @@ def main(argv=None) -> int:
                                 if screen is not None:
                                     applied_brightness = None  # 新しく開いた画面には明るさを設定し直す
                             applied_brightness = _apply_brightness(screen, cfg, applied_brightness)
-                            sent_to = _output(img, screen, args.out)
+                            sent_to = _output_daemon(img, screen, args.out)
                             if sent_to is not screen:
                                 # 開き直した (または失った) 画面には明るさを設定し直す
                                 applied_brightness = _apply_brightness(sent_to, cfg, None)
