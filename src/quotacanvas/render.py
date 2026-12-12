@@ -1086,6 +1086,12 @@ def group_columns(specs):
     return columns
 
 
+def _select_subs(candidates):
+    # type: (Sequence[str]) -> List[str]
+    """候補全体から 5 時間枠を優先し、最大 3 件を順序を保って選ぶ。"""
+    return sorted(candidates, key=lambda wid: not wid.endswith(":5h"))[:3]
+
+
 def auto_layout(cards):
     # type: (Sequence[Tuple[ProviderUsage, Optional[Pace]]]) -> List[PanelSpec]
     """Default placement: one panel per service (main = its best window,
@@ -1108,10 +1114,9 @@ def auto_layout(cards):
         size = "large" if i < n_large else "small"
         if g["best"] is not None:
             main_id = g["best"][1].window.id
-            subs = sorted([it[1].window.id for it in g["usable"]
-                           if it is not g["best"]][:3],
-                          key=lambda wid: not wid.endswith(":5h")) \
-                if size == "large" else []           # 5 時間枠を先頭に
+            subs = _select_subs([it[1].window.id for it in g["usable"]
+                                 if it is not g["best"]]) \
+                if size == "large" else []
         else:
             main_id, subs = g["provider"], []
         specs.append(PanelSpec(main=main_id, subs=subs, size=size))
@@ -2432,7 +2437,14 @@ def _draw_balance_card(s, box, g, theme):
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=theme,
             corners=(True, False, False, True))
     x = x0 + 24
-    s.text((x, y0 + 24), g["name"], font=F("w7", 20), fill=TEXT, anchor="lm")
+    mark = _service_mark(s, usage.provider)
+    font, name = _fit_text(s, g["name"], "w7", 20,
+                           max(1.0, x1 - x - 16 - _service_mark_width(s, mark)),
+                           min_size=13)
+    s.text((x, y0 + 24), name, font=font, fill=TEXT, anchor="lm")
+    if mark is not None:
+        _draw_service_mark(s, x + s.textlength(name, font=font) + s.lead_gap(6),
+                           y0 + 24, mark)
     # カードの高さ (小パネルは約 193px) から、名前行・行間・stale 表示の
     # 領域を引いて収まる行数を出す。溢れる分は「ほか N 件」1 行にまとめ、
     # その行の場所も先に確保する。

@@ -68,8 +68,9 @@ def test_round_and_fmt_num_Treat_nonfinite_as_unknown():
 
 @pytest.mark.parametrize("bad", NONFINITE)
 @pytest.mark.parametrize("gauge", ["remaining", "used"])
+@pytest.mark.parametrize("size", ["large", "small"])
 def test_render_nonfinite_percent_shows_unknown_not_zero(text_calls, bad,
-                                                         gauge):
+                                                         gauge, size):
     win = _window(bad)
     pace = _pace(win, ideal_used_percent=bad, rate_per_day=bad,
                  projected_end_percent=bad, sustainable_per_day=bad,
@@ -78,9 +79,7 @@ def test_render_nonfinite_percent_shows_unknown_not_zero(text_calls, bad,
     pu = ProviderUsage("claude", "Claude Max", [win], None, NOW)
     cards = [(pu, pace)]
 
-    render(cards, NOW, layout=[PanelSpec("claude:weekly")], gauge=gauge)
-    render(cards, NOW, layout=[PanelSpec("claude:weekly", size="small")],
-           gauge=gauge)
+    render(cards, NOW, layout=[PanelSpec("claude:weekly", size=size)], gauge=gauge)
 
     texts = [text for _xy, text, _font, _anchor in text_calls]
     assert "?" in texts
@@ -179,6 +178,46 @@ def _balance_g(count, stale=False):
                           stale_error="HTTP 429" if stale else None)
     return {"name": "DeepSeek", "items": [(usage, None)],
             "stale": ("HTTP 429", NOW) if stale else None}
+
+
+def test_subs_prioritize_five_hours_in_auto_and_manual_layout():
+    from quotacanvas.cli import _render_layout
+    from quotacanvas.config import Config, Panel
+    from quotacanvas.render import auto_layout
+
+    keys = ["weekly", "weekly_a", "weekly_b", "weekly_c", "weekly_d", "5h"]
+    cards = []
+    for key in keys:
+        win = Window("claude", key, key, 10.0, NOW + timedelta(days=5),
+                     timedelta(hours=5) if key == "5h" else timedelta(days=7))
+        cards.append((ProviderUsage("claude", "Claude", [win]), _pace(win)))
+    automatic = auto_layout(cards)[0]
+    cfg = Config()
+    cfg.layout.panels = [Panel(main=automatic.main)]
+    manual = _render_layout(cfg, cards)[0]
+    assert automatic.subs == manual.subs == ["claude:5h", "claude:weekly_a", "claude:weekly_b"]
+    cfg.layout.panels.append(Panel(main="claude:weekly_c", subs=["claude:weekly_a"]))
+    specs = _render_layout(cfg, cards)
+    assert specs[0].subs == ["claude:5h", "claude:weekly_b", "claude:weekly_d"]
+    assert specs[1].subs == ["claude:weekly_a"]
+
+
+@pytest.mark.parametrize("height", [193, 402])
+@pytest.mark.parametrize("state,stale", [("operational", False), ("outage", False), ("degraded", True)])
+def test_balance_card_service_mark_fits(text_calls, height, state, stale):
+    from quotacanvas.render import _service_mark
+    s = _s()
+    s.service_status = {"deepseek": state}
+    s.service_status_stale = {"deepseek"} if stale else set()
+    group = _balance_g(1)
+    group["name"] = "VeryLongServiceName" * 10
+    _draw_balance_card(s, (16, 52, 460, 52 + height), group, (1, 2, 3))
+    mark = _service_mark(s, "deepseek")
+    labels = [(xy, text, font) for xy, text, font, _anchor in text_calls]
+    assert (mark is None) or any(text == mark[1] for _xy, text, _font in labels)
+    for xy, text, font in labels:
+        if xy[1] == 76:
+            assert xy[0] + s.textlength(text, font=font) <= 444
 
 
 @pytest.mark.parametrize("stale", [False, True])

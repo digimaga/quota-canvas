@@ -882,13 +882,9 @@ def _render_layout(cfg: Config, cards: Optional[List[Card]] = None):
             subs = []  # main がサービス全体 (エラーパネル) か small: 自動配置と同様サブなし
         else:
             provider = p.main.split(":", 1)[0]
-            subs = []
-            for wid in shown:
-                if len(subs) >= 3:
-                    break
-                if wid.split(":", 1)[0] == provider and wid not in used:
-                    subs.append(wid)
-            subs.sort(key=lambda wid: not wid.endswith(":5h"))  # 5 時間枠を先頭に
+            from .render import _select_subs
+            subs = _select_subs([wid for wid in shown
+                                 if wid.split(":", 1)[0] == provider and wid not in used])
             used.update(subs)
         specs.append(PanelSpec(main=p.main, subs=subs, size=p.size,
                                second_bar=p.second_bar,
