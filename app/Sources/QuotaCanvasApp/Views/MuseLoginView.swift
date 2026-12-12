@@ -104,19 +104,43 @@ final class MuseCredentialCoordinator: ObservableObject {
     /// 取得が着地することもない。
     func deleteCredential(client: EngineClient,
                           clearWebsiteData: (() async -> Void)? = nil) async throws {
+        try await deleteCredential(
+            deleteKey: { try await client.deleteKey(provider: "muse") },
+            clearWebsiteData: {
+                if let clearWebsiteData { await clearWebsiteData() }
+                else { await MuseLoginModel.clearMuseWebsiteData() }
+            },
+            clearUsage: { try await client.museIngestClear() })
+    }
+
+    func deleteCredential(deleteKey: () async throws -> Void,
+                          clearWebsiteData: () async throws -> Void,
+                          clearUsage: () async throws -> Void) async throws {
         await waitForPollEnd()
+        // Do not let another delete overlap this one after the poll wakes waiters.
+        guard !deleting else { throw DeleteError(failures: [String(localized: "削除処理が実行中です。")]) }
         deleting = true
         generation += 1
         defer { deleting = false }
-        try await client.deleteKey(provider: "muse") // 旧 Cookie 版の残りを掃除
-        if let clearWebsiteData {
-            await clearWebsiteData() // テスト用の注入。通常は下の専用領域の削除。
-        } else {
-            await MuseLoginModel.clearMuseWebsiteData()
-        }
-        try await client.museIngestClear()
+        var failures: [String] = []
+        do { try await deleteKey() }
+        catch { failures.append(String(localized: "旧キー") + ": " + error.localizedDescription) }
+        do { try await clearWebsiteData() }
+        catch { failures.append(String(localized: "ログイン情報") + ": " + error.localizedDescription) }
+        do { try await clearUsage() }
+        catch { failures.append(String(localized: "利用状況") + ": " + error.localizedDescription) }
         NotificationCenter.default.post(name: .museUsageUpdated, object: nil)
+        if !failures.isEmpty { throw DeleteError(failures: failures) }
     }
+
+    struct DeleteError: LocalizedError {
+        let failures: [String]
+        var errorDescription: String? {
+            String(localized: "削除できなかった項目があります。もう一度削除してください。")
+                + "\n" + failures.joined(separator: "\n")
+        }
+    }
+
 }
 
 /// ログインウィンドウの状態（ページ確認と Cookie の有無）。
