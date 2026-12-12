@@ -2328,6 +2328,64 @@ struct RegressionTests {
         DisplaySettingsView.applyAppleLanguages("en", defaults: isolatedDefaults)
         check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == ["en"], "reloaded confirmed language replaces previous value")
 
+        let unresolved = RoutingSettingsView.RoutingSyncTracker()
+        let failedGeneration = unresolved.beginSave(field: .credits)
+        unresolved.finishSave(field: .credits, generation: failedGeneration, succeeded: false)
+        check(unresolved.unconfirmed.contains(.credits), "failed routing save remains unconfirmed")
+        let reloadGeneration = unresolved.generation
+        let newerGeneration = unresolved.beginSave(field: .credits)
+        unresolved.confirmReload(generation: reloadGeneration)
+        check(unresolved.unconfirmed.contains(.credits), "older reload cannot confirm a newer edit")
+        unresolved.finishSave(field: .credits, generation: newerGeneration, succeeded: true)
+        check(!unresolved.unconfirmed.contains(.credits), "successful newer save confirms the edit")
+        check(MenuPopoverView.pauseTarget(displayed: false, actual: true) == nil,
+              "stale pause display is never written")
+        check(MenuPopoverView.pauseTarget(displayed: false, actual: false) == true,
+              "matching pause display toggles the latest value")
+        check(MenuPopoverView.pauseTarget(displayed: nil, actual: false) == nil
+              && MenuPopoverView.pauseTarget(displayed: true, actual: true) == false,
+              "missing pause status requires resynchronization and a match permits resume")
+        EngineClient.readTimeout = savedReadTimeout
+        let pauseBefore = try await resyncClient.getConfig().paused
+        var pauseMismatch = false
+        do {
+            _ = try await resyncClient.updateConfig { config in
+                guard let target = MenuPopoverView.pauseTarget(displayed: !pauseBefore, actual: config.paused) else {
+                    throw MenuPopoverView.PauseChanged.mismatch(config.paused)
+                }
+                config.paused = target
+            }
+        } catch MenuPopoverView.PauseChanged.mismatch(_) {
+            pauseMismatch = true
+        }
+        let pauseAfter = try await resyncClient.getConfig().paused
+        check(pauseMismatch && pauseAfter == pauseBefore, "stale pause action leaves configuration unchanged")
+        for original in [false, true] {
+            let state = RoutingSettingsView.RoutingSyncTracker()
+            var displayed = !original
+            let confirmed = original
+            let failure = await RoutingSettingsView.runRoutingSave(
+                tracker: state, field: .credits,
+                save: { throw EngineError(message: "save failed") }, reload: { _ in })
+            check(failure != nil && state.unconfirmed.contains(.credits) && displayed != confirmed,
+                  "save and reload failure leave credits unconfirmed")
+            var reloadCount = 0
+            _ = await RoutingSettingsView.runRoutingSave(
+                tracker: state, field: .floor, save: {}, reload: { generation in
+                    reloadCount += 1
+                    displayed = confirmed
+                    state.confirmReload(generation: generation)
+                })
+            check(reloadCount == 1 && state.unconfirmed.isEmpty && displayed == confirmed,
+                  "another successful save retries and confirms the failed edit")
+        }
+        let staleFailure = RoutingSettingsView.RoutingSyncTracker()
+        let old = staleFailure.beginSave(field: .credits)
+        let newer = staleFailure.beginSave(field: .credits)
+        staleFailure.finishSave(field: .credits, generation: newer, succeeded: true)
+        staleFailure.finishSave(field: .credits, generation: old, succeeded: false)
+        check(staleFailure.unconfirmed.contains(.credits), "late failed save remains unconfirmed")
+
         print("Regression checks: \(checks) passed")
     }
 }

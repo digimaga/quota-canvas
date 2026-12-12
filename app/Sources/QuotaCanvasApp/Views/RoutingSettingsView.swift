@@ -37,6 +37,7 @@ struct RoutingSettingsView: View {
         private(set) var generation = 0
         private(set) var editGeneration: [RoutingField: Int] = [:]
         private(set) var pendingSave: [RoutingField: Int] = [:]
+        private(set) var unconfirmed: Set<RoutingField> = []
 
         /// 保存の発行: 世代を進めて、項目を「編集済み・保存が未着地」にする。
         func beginSave(field: RoutingField) -> Int {
@@ -58,6 +59,17 @@ struct RoutingSettingsView: View {
             }
         }
 
+        func finishSave(field: RoutingField, generation: Int, succeeded: Bool) {
+            let isLatest = pendingSave[field] == generation
+            saveLanded(field: field, generation: generation)
+            if !succeeded { unconfirmed.insert(field) }
+            else if isLatest { unconfirmed.remove(field) }
+        }
+
+        func confirmReload(generation: Int) {
+            unconfirmed = Set(unconfirmed.filter { !shouldApplyReload($0, reloadGeneration: generation) })
+        }
+
         /// 読み直しの結果をその項目の表示に反映してよいか。
         func shouldApplyReload(_ field: RoutingField, reloadGeneration: Int) -> Bool {
             RoutingSettingsView.shouldApplyReload(editedAt: editGeneration[field],
@@ -67,6 +79,7 @@ struct RoutingSettingsView: View {
     }
 
     @ViewState private var sync = RoutingSyncTracker()
+    @ViewState private var unconfirmed: Set<RoutingField> = []
 
     // モデル台帳（routing.models）。トグルで即保存する。
     @ViewState private var modelRows: [ConfigDocument.RoutingModelEntry] = []
@@ -97,6 +110,15 @@ struct RoutingSettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             if doc != nil {
                 Form {
+                    if !unconfirmed.isEmpty {
+                        Section {
+                            Text("設定の保存結果を確認できません。表示中の値は未確認です。")
+                                .foregroundStyle(.orange)
+                            Button("設定を再確認") {
+                                Task { await resyncRoutingState(reloadGeneration: sync.generation) }
+                            }
+                        }
+                    }
                     toggleSection
                     verdictSection
                     workersSection
@@ -701,6 +723,9 @@ struct RoutingSettingsView: View {
             window.partOf == nil ? window.id : nil
         }
         await model.reloadModes()
+        if !sync.unconfirmed.isEmpty {
+            await resyncRoutingState(reloadGeneration: sync.generation)
+        }
     }
 
     // 変更した項目だけを、アプリ共通の直列化された保存経路に渡す。
@@ -713,8 +738,15 @@ struct RoutingSettingsView: View {
         Task {
             let failure = await Self.runRoutingSave(
                 tracker: sync, field: field, saveGeneration: saveGeneration,
-                save: { _ = try await client.updateConfig(mutate) },
-                reload: { await resyncRoutingState(reloadGeneration: $0) })
+                save: {
+                    let saved = try await client.updateConfig(mutate)
+                    if sync.pendingSave[field] == saveGeneration { doc = saved }
+                },
+                reload: {
+                    unconfirmed = sync.unconfirmed
+                    await resyncRoutingState(reloadGeneration: $0)
+                })
+            unconfirmed = sync.unconfirmed
             if let failure {
                 alertMessage = failure.localizedDescription
             } else {
@@ -737,10 +769,11 @@ struct RoutingSettingsView: View {
         let saveGeneration = begun ?? tracker.beginSave(field: field)
         do {
             try await save()
-            tracker.saveLanded(field: field, generation: saveGeneration)
+            tracker.finishSave(field: field, generation: saveGeneration, succeeded: true)
+            if !tracker.unconfirmed.isEmpty { await reload(tracker.generation) }
             return nil
         } catch {
-            tracker.saveLanded(field: field, generation: saveGeneration)
+            tracker.finishSave(field: field, generation: saveGeneration, succeeded: false)
             await reload(tracker.generation) // 読み直しの世代は取得を始める前に控える
             return error
         }
@@ -776,6 +809,8 @@ struct RoutingSettingsView: View {
             else { return fresh }
             return current
         }
+        sync.confirmReload(generation: reloadGeneration)
+        unconfirmed = sync.unconfirmed
     }
 
     /// 読み直しの結果をその項目の表示に反映してよいか。読み直しより後の世代の

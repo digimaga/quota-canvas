@@ -509,12 +509,12 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    func updateConfig(_ mutate: @escaping (inout ConfigDocument) -> Void) async throws -> ConfigDocument {
+    func updateConfig(_ mutate: @escaping (inout ConfigDocument) throws -> Void) async throws -> ConfigDocument {
         await Self.configLock.acquire()
         do {
             let original = try await getConfig()
             var edited = original
-            mutate(&edited)
+            try mutate(&edited)
             let saved = try await applyChanges(from: original, to: edited)
             await Self.configLock.release()
             return saved

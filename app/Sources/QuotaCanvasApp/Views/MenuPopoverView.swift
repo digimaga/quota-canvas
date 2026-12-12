@@ -9,9 +9,12 @@ struct MenuPopoverView: View {
     @Environment(\.openSettings) private var openSettings
 
     @ViewState private var pauseBusy = false
+    @ViewState private var confirmedPause: Bool?
     /// config の routing.use_credits に "codex" があるか。nil = まだ読めていない。
     @ViewState private var codexCredits: Bool?
+    @ViewState private var confirmedCredits: Bool?
     @ViewState private var creditsBusy = false
+    @ViewState private var creditsUnconfirmed = false
     @ViewState private var alertMessage: String?
     /// 詳細表示（今までの複数行カード）。既定は簡易表示（カード 1 行）。
     @AppStorage("menuDetailedCards") private var detailedCards = false
@@ -35,7 +38,11 @@ struct MenuPopoverView: View {
         .background(PopoverScreenReader(visibleHeight: $screenVisibleHeight))
         .task {
             await statusStore.refresh()
-            codexCredits = try? await EngineClient().getConfig().routingUsesCodexCredits
+            confirmedCredits = try? await EngineClient().getConfig().routingUsesCodexCredits
+            codexCredits = confirmedCredits
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .engineArtifactsChanged)) { _ in
+            if creditsUnconfirmed { Task { await reloadCredits() } }
         }
         .alert("エラー", isPresented: Binding(
             get: { alertMessage != nil },
@@ -55,7 +62,7 @@ struct MenuPopoverView: View {
             Image(systemName: "gauge.with.needle")
             Text("QuotaCanvas").font(.headline)
             Spacer()
-            if statusStore.isPaused {
+            if confirmedPause ?? statusStore.isPaused {
                 Text("一時停止中").font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -87,9 +94,8 @@ struct MenuPopoverView: View {
                     // 保存中の連打は受け付けない（同期で印を立ててから非同期に保存する）
                     guard !creditsBusy else { return }
                     creditsBusy = true
-                    let previous = codexCredits
                     codexCredits = value
-                    Task { await setCodexCredits(value, previous: previous) }
+                    Task { await setCodexCredits(value) }
                 })) {
                     Label("Codex の上限到達後もクレジットを使う（有料）", systemImage: "creditcard")
                         .font(.caption)
@@ -99,23 +105,50 @@ struct MenuPopoverView: View {
                 .disabled(creditsBusy)
                 Spacer()
             }
+            if creditsUnconfirmed {
+                Text("設定の保存結果を確認できません。表示中の値は未確認です。")
+                    .font(.caption).foregroundStyle(.orange)
+                Button("設定を再確認") { Task { await reloadCredits() } }
+                    .disabled(creditsBusy)
+            }
         }
     }
 
     /// 呼び出し側で creditsBusy を立て、表示を value にしてから呼ぶ。
-    private func setCodexCredits(_ value: Bool, previous: Bool?) async {
+    private func setCodexCredits(_ value: Bool) async {
         defer { creditsBusy = false }
         do {
             let client = EngineClient()
             let saved = try await client.updateConfig { $0.routingUsesCodexCredits = value }
-            codexCredits = saved.routingUsesCodexCredits
+            confirmedCredits = saved.routingUsesCodexCredits
+            codexCredits = confirmedCredits
+            creditsUnconfirmed = false
             // 判定と表示をすぐ作り直させる。失敗してもエンジンは config の変更を
             // 自動で読み直すので、保存済みの設定は戻さない
             try? await client.refresh()
             EngineClient.scheduleArtifactReload()
             await statusStore.refresh()
         } catch {
-            codexCredits = previous
+            if let fetched = try? await EngineClient().getConfig() {
+                confirmedCredits = fetched.routingUsesCodexCredits
+                codexCredits = confirmedCredits
+                creditsUnconfirmed = false
+            } else {
+                creditsUnconfirmed = true
+            }
+            alertMessage = error.localizedDescription
+        }
+    }
+
+    private func reloadCredits() async {
+        guard !creditsBusy else { return }
+        creditsBusy = true
+        defer { creditsBusy = false }
+        do {
+            confirmedCredits = try await EngineClient().getConfig().routingUsesCodexCredits
+            codexCredits = confirmedCredits
+            creditsUnconfirmed = false
+        } catch {
             alertMessage = error.localizedDescription
         }
     }
@@ -416,10 +449,13 @@ struct MenuPopoverView: View {
             .frame(maxWidth: .infinity)
 
             Button {
-                Task { await togglePause() }
+                guard !pauseBusy else { return }
+                pauseBusy = true
+                let displayed = confirmedPause ?? statusStore.status?.paused
+                Task { await togglePause(displayed: displayed) }
             } label: {
-                Label(statusStore.isPaused ? String(localized: "再開") : String(localized: "一時停止"),
-                      systemImage: statusStore.isPaused ? "play.fill" : "pause.fill")
+                Label((confirmedPause ?? statusStore.isPaused) ? String(localized: "再開") : String(localized: "一時停止"),
+                      systemImage: (confirmedPause ?? statusStore.isPaused) ? "play.fill" : "pause.fill")
                     .frame(maxWidth: .infinity)
             }
             .disabled(pauseBusy)
@@ -449,15 +485,30 @@ struct MenuPopoverView: View {
         .controlSize(.small)
     }
 
-    private func togglePause() async {
-        pauseBusy = true
+    enum PauseChanged: Error { case mismatch(Bool) }
+
+    static func pauseTarget(displayed: Bool?, actual: Bool) -> Bool? {
+        guard displayed == actual else { return nil }
+        return !actual
+    }
+
+    private func togglePause(displayed: Bool?) async {
         defer { pauseBusy = false }
         do {
             let client = EngineClient()
-            let paused = !statusStore.isPaused
-            _ = try await client.updateConfig { $0.paused = paused }
+            let saved = try await client.updateConfig { config in
+                guard let target = Self.pauseTarget(displayed: displayed, actual: config.paused) else {
+                    throw PauseChanged.mismatch(config.paused)
+                }
+                config.paused = target
+            }
+            confirmedPause = saved.paused
             EngineClient.scheduleArtifactReload() // 2 秒後に status.json / frame.png を読み直させる
             await statusStore.refresh()
+        } catch PauseChanged.mismatch(let actual) {
+            confirmedPause = actual
+            await statusStore.refresh()
+            alertMessage = String(localized: "停止状態が変更されたため、最新の設定を表示しました。もう一度操作してください。")
         } catch {
             alertMessage = error.localizedDescription
         }
