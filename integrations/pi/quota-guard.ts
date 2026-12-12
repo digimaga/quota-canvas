@@ -35,19 +35,29 @@ function workers(): Record<string, string> {
 function getVerdict(worker: string): Promise<Result> {
   const bin = process.env.ORCA_AGENT_GATE_BIN || join(homedir(), ".local/bin/orca-agent-gate");
   return new Promise((resolve) => {
-    execFile(bin, ["verdict", worker], { timeout: 5000, maxBuffer: 64 * 1024 }, (error, stdout) => {
-      if (!error) {
-        try {
-          const data = JSON.parse(stdout);
-          if (data && data.worker === worker && verdicts.has(data.verdict)) {
-            resolve({ verdict: data.verdict, reason: typeof data.reason === "string" ? data.reason : "", allowed: data.allowed === true,
-              allowUntil: typeof data.allow_until === "string" ? data.allow_until : undefined });
-            return;
-          }
-        } catch { /* Treat invalid output as unknown. */ }
-      }
-      resolve({ verdict: "unknown", reason: "残量判定を取得できませんでした" });
-    });
+    const unknown: Result = { verdict: "unknown", reason: "残量判定を取得できませんでした" };
+    try {
+      const child = execFile(bin, ["verdict", worker], { maxBuffer: 64 * 1024 }, (error, stdout) => {
+        clearTimeout(timeout);
+        if (forceKill) clearTimeout(forceKill);
+        if (!error) {
+          try {
+            const data = JSON.parse(stdout);
+            if (data && data.worker === worker && verdicts.has(data.verdict)) {
+              resolve({ verdict: data.verdict, reason: typeof data.reason === "string" ? data.reason : "", allowed: data.allowed === true,
+                allowUntil: typeof data.allow_until === "string" ? data.allow_until : undefined });
+              return;
+            }
+          } catch { /* Treat invalid output as unknown. */ }
+        }
+        resolve(unknown);
+      });
+      let forceKill: ReturnType<typeof setTimeout> | undefined;
+      const timeout = setTimeout(() => {
+        child.kill("SIGTERM");
+        forceKill = setTimeout(() => child.kill("SIGKILL"), 250);
+      }, 5000);
+    } catch { resolve(unknown); }
   });
 }
 
