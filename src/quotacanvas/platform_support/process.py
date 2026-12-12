@@ -344,14 +344,4 @@ def claude_refresh_dir():
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) != 0o700):
             raise OSError("unsafe Claude refresh directory")
-    with os.scandir(base) as entries:
-        for entry in entries:
-            if not entry.name.startswith("claude-refresh-"):
-                continue
-            try:
-                old = os.lstat(entry.path)
-            except OSError:
-                continue
-            if stat.S_ISDIR(old.st_mode) and old.st_uid == os.getuid():
-                rmtree(entry.path, ignore_errors=True)
     return tempfile.mkdtemp(prefix="claude-refresh-", dir=base)
