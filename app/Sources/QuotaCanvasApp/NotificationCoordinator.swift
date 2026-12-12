@@ -97,6 +97,7 @@ final class NotificationCoordinator: ObservableObject {
     }
 
     private func drain() async {
+        var clearFormattingErrors = true
         while !queue.isEmpty {
             // Keep the head in place across suspension: enqueue can only append on MainActor.
             let item = queue[0]
@@ -112,12 +113,17 @@ final class NotificationCoordinator: ObservableObject {
                 break
             }
             planningError = nil
+            if clearFormattingErrors {
+                formattingErrors.removeAll()
+                clearFormattingErrors = false
+            }
             var planned: [NotificationPresentation.Planned] = []
             for candidate in candidates {
                 do {
                     planned.append(try NotificationPresentation.format(candidate, now: item.now))
                 } catch {
-                    let message = "Notification \(candidate.key): \(error.localizedDescription)"
+                    let detail = error.localizedDescription
+                    let message = String(localized: "通知候補 \(candidate.key) を表示できません: \(detail)")
                     formattingErrors[candidate.key] = message
                     NSLog("%@", message)
                     recordKeys([candidate.key])

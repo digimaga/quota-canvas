@@ -2486,6 +2486,10 @@ struct RegressionTests {
         check(mixedPosts == ["good"] && mixedKeys == ["bad", "good"], "bad candidate does not stop or duplicate good notifications")
         check(mixed.error?.contains("future_kind") == true && !mixed.hasPendingWork,
               "bad candidate failure is visible and does not block later plans")
+        mixed.enqueue(previous: nil, current: Data("{}".utf8), now: now)
+        await mixed.waitUntilIdle()
+        check(mixed.error == nil && mixedPosts == ["good"] && mixedKeys == ["bad", "good"],
+              "a later successful plan clears the formatting warning without resending")
 
         // 初回配置は復元後も検出が終わるまで編集できない。
         let initialLayout = try ConfigDocument(data: Data(#"{"layout":{"panels":[{"main":"alpha:week","size":"large"},{"main":"beta:day","size":"large"},{"main":"gamma:day","size":"large"}]}}"#.utf8))

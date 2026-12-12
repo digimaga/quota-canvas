@@ -352,3 +352,5 @@
 "以前の定義が見つからないため復旧できません: %@" = "Cannot restore the previous definition because it is missing: %@";
 "%@ コマンドが実行中の可能性があるため、復旧を見送りました。" = "%@ Restoration was skipped because the command may still be running.";
 "%@ 復旧にも失敗しました: %@" = "%@ Restoration also failed: %@";
+
+"通知候補 %@ を表示できません: %@" = "Cannot display notification candidate %@: %@";
