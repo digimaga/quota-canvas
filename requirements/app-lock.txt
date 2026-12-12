@@ -1,0 +1,5 @@
+# CPython 3.13, macOS 14+ arm64; wheels only. See requirements/README.md.
+pillow==13.0.0 --hash=sha256:f11a3c1358bb3c68012a7b1f41b223c3db9f7bfde90b481df028cfe1c3363313
+pycryptodome==4.7.0 --hash=sha256:370919b3a7494d3a2d22950f94d6f67c87366b6e83a19782bf2d5a8f28de65f9
+pyusb==1.3.1 --hash=sha256:bf9b754557af4717fe80c2b07cc2b923a9151f5c08d17bdb5345dac09d6a0430
+turingscreencli==0.1.0 --hash=sha256:5716583f0a6dbff55dc7171502ce2c1cdbda8e468bf91b24ea7b005dab30e527
