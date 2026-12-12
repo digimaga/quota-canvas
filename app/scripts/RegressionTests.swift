@@ -2320,13 +2320,13 @@ struct RegressionTests {
         for language in ["ja", "en", "auto"] {
             DisplaySettingsView.applyAppleLanguages(language, defaults: isolatedDefaults)
             let expected: [String]? = language == "auto" ? nil : [language]
-            check(isolatedDefaults.stringArray(forKey: "AppleLanguages") == expected, "confirmed language is synchronized: \(language)")
+            check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == expected, "confirmed language is synchronized: \(language)")
         }
         DisplaySettingsView.applyAppleLanguages("ja", defaults: isolatedDefaults)
         DisplaySettingsView.applyAppleLanguages(nil, defaults: isolatedDefaults)
-        check(isolatedDefaults.stringArray(forKey: "AppleLanguages") == ["ja"], "unconfirmed language does not replace confirmed language")
+        check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == ["ja"], "unconfirmed language does not replace confirmed language")
         DisplaySettingsView.applyAppleLanguages("en", defaults: isolatedDefaults)
-        check(isolatedDefaults.stringArray(forKey: "AppleLanguages") == ["en"], "reloaded confirmed language replaces previous value")
+        check(isolatedDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String] == ["en"], "reloaded confirmed language replaces previous value")
 
         print("Regression checks: \(checks) passed")
     }
