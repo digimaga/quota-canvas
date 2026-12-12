@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -505,6 +506,83 @@ class RuntimeGateTests(unittest.TestCase):
         path.write_text(json.dumps({"updated_at": (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat(),
                                     "routing": {"workers": [item]}}))
 
+    def test_verdict_uses_check_json_before_saved_value(self):
+        self.write_status("stop")
+        self.check.write_text("#!/bin/sh\nprintf '%s\\n' '{\"name\":\"claude\",\"verdict\":\"go\",\"reason\":\"fresh\",\"stale\":false}'\n")
+        result = self.run_gate("verdict", ["claude"])
+        data = json.loads(result.stdout)
+        self.assertEqual((data["worker"], data["verdict"], data["reason"]), ("claude", "go", "fresh"))
+        self.assertEqual(self.hook_call().returncode, 0)
+
+    def test_dot_workers_rejected_without_state_changes(self):
+        for worker in (".", ".."):
+            with self.subTest(worker=worker):
+                self.assertEqual(self.run_gate("verdict", [worker]).returncode, 2)
+                self.assertEqual(self.run_gate("allow", [worker]).returncode, 2)
+                self.assertEqual(self.run_gate("allow", [worker, "off"]).returncode, 2)
+                self.config["agents"]["codex"]["worker"] = worker
+                self.save_config()
+                self.assertEqual(self.run_gate().returncode, 2)
+                self.assertFalse((self.home / ".local/state/orca-agent-gate/allow").exists())
+
+    def test_bad_check_response_and_timeout_use_saved_value(self):
+        self.write_status("stop")
+        for script in ("printf '%s\\n' '{bad'", "sleep 5"):
+            with self.subTest(script=script):
+                self.check.write_text("#!/bin/sh\n" + script + "\n")
+                data = json.loads(self.run_gate("verdict", ["claude"]).stdout)
+                self.assertEqual((data["verdict"], data["source"]), ("stop", "local"))
+                self.assertEqual(self.hook_call().returncode, 2)
+
+    def test_missing_check_preserves_unknown_strict_and_allow(self):
+        self.env["ORCA_GATE_CHECK_CMD"] = str(self.bin / "missing")
+        self.assertEqual(self.hook_call("claude").returncode, 0)
+        self.assertEqual(self.hook_call("devin").returncode, 2)
+        self.assertEqual(self.run_gate("allow", ["swe2", "5"]).returncode, 0)
+        self.assertEqual(self.hook_call("devin").returncode, 0)
+
+    def test_real_routing_check_matches_verdict_around_reset(self):
+        executable = self.bin / "quota-canvas"
+        executable.write_text("#!" + sys.executable + "\nfrom quotacanvas.cli import main\nraise SystemExit(main())\n")
+        executable.chmod(0o755)
+        config = self.home / ".config/quota-canvas/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('[routing]\nenabled = true\n')
+        self.env["ORCA_GATE_CHECK_CMD"] = str(executable) + " routing check"
+        self.env["QUOTA_STATUS_PATH"] = str(self.status)
+        self.status.parent.mkdir(parents=True, exist_ok=True)
+        for seconds in (120, 0, -120):
+            now = datetime.now(timezone.utc)
+            status = {"updated_at": now.isoformat(), "windows": [{"id": "claude:5h",
+                      "provider": "claude", "key": "5h", "part_of": None, "used": 100,
+                      "remaining": 0, "status": "exhausted", "fetched_at": now.isoformat(),
+                      "resets_at": (now + timedelta(seconds=seconds)).isoformat()}],
+                      "errors": [], "reset_credits": {}, "cards": [], "recommendation": None,
+                      "routing": {"workers": [{"name": "claude", "verdict": "stop"}]}}
+            self.status.write_text(json.dumps(status))
+            direct = subprocess.run([str(executable), "routing", "check", "claude", "--json"],
+                                    env=self.env, capture_output=True, text=True)
+            actual = json.loads(self.run_gate("verdict", ["claude"]).stdout)
+            expected = json.loads(direct.stdout)
+            self.assertEqual(expected["verdict"], "stop" if seconds > 0 else "boost")
+            self.assertEqual((actual["verdict"], actual["reason"]), (expected["verdict"], expected["reason"]))
+            self.assertEqual(self.hook_call().returncode, 2 if direct.returncode == 3 else 0)
+        (self.status.parent / "routing-off.json").write_text('["claude"]')
+        direct = subprocess.run([str(executable), "routing", "check", "claude", "--json"],
+                                env=self.env, capture_output=True, text=True)
+        actual = json.loads(self.run_gate("verdict", ["claude"]).stdout)
+        self.assertEqual((actual["verdict"], actual["reason"]), ("stop", "disabled"))
+        self.assertEqual(json.loads(direct.stdout)["reason"], actual["reason"])
+        full_cli = self.home / "dev/quota-canvas/.venv/bin/quota-canvas"
+        full_cli.parent.mkdir(parents=True)
+        full_cli.symlink_to(executable)
+        quota_gate = self.bin / "quota-gate"
+        quota_gate.write_text("#!/bin/sh\nexit 9\n")
+        quota_gate.chmod(0o755)
+        self.env["ORCA_GATE_CHECK_CMD"] = str(quota_gate) + " check"
+        data = json.loads(self.run_gate("verdict", ["claude"]).stdout)
+        self.assertEqual((data["source"], data["verdict"], data["reason"]), ("check", "stop", "disabled"))
+
     def configure_opendesign(self, code):
         self.cli.write_text("#!/usr/bin/python3\nimport json, os\n"
                             "print(json.dumps({'generated': os.environ.get('OPENDESIGN_API_KEY') == 'dummy-generated-key', "
@@ -597,7 +675,8 @@ class RuntimeGateTests(unittest.TestCase):
         settings = {"opendesign_key": {"worker": "opendesign", "command": [
             "/usr/bin/python3", "-c", "import os, sys; sys.exit(1) if 'OPENDESIGN_API_KEY' in os.environ else print('dummy-generated-key')"]}}
         target_env = {}
-        with patch.dict(os.environ, {"OPENDESIGN_API_KEY": "dummy-existing-key"}):
+        with patch.dict(gate["opendesign_key"].__globals__, {"read_verdict": lambda worker: {"verdict": "go"}}), \
+                patch.dict(os.environ, {"OPENDESIGN_API_KEY": "dummy-existing-key"}):
             self.assertEqual(gate["opendesign_key"](settings, target_env, "private"), "on")
         self.assertEqual(target_env["OPENDESIGN_API_KEY"], "dummy-generated-key")
 
@@ -660,7 +739,9 @@ class RuntimeGateTests(unittest.TestCase):
                             raise OSError("dummy")
                         return real_read(fd, size)
                     patcher = patch.object(os, "read", failing_read)
-                with patch.object(subprocess, "Popen", spy), patcher:
+                with patch.dict(gate["opendesign_key"].__globals__,
+                                {"read_verdict": lambda worker: {"verdict": "go"}}), \
+                        patch.object(subprocess, "Popen", spy), patcher:
                     started = time.monotonic()
                     self.assertEqual(gate["opendesign_key"](settings, env, "private"), "off(command-failed)")
                 self.assertLess(time.monotonic() - started, 10)
@@ -697,7 +778,7 @@ class RuntimeGateTests(unittest.TestCase):
                 self.assertEqual(hook.returncode, 2, hook.stderr)
                 self.assertIn(worker, hook.stderr)
 
-        for worker in ("off", "a" * 41, "bad name", "-worker", "-"):
+        for worker in ("off", ".", "..", "a" * 41, "bad name", "-worker", "-"):
             with self.subTest(invalid=worker):
                 self.assertEqual(self.run_gate("verdict", [worker]).returncode, 2)
                 self.assertEqual(self.hook_call("devin", ORCA_GATE_HOOK=worker).returncode, 0)
