@@ -1079,10 +1079,12 @@ def _get_usage(token: str, subscription: Optional[str], now: datetime) -> Provid
     observed_at = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
     balances = [_extra_usage_balance(data.get("extra_usage")),
                 _cloud_credits_balance(data.get("iguana_necktie"), observed_at)]
+    balances = [balance for balance in balances if balance is not None]
     return ProviderUsage(
-        "claude", name, windows, fetched_at=now,
+        "claude", name, windows, error=None if windows or balances else "Claude: no quota data",
+        fetched_at=now,
         reset_credits=_parse_reset_credits(data.get("cedar_ember"), observed_at),
-        balances=[balance for balance in balances if balance is not None],
+        balances=balances,
     )
 
 
