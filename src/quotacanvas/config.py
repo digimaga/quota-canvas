@@ -45,11 +45,35 @@ STALE_MINUTES_MAX = 7 * 24 * 60  # routing.stale_minutes の上限 (1 週間)
 PathLike = Union[str, Path]
 
 
+def _syntax_location(exc: tomllib.TOMLDecodeError, text: str) -> str:
+    """構文エラーから入力文字列を含まない位置情報だけを得る。"""
+    line, column = getattr(exc, "lineno", None), getattr(exc, "colno", None)
+    if not isinstance(line, int) or not isinstance(column, int):
+        match = re.search(r"\(at line (\d+), column (\d+)\)$", str(exc))
+        if match:
+            line, column = map(int, match.groups())
+        elif str(exc).endswith("(at end of document)"):
+            line = text.count("\n") + 1
+            column = len(text.rsplit("\n", 1)[-1]) + 1
+    if isinstance(line, int) and isinstance(column, int):
+        return "line %d, column %d" % (line, column)
+    return "location unavailable"
+
+
+def _display_config_path(path: PathLike) -> str:
+    path = Path(path)
+    try:
+        return str(Path("~") / path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
 def t(key: str, **kwargs: Any) -> str:
-    """設定の診断では入力値と設定ファイルの場所を公開しない。"""
+    """設定の診断では入力値を公開しない。"""
     if key.startswith("config."):
         if "path" in kwargs:
-            kwargs["path"] = ("config --set-json" if str(kwargs["path"]) == "config --set-json"
+            kwargs["path"] = (_display_config_path(kwargs["path"]) if key == "config.syntax_error"
+                              else "config --set-json" if str(kwargs["path"]) == "config --set-json"
                               else "config.toml")
         if key in {"config.account_name", "config.local_name", "config.models_name",
                    "config.workers_bad_name"}:
@@ -58,7 +82,7 @@ def t(key: str, **kwargs: Any) -> str:
             kwargs["source"] = "config"
         if "value" in kwargs:
             kwargs["value"] = "[redacted]"
-        if "detail" in kwargs:
+        if "detail" in kwargs and key != "config.syntax_error":
             kwargs["detail"] = "[redacted]"
     return _translate(key, **kwargs)
 
@@ -473,7 +497,8 @@ def load_config(path: Optional[PathLike] = None) -> Config:
                               path=cfg_path, state=state) from None
         except tomllib.TOMLDecodeError as exc:
             _failed_states()[key] = state
-            raise ConfigError(t("config.syntax_error", path=cfg_path, detail=exc),
+            raise ConfigError(t("config.syntax_error", path=cfg_path,
+                                detail=_syntax_location(exc, raw.decode("utf-8"))),
                               path=cfg_path, state=state) from None
     try:
         cfg = _build(data, cfg_path, state)
