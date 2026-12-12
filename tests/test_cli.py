@@ -703,6 +703,7 @@ def test_run_loop_shares_one_burn_snapshot(monkeypatch, tmp_path):
     load_calls = []
     helper_burns = []
     write_burns = []
+    write_modes = []
 
     def fake_load_burn(path, now=None):
         load_calls.append((path, now))
@@ -714,6 +715,7 @@ def test_run_loop_shares_one_burn_snapshot(monkeypatch, tmp_path):
 
     def fake_write_app_files(*args, **kwargs):
         write_burns.append(kwargs.get("burn"))
+        write_modes.append(kwargs.get("recommendation_mode"))
 
     class StopLoop(Exception):
         pass
@@ -724,7 +726,7 @@ def test_run_loop_shares_one_burn_snapshot(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.gate, "load_burn", fake_load_burn)
     monkeypatch.setattr(cli, "_burn_providers", fake_burn_providers)
     monkeypatch.setattr(cli, "_write_app_files", fake_write_app_files)
-    monkeypatch.setattr(cli, "_monitor_providers", lambda cfg, available=None: frozenset())
+    monkeypatch.setattr(cli, "_monitor_providers", lambda cfg, available=None, off=None: frozenset())
     monkeypatch.setattr(cli, "recommend", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli.Poller, "fetch", lambda self, now: [])
     monkeypatch.setattr(cli, "_update_detect_cache", lambda usages, now: None)
@@ -745,6 +747,7 @@ def test_run_loop_shares_one_burn_snapshot(monkeypatch, tmp_path):
     assert len(load_calls) == 1
     assert helper_burns and helper_burns[0] is burn
     assert write_burns and write_burns[0] is burn
+    assert write_modes[0]["burn"] == ["main"]
 
 
 def test_set_json_invalid_serialization_preserves_existing(monkeypatch, capsys, tmp_path):
@@ -761,7 +764,8 @@ def test_set_json_invalid_serialization_preserves_existing(monkeypatch, capsys, 
 
 def test_pick_fresh_status_without_recommendation_does_not_fetch(monkeypatch, capsys, tmp_path):
     status_path = tmp_path / "status.json"
-    status_path.write_text(json.dumps({"updated_at": datetime.now(timezone.utc).isoformat()}))
+    status_path.write_text(json.dumps({"updated_at": datetime.now(timezone.utc).isoformat(),
+                                       "recommendation_mode": {"enabled": False, "workers": {}, "off": [], "burn": []}}))
     monkeypatch.setattr(cli, "STATUS_PATH", status_path)
     def fail_fetch(*args, **kwargs):
         raise AssertionError("fresh status should not fetch")
