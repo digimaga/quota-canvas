@@ -36,6 +36,8 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -447,6 +449,23 @@ def parse_usage(payload: Dict[str, Any]) -> List[Window]:
 # loadCodeAssist を叩かないように、_PLAN_TTL (6 時間) 経過まで使い回す。
 _plan_cache: Optional[str] = None
 _plan_fetched_at: Optional[float] = None  # time.monotonic()。None = まだ試していない
+_plan_fingerprint: Optional[bytes] = None
+_fingerprint_key = os.urandom(32)  # このプロセス内だけで使い、保存しない
+
+
+def _credential_fingerprint(token: str) -> bytes:
+    """秘密そのものを保持せず、認証情報の変更を検出する。"""
+    return hmac.digest(_fingerprint_key, token.encode("utf-8"), hashlib.sha256)
+
+
+def _plan_cache_usable(plan: Optional[str], fetched_at: Optional[float],
+                       cached_fingerprint: Optional[bytes],
+                       fingerprint: Optional[bytes], now: float) -> bool:
+    """認証情報と期限を確認できた場合だけキャッシュを使う。"""
+    return (plan is not None and fetched_at is not None
+            and cached_fingerprint is not None and fingerprint is not None
+            and hmac.compare_digest(cached_fingerprint, fingerprint)
+            and 0 <= now - fetched_at < _PLAN_TTL)
 
 
 def _plan_name(now: datetime) -> Optional[str]:
@@ -458,20 +477,21 @@ def _plan_name(now: datetime) -> Optional[str]:
     キーチェーンのトークンが読めない・期限切れ・HTTP エラーのいずれでも
     例外を出さず None (名前は "Gemini" にフォールバック)。枠の取得は agy の
     /usage で完結するので、ここでの失敗はカード全体の失敗にしない。
-    成功した結果だけをキャッシュし、_PLAN_TTL 経過までは取り直さない
-    (失敗はキャッシュしないので、次の取得で再試行する)。
+    有効な認証情報を毎回読み、同じ認証情報で成功した結果だけを _PLAN_TTL
+    の間使う。トークンの更新時も再取得する (失敗はキャッシュしない)。
     """
-    global _plan_cache, _plan_fetched_at
+    global _plan_cache, _plan_fetched_at, _plan_fingerprint
     mono = time.monotonic()
-    if _plan_cache is not None and _plan_fetched_at is not None \
-            and mono - _plan_fetched_at < _PLAN_TTL:
-        return _plan_cache
     try:
         token, expires = _read_entry(now)
     except CredentialError:
         return None
     if expires is not None and expires <= now:
         return None  # 名前のためだけに agy に更新を促したりはしない
+    fingerprint = _credential_fingerprint(token)
+    if _plan_cache_usable(_plan_cache, _plan_fetched_at, _plan_fingerprint,
+                          fingerprint, mono):
+        return _plan_cache
     try:
         assist = http_post_json(LOAD_CODE_ASSIST_URL, _api_headers(token),
                                 {"metadata": {"ideType": "ANTIGRAVITY"}})
@@ -484,6 +504,7 @@ def _plan_name(now: datetime) -> Optional[str]:
     if plan:
         _plan_cache = plan
         _plan_fetched_at = mono
+        _plan_fingerprint = fingerprint
     return plan
 
 
