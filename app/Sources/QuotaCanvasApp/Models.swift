@@ -21,6 +21,8 @@ struct EngineStatus: Decodable {
     /// status.json の "layout": 実際に使われた配置（{main, subs, size} の配列）。
     /// 旧形式 {panels: [...]} も受ける。型が合わなければ nil（status 全体のデコードは壊さない）。
     var layout: [LayoutPanel]?
+    var desktopLayout: [LayoutPanel]?
+    var desktopColumns: Int?
     var colors: [String: String]?
     /// F1「今使う先」: engine が計算した推奨（text / ranking）。
     /// エンジンがまだ書いていない・型が合わないときは nil（status 全体のデコードは壊さない）。
@@ -38,6 +40,7 @@ struct EngineStatus: Decodable {
         case refreshHandledAtRaw = "refresh_handled_at"
         case paused, gauge, cards, errors, balances, layout, colors
         case recommendation, resetCredits = "reset_credits"
+        case desktopLayout = "desktop_layout", desktopColumns = "desktop_columns"
         case routing, windows
     }
 
@@ -63,6 +66,8 @@ struct EngineStatus: Decodable {
         } else {
             layout = (try? c.decodeIfPresent(LegacyLayout.self, forKey: .layout))?.panels
         }
+        desktopLayout = (try? c.decodeIfPresent([LayoutPanel].self, forKey: .desktopLayout)) ?? layout
+        desktopColumns = try? c.decodeIfPresent(Int.self, forKey: .desktopColumns)
         // F1 / リセット権も layout と同じ方針: 型が違えばそのキーだけ nil。
         recommendation = try? c.decodeIfPresent(Recommendation.self, forKey: .recommendation)
         resetCredits = try? c.decodeIfPresent([String: [ResetCredit]].self, forKey: .resetCredits)

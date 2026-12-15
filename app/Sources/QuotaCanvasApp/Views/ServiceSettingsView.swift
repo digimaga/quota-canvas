@@ -43,7 +43,7 @@ struct ServiceSettingsView: View {
         }
         .safeAreaInset(edge: .bottom) {
             HStack {
-                Text("自動配置で画面に出るのは最大 \(Self.maxAutoServices) サービスです（「配置」タブの手動配置なら最大 \(LayoutSettingsView.columnCount * 2) 枚）")
+                Text("デスクトップの自動配置は有効なサービスをすべて表示します。外部モニターは自動で最大 8 サービス、手動で最大 10 枚です。")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button {

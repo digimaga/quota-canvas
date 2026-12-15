@@ -7,6 +7,9 @@ import UniformTypeIdentifiers
 /// 5 列 ×（大 1 or 小 2）。各列の「2 段に分ける」で上下 2 枚の小スロット（全部 2 段なら最大 10 枚）。
 struct LayoutSettingsView: View {
     static let columnCount = 5
+    var desktop = false
+    @ViewState private var cellCount = 3
+    @ViewState private var desktopColumns = 3
     static let maxSubs = 3
     /// カレンダーパネルの main 値 (engine 側の render.CALENDAR_MAIN と同じ)。
     /// 窓を持たない特殊パネルで、大・小どちらにも置けてサブは持たない。
@@ -39,6 +42,8 @@ struct LayoutSettingsView: View {
     /// 配置と整合するよう退避をここに戻す（成功した編集だけが退避の変更を確定させる）。
     @ViewState private var stashBeforeSave: [Int: [String: [String]]] = [:]
     @ViewState private var selectedSlotID: String?
+    @ViewState private var awaitingAutoDesktopStatus = false
+    @ViewState private var autoResetStatusUpdatedAt: String?
     @ViewState private var loading = true
     @ViewState private var loadFailed = false
     @ViewState private var busy = false
@@ -60,8 +65,8 @@ struct LayoutSettingsView: View {
     /// 確認できた設定を表示用の値に変える。初回の読み込みと保存失敗後の
     /// 読み直しで共通に使う。手動配置は config が正、status は解決済みサブ
     /// などの補助。
-    static func controlState(confirmed: ConfigDocument, status: [LayoutPanel]) -> LayoutControlState {
-        let restored = restoreLayout(config: confirmed.layoutPanels, status: status)
+    static func controlState(confirmed: ConfigDocument, status: [LayoutPanel], desktop: Bool = false) -> LayoutControlState {
+        let restored = restoreLayout(config: desktop ? confirmed.desktopPanels : confirmed.layoutPanels, status: status, count: desktop ? 30 : columnCount)
         return LayoutControlState(slots: restored.slots, splits: restored.splits,
                                   resolvedSubsByMain: restored.resolvedSubs,
                                   resolvedMainWindows: restored.resolvedMains)
@@ -135,9 +140,9 @@ struct LayoutSettingsView: View {
     /// 列内の行 → slots の添字。0 = 大 / 1 = 小 上段 / 2 = 小 下段
     static func slotIndex(_ column: Int, _ row: Int) -> Int { column * 3 + row }
 
-    static func emptySlots() -> [LayoutSlot] {
+    static func emptySlots(count: Int = columnCount) -> [LayoutSlot] {
         var result: [LayoutSlot] = []
-        for c in 0..<columnCount {
+        for c in 0..<count {
             result.append(LayoutSlot(id: "c\(c):large", column: c, size: "large",
                                      title: String(localized: "列 \(c + 1)"), main: nil, subs: nil))
             result.append(LayoutSlot(id: "c\(c):top", column: c, size: "small",
@@ -167,8 +172,8 @@ struct LayoutSettingsView: View {
                         if let slot = selectedSlot {
                             editor(for: slot)
                         }
-                        Text("大スロットの空きは保存されません（2 段に分けた列は空き段も位置を保ちます）。変更はすぐ保存され、エンジンの次の描画から反映されます。")
-                            .font(.caption).foregroundStyle(.secondary)
+                        if !desktop { Text("大スロットの空きは保存されません（2 段に分けた列は空き段も位置を保ちます）。変更はすぐ保存され、エンジンの次の描画から反映されます。")
+                            .font(.caption).foregroundStyle(.secondary) }
                     }
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -197,55 +202,57 @@ struct LayoutSettingsView: View {
 
     private var controlsRow: some View {
         HStack {
-            Text("各列を 2 段に分けると上下 2 枚の小スロットになります（最大 \(Self.columnCount * 2) 枚）。")
-                .font(.caption).foregroundStyle(.secondary)
+            if desktop {
+                Picker("列数", selection: Binding(get: { desktopColumns }, set: { value in
+                    desktopColumns = value
+                    guard var updated = doc else { return }
+                    updated.desktopColumns = value
+                    doc = updated
+                    Task { await save(updated) }
+                })) {
+                    ForEach(1...6, id: \.self) { Text("\($0) 列").tag($0) }
+                }.frame(width: 130)
+                Button("枠を追加") { cellCount += 1; commit() }.disabled(cellCount >= 30)
+                Button("空の末尾枠を整理") {
+                    while cellCount > 1 && !cellFilled(cellCount - 1) { cellCount -= 1 }
+                    if let selectedID = selectedSlotID,
+                       let selected = slots.first(where: { $0.id == selectedID }),
+                       selected.column >= cellCount {
+                        selectedSlotID = nil
+                    }
+                    commit()
+                }
+            } else {
+                Text("各列を 2 段に分けると上下 2 枚の小スロットになります（最大 \(Self.columnCount * 2) 枚）。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Spacer()
-            Button("自動配置に戻す") { resetToAuto() }
-                .disabled(busy)
+            Button("自動配置に戻す") { resetToAuto() }.disabled(busy)
         }
     }
 
-    // MARK: 画面の形を模した図
+    private func cellFilled(_ index: Int) -> Bool {
+        (0...2).contains { rowFilled(Self.slotIndex(index, $0)) }
+    }
 
     private var screenDiagram: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("画面").font(.caption2).foregroundStyle(.secondary)
-            HStack(alignment: .top, spacing: 10) {
-                ForEach(0..<Self.columnCount, id: \.self) { col in
-                    VStack(spacing: 2) {
-                        Toggle("2 段に分ける", isOn: splitBinding(col))
-                            .toggleStyle(.checkbox)
-                            .font(.caption)
-                            .disabled(splits[col] && bothRowsFilled(col))
-                        if splits[col] && bothRowsFilled(col) {
-                            Text("片方を空にすると 1 段に戻せます")
-                                .font(.caption2).foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: desktop ? desktopColumns : Self.columnCount), spacing: 12) {
+            ForEach(0..<(desktop ? cellCount : Self.columnCount), id: \.self) { col in
+                VStack(spacing: 6) {
+                    Toggle("2 段に分ける", isOn: splitBinding(col))
+                        .toggleStyle(.checkbox).font(.caption)
+                        .disabled(splits[col] && bothRowsFilled(col))
+                    if splits[col] {
+                        slotCard(slots[Self.slotIndex(col, 1)])
+                        slotCard(slots[Self.slotIndex(col, 2)])
+                    } else {
+                        slotCard(slots[Self.slotIndex(col, 0)])
                     }
-                    .frame(maxWidth: .infinity)
-                }
+                }.frame(maxWidth: .infinity)
             }
-            HStack(alignment: .top, spacing: 10) {
-                ForEach(0..<Self.columnCount, id: \.self) { col in
-                    VStack(spacing: 8) {
-                        if splits[col] {
-                            slotCard(slots[Self.slotIndex(col, 1)])
-                            slotCard(slots[Self.slotIndex(col, 2)])
-                        } else {
-                            slotCard(slots[Self.slotIndex(col, 0)])
-                        }
-                    }
-                    .frame(maxWidth: .infinity) // エンジンは等幅なので小列も大列と同じ幅
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Color.secondary.opacity(0.35),
-                              style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
         }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .windowBackgroundColor)))
     }
 
     private func slotCard(_ slot: LayoutSlot) -> some View {
@@ -708,7 +715,15 @@ struct LayoutSettingsView: View {
         stashedSubs = [:]
         // stashBeforeSave は消さない: この保存が失敗して読み直したら、保存成功
         // 時点の退避に戻す（成功したときに save() が stashedSubs で確定させる）。
-        commit() // すべて空 → layout.panels = [] で保存（= 自動配置）
+        if desktop, var updated = doc {
+            updated.desktopPanels = []
+            updated.desktopColumns = desktopColumns
+            cellCount = max(1, desktopColumns)
+            awaitingAutoDesktopStatus = true
+            autoResetStatusUpdatedAt = StatusStore.loadStatusSnapshot()?.updatedAtRaw
+            doc = updated
+            Task { await save(updated) }
+        } else { commit() }
     }
 
     /// スロットへのドロップ: main の入れ替え（大↔大はサブも入れ替える。small にサブはない）。
@@ -776,7 +791,12 @@ struct LayoutSettingsView: View {
                     doc = fetched
                     synced = fetched
                     loadFailed = false
-                    applyControlState(Self.controlState(confirmed: fetched, status: snapshot?.layout ?? []))
+                    let status = desktop ? (snapshot?.desktopLayout ?? snapshot?.layout ?? []) : (snapshot?.layout ?? [])
+                    applyControlState(Self.controlState(confirmed: fetched, status: status, desktop: desktop))
+                    if desktop {
+                        desktopColumns = min(6, max(1, fetched.desktopColumns))
+                        cellCount = Self.desktopCellCount(config: fetched.desktopPanels, status: status)
+                    }
                 },
                 detect: {
                     do {
@@ -836,14 +856,14 @@ struct LayoutSettingsView: View {
     /// 解決済みサブ・メイン窓は main ごとに 1 つなので、同じ main のパネルが複数あれば
     /// status と位置で照合できた先頭のパネルの値を使う（エンジンも同じ消えた窓 id の
     /// 代わりは先頭の 1 枚にだけ描く）。matchedMains は照合できた main の集合。
-    static func restoreLayout(config: [ConfigDocument.PanelConfig], status: [LayoutPanel])
+    static func restoreLayout(config: [ConfigDocument.PanelConfig], status: [LayoutPanel], count: Int = columnCount)
         -> (slots: [LayoutSlot], splits: [Bool], resolvedSubs: [String: [String]],
             resolvedMains: [String: String], matchedMains: Set<String>) {
         let panels: [ConfigDocument.PanelConfig] = config.isEmpty
             ? status.map { ConfigDocument.PanelConfig(main: $0.main ?? "", subs: nil, size: $0.size ?? "large") }
             : config
-        var next = emptySlots()
-        var nextSplits = [Bool](repeating: false, count: columnCount)
+        var next = emptySlots(count: count)
+        var nextSplits = [Bool](repeating: false, count: count)
         var resolvedSubs: [String: [String]] = [:]
         var resolvedMains: [String: String] = [:]
         var matchedMains = Set<String>()
@@ -856,7 +876,7 @@ struct LayoutSettingsView: View {
             let continues = isSmall && colIsSmall && colFilled == 1
             if !continues {
                 col += 1
-                guard col < columnCount else { break }
+                guard col < count else { break }
                 colIsSmall = isSmall
                 colFilled = 0
                 nextSplits[col] = isSmall
@@ -897,7 +917,7 @@ struct LayoutSettingsView: View {
     /// （新しい status に無ければ消す）、照合できなかった main は今の値を保つ。
     static func refreshedResolution(previous: LayoutControlState, confirmed: ConfigDocument,
                                     status: [LayoutPanel]) -> LayoutControlState {
-        let restored = restoreLayout(config: confirmed.layoutPanels, status: status)
+        let restored = restoreLayout(config: previous.slots.count > columnCount * 3 ? confirmed.desktopPanels : confirmed.layoutPanels, status: status, count: max(columnCount, previous.slots.count / 3))
         var next = previous
         for main in restored.matchedMains {
             next.resolvedMainWindows[main] = restored.resolvedMains[main]
@@ -908,9 +928,31 @@ struct LayoutSettingsView: View {
         return next
     }
 
+    static func shouldApplyAutoDesktopStatus(
+        awaiting: Bool,
+        confirmedPanels: [ConfigDocument.PanelConfig],
+        previousUpdatedAt: String?,
+        currentUpdatedAt: String?
+    ) -> Bool {
+        guard awaiting, confirmedPanels.isEmpty else { return false }
+        return previousUpdatedAt == nil || currentUpdatedAt != previousUpdatedAt
+    }
+
     private func refreshResolutionFromStatus() {
-        guard !busy, let confirmed = doc,
-              let status = StatusStore.loadStatusSnapshot()?.layout else { return }
+        guard !busy, let confirmed = doc, let snapshot = StatusStore.loadStatusSnapshot() else { return }
+        let status = desktop ? (snapshot.desktopLayout ?? snapshot.layout ?? []) : (snapshot.layout ?? [])
+        if desktop, Self.shouldApplyAutoDesktopStatus(
+            awaiting: awaitingAutoDesktopStatus,
+            confirmedPanels: confirmed.desktopPanels,
+            previousUpdatedAt: autoResetStatusUpdatedAt,
+            currentUpdatedAt: snapshot.updatedAtRaw
+        ) {
+            applyControlState(Self.controlState(confirmed: confirmed, status: status, desktop: true))
+            cellCount = Self.desktopCellCount(config: confirmed.desktopPanels, status: status)
+            awaitingAutoDesktopStatus = false
+            autoResetStatusUpdatedAt = nil
+            return
+        }
         let next = Self.refreshedResolution(
             previous: LayoutControlState(slots: slots, splits: splits,
                                          resolvedSubsByMain: resolvedSubsByMain,
@@ -927,18 +969,44 @@ struct LayoutSettingsView: View {
     private func commit() {
         guard Self.canEdit(loading: loading, busy: busy) else { return }
         guard var updated = doc else { return }
-        updated.layoutPanels = Self.panelsForSave(slots: slots, splits: splits)
+        if desktop {
+            updated.desktopColumns = desktopColumns
+            updated.desktopPanels = Self.panelsForSave(slots: slots, splits: splits, count: cellCount, preserveEmpty: true)
+            if !updated.desktopPanels.isEmpty {
+                awaitingAutoDesktopStatus = false
+                autoResetStatusUpdatedAt = nil
+            }
+        } else {
+            updated.layoutPanels = Self.panelsForSave(slots: slots, splits: splits)
+        }
         doc = updated
         Task { await save(updated) }
     }
 
-    static func panelsForSave(slots: [LayoutSlot], splits: [Bool]) -> [ConfigDocument.PanelConfig] {
+    static func desktopCellCount(config: [ConfigDocument.PanelConfig], status: [LayoutPanel]) -> Int {
+        let panels = config.isEmpty
+            ? status.map { ConfigDocument.PanelConfig(main: $0.main ?? "", subs: nil, size: $0.size ?? "large") }
+            : config
+        var cells = 0
+        var pendingSmall = false
+        for panel in panels {
+            if panel.size == "small" && pendingSmall {
+                pendingSmall = false
+            } else {
+                cells += 1
+                pendingSmall = panel.size == "small"
+            }
+        }
+        return min(30, max(1, cells))
+    }
+
+    static func panelsForSave(slots: [LayoutSlot], splits: [Bool], count: Int = columnCount, preserveEmpty: Bool = false) -> [ConfigDocument.PanelConfig] {
         var panels: [ConfigDocument.PanelConfig] = []
-        for col in 0..<Self.columnCount {
+        for col in 0..<count {
             if splits[col] {
                 let top = slots[Self.slotIndex(col, 1)]
                 let bottom = slots[Self.slotIndex(col, 2)]
-                guard top.main != nil || bottom.main != nil else { continue }
+                guard preserveEmpty || top.main != nil || bottom.main != nil else { continue }
                 // secondBar / secondWindow は small だけの設定。空の段（main ""）には付けない
                 panels.append(ConfigDocument.PanelConfig(main: top.main ?? "", subs: nil, size: "small",
                                                          secondBar: top.main?.isEmpty == false ? top.secondBar : nil,
@@ -952,8 +1020,13 @@ struct LayoutSettingsView: View {
                     // カレンダーはサブを持たない (engine 側でも無視される): subs は保存しない
                     let subs = main == Self.calendarMain ? nil : large.subs
                     panels.append(ConfigDocument.PanelConfig(main: main, subs: subs, size: "large"))
+                } else if preserveEmpty {
+                    panels.append(ConfigDocument.PanelConfig(main: "", subs: nil, size: "large"))
                 }
             }
+        }
+        if preserveEmpty && !panels.contains(where: { !$0.main.isEmpty }) {
+            return []
         }
         return panels
     }
@@ -982,7 +1055,19 @@ struct LayoutSettingsView: View {
         // 表示用 @ViewState を確認できた設定に揃えるのは失敗して読み直せたとき
         // だけ（nextControlState のコメント参照）。保存成功のあとに組み直すと
         // 空き列の split が戻り、並べ替えたパネルの解決済み sub が落ちる。
-        if let nextControls = Self.nextControlState(
+        if desktop, outcome.failure != nil, let confirmed = outcome.doc {
+            let status = StatusStore.loadStatusSnapshot()?.desktopLayout ?? StatusStore.loadStatusSnapshot()?.layout ?? []
+            desktopColumns = min(6, max(1, confirmed.desktopColumns))
+            cellCount = Self.desktopCellCount(config: confirmed.desktopPanels, status: status)
+            applyControlState(Self.controlState(confirmed: confirmed, status: status, desktop: true))
+            awaitingAutoDesktopStatus = false
+            autoResetStatusUpdatedAt = nil
+            if let selectedID = selectedSlotID,
+               let selected = slots.first(where: { $0.id == selectedID }),
+               selected.column >= cellCount {
+                selectedSlotID = nil
+            }
+        } else if !desktop, let nextControls = Self.nextControlState(
             previous: LayoutControlState(slots: slots, splits: splits,
                                          resolvedSubsByMain: resolvedSubsByMain,
                                          resolvedMainWindows: resolvedMainWindows),

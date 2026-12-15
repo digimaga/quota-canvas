@@ -556,7 +556,7 @@ def app_starts_status_store():
 def engine_settings_outside_config_form():
     """engineSection must render via safeAreaInset outside the if/else
     chain on `doc`, so a failed config load still shows it."""
-    marker = '.safeAreaInset(edge: .bottom) { Form { engineSection }'
+    marker = '.safeAreaInset(edge: .bottom) { if !externalMonitor { Form { engineSection }'
     skeleton = display_skel
     try:
         branch = skeleton.index('if let doc')
@@ -692,7 +692,22 @@ def no_state_macro():
     return True
 
 
+def settings_tabs_and_sections():
+    source = swift_code_skeleton(display, keep_literals=True)
+    try:
+        root_view = source[source.index("struct SettingsRootView"):source.index("struct DisplaySettingsView")]
+        names = ['Label("サービス"', 'Label("デスクトップ"', 'Label("表示"',
+                 'Label("外部モニター"', 'Label("振り分け"']
+        positions = [root_view.index(name) for name in names]
+        return (positions == sorted(positions)
+                and 'LayoutSettingsView(desktop: true)' in source
+                and 'DisplaySettingsView(externalMonitor: true)' in source
+                and 'agent.reconcile()' in source[source.index('struct ExternalMonitorSettingsView'):])
+    except ValueError:
+        return False
+
 checks = {
+    'settings tabs and monitor sections': settings_tabs_and_sections(),
     'views use @ViewState instead of the @State macro': no_state_macro(),
     'app starts the StateObject instance': app_starts_status_store(),
     'engine settings are outside the config-dependent form':

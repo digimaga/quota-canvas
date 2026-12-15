@@ -367,3 +367,20 @@
 "更新依頼を受け付けましたが、更新は未確認です" = "Refresh request accepted, but the update is unconfirmed";
 
 "Muse の検出結果を読み取れませんでした" = "Could not read Muse detection result";
+
+"外部モニター" = "External Monitor";
+"位置・サイズ" = "Position & Size";
+"明るさ・スリープ" = "Brightness & Sleep";
+"TURZX USB 画面を使う" = "Use TURZX USB screen";
+"外部モニターはオプションです。デスクトップ表示だけでも使えます。" = "The external monitor is optional. You can use the desktop display on its own.";
+"列数" = "Columns";
+"%lld 列" = "%lld columns";
+"枠を追加" = "Add cell";
+"空の末尾枠を整理" = "Remove empty trailing cells";
+"表示対象" = "Display";
+"外部モニター (TURZX)" = "External Monitor (TURZX)";
+"外部モニターのフレーム" = "External monitor frame";
+"デスクトップのフレーム" = "Desktop frame";
+"デスクトップの自動配置は有効なサービスをすべて表示します。外部モニターは自動で最大 8 サービス、手動で最大 10 枚です。" = "Desktop auto layout shows all enabled services. The external monitor shows up to 8 services automatically or 10 panels manually.";
+"設定" = "Settings";
+"外部エンジンを使用中のため、USB 画面の切り替えは常駐設定側で行ってください。" = "Using an external engine; switch the USB screen option in the daemon configuration.";

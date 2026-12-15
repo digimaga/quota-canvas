@@ -112,7 +112,7 @@ final class DesktopOverlayController {
         let opacity = defaults.object(forKey: Self.opacityKey) == nil ? 1 : defaults.double(forKey: Self.opacityKey)
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(defaults.bool(forKey: Self.aboveIconsKey) ? .desktopIconWindow : .desktopWindow)) + 1)
         panel.alphaValue = min(1, max(0.3, opacity))
-        let frame = Self.overlayFrame(position: position, width: width, margin: Self.margin, visibleFrame: screen.visibleFrame)
+        let frame = Self.overlayFrame(position: position, width: width, margin: Self.margin, visibleFrame: screen.visibleFrame, aspectRatio: imageView.image.map { $0.size.height / $0.size.width } ?? 462 / 1920)
         panel.setFrame(frame, display: true)
         requestedPixelWidth = Int((frame.width * screen.backingScaleFactor).rounded())
         updateRequest(pixelWidth: requestedPixelWidth)
@@ -153,10 +153,11 @@ final class DesktopOverlayController {
         (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.stringValue
     }
 
-    static func overlayFrame(position: Position, width: CGFloat, margin: CGFloat, visibleFrame: CGRect) -> CGRect {
+    static func overlayFrame(position: Position, width: CGFloat, margin: CGFloat, visibleFrame: CGRect, aspectRatio: CGFloat = 462 / 1920) -> CGRect {
         let inset = max(0, margin)
-        let actualWidth = max(0, min(width, visibleFrame.width - 2 * inset))
-        let height = actualWidth * 462 / 1920
+        let ratio = aspectRatio.isFinite && aspectRatio > 0 ? aspectRatio : 462 / 1920
+        let actualWidth = max(0, min(width, visibleFrame.width - 2 * inset, max(0, visibleFrame.height - 2 * inset) / ratio))
+        let height = actualWidth * ratio
         let x: CGFloat
         let y: CGFloat
         switch position {
@@ -192,6 +193,7 @@ final class DesktopOverlayController {
                 case let .image(image, identity):
                     self.imageView.image = NSImage(cgImage: image, size: .zero)
                     self.frameIdentity = identity
+                    self.applySettings()
                     self.panel.orderFrontRegardless()
                 }
             }
@@ -199,15 +201,11 @@ final class DesktopOverlayController {
     }
 
     nonisolated static func loadFrame(at url: URL, previous: FrameIdentity?) -> FrameLoad {
-        guard let frameAttributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let frameModified = frameAttributes[.modificationDate] as? Date else { return .unavailable }
         let desktopURL = url.deletingLastPathComponent().appendingPathComponent("desktop.png")
-        let desktopAttributes = try? FileManager.default.attributesOfItem(atPath: desktopURL.path)
-        let desktopModified = desktopAttributes?[.modificationDate] as? Date
-        let useDesktop = desktopModified.map { frameModified.timeIntervalSince($0) <= 15 } ?? false
+        let selectedURL = FileManager.default.fileExists(atPath: desktopURL.path) ? desktopURL : url
+        let attributes = try? FileManager.default.attributesOfItem(atPath: selectedURL.path)
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        let candidates = useDesktop ? [(desktopURL, desktopAttributes), (url, Optional(frameAttributes))]
-                                    : [(url, Optional(frameAttributes))]
+        let candidates = [(selectedURL, attributes)]
         for (selectedURL, attributes) in candidates {
             guard let attributes, let modified = attributes[.modificationDate] as? Date,
                   let size = (attributes[.size] as? NSNumber)?.uint64Value else { continue }

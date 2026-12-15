@@ -12,7 +12,6 @@ struct DesktopOverlaySettingsView: View {
 
     var body: some View {
         Form {
-            Toggle("デスクトップに表示", isOn: $enabled)
             LabeledContent("位置") {
                 DesktopOverlayPositionPad(selection: $position)
             }

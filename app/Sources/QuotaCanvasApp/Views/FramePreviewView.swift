@@ -3,6 +3,8 @@ import AppKit
 
 /// 「画面プレビュー」ウィンドウ: frame.png（1920x462）を幅に合わせて縮小表示し 10 秒ごとに再読込。
 struct FramePreviewView: View {
+    @ViewState private var external = false
+    @AppStorage(AppEngineAgent.screenKey) private var screenEnabled = true
     @ViewState private var image: NSImage?
     @ViewState private var frameDate: Date?
     @ViewState private var missing = false
@@ -12,12 +14,18 @@ struct FramePreviewView: View {
 
     var body: some View {
         VStack(spacing: 6) {
+            if screenEnabled || FileManager.default.fileExists(atPath: AppPaths.frameURL.path) {
+                Picker("表示対象", selection: $external) {
+                    Text("デスクトップ").tag(false)
+                    Text("外部モニター (TURZX)").tag(true)
+                }.pickerStyle(.segmented).frame(width: 300)
+            }
             if let image {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: .infinity)
-                    .accessibilityLabel("USB 画面に表示中のフレーム")
+                    .accessibilityLabel(external ? Text("外部モニターのフレーム") : Text("デスクトップのフレーム"))
                 if let frameDate {
                     Text("最終描画: \(frameDate.formatted(date: .abbreviated, time: .shortened))")
                         .font(.caption).foregroundStyle(.secondary)
@@ -42,6 +50,7 @@ struct FramePreviewView: View {
         .padding(10)
         .navigationTitle("画面プレビュー")
         .task { load() }
+        .onChange(of: external) { _, _ in image = nil; missing = false; load() }
         .onReceive(timer) { _ in load() }
         .onReceive(NotificationCenter.default.publisher(for: .engineArtifactsChanged)) { _ in
             load() // 設定保存 2 秒後などにすぐ追従させる
@@ -64,10 +73,11 @@ struct FramePreviewView: View {
     }
 
     private func load() {
-        let url = AppPaths.frameURL
+        let primaryURL = external ? AppPaths.frameURL : AppPaths.frameURL.deletingLastPathComponent().appendingPathComponent("desktop.png")
+        let fallbackURL = external ? nil : AppPaths.frameURL
         let request = requests.begin()
         DispatchQueue.global(qos: .utility).async {
-            let result = try? Self.readFrame(url)
+            let result = (try? Self.readFrame(primaryURL)) ?? fallbackURL.flatMap { try? Self.readFrame($0) }
             let loaded = result.flatMap { NSImage(data: $0.0) }
             DispatchQueue.main.async {
                 guard requests.finish(request) else { return }

@@ -131,6 +131,12 @@ for key in sorted(keys["ja"] & keys["en"]):
         if expected is None or actual is None or actual != expected:
             print(f"{language} format mismatch: {key}")
             failed = True
+required = {"サービス", "デスクトップ", "表示", "外部モニター", "振り分け",
+            "配置", "位置・サイズ", "明るさ・スリープ", "枠を追加", "空の末尾枠を整理"}
+for language in ("ja", "en"):
+    for key in sorted(required - keys[language]):
+        print(f"{language}: missing settings translation: {key}")
+        failed = True
 if failed:
     sys.exit(1)
 print(f"Localization keys match: {len(keys['ja'])} keys per language")

@@ -2803,14 +2803,43 @@ struct RegressionTests {
         let desktopURL = frameDir.appendingPathComponent("desktop.png")
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aXcAAAAASUVORK5CYII=")!
         try png.write(to: frameURL)
-        try Data("broken".utf8).write(to: desktopURL)
+        try png.write(to: desktopURL)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: desktopURL.path)
         if case let .image(_, identity) = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
-            check(identity.url == frameURL, "broken desktop falls back to current frame identity")
-        } else { check(false, "broken desktop falls back to frame") }
+            check(identity.url == desktopURL, "desktop frame takes priority even when older")
+        } else { check(false, "desktop frame loads") }
+        try FileManager.default.removeItem(at: desktopURL)
+        if case let .image(_, identity) = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
+            check(identity.url == frameURL, "missing desktop falls back to external frame")
+        } else { check(false, "external frame loads") }
         try FileManager.default.removeItem(at: frameURL)
-        if case .unavailable = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
-            check(true, "missing frame is unavailable")
-        } else { check(false, "missing frame is unavailable") }
+        try png.write(to: desktopURL)
+        if case .image = DesktopOverlayController.loadFrame(at: frameURL, previous: nil) {
+            check(true, "desktop frame loads without external frame")
+        } else { check(false, "desktop frame should load without external frame") }
+        let frame = DesktopOverlayController.overlayFrame(position: .topRight, width: 900, margin: 16,
+            visibleFrame: CGRect(x: 0, y: 0, width: 1000, height: 500), aspectRatio: 2)
+        check(frame.width == 234 && frame.height == 468, "tall desktop frame fits visible screen")
+        var doc = ConfigDocument(object: [:])
+        check(doc.desktopColumns == 3 && doc.desktopPanels.isEmpty, "desktop defaults")
+        doc.desktopColumns = 6
+        doc.desktopPanels = [ConfigDocument.PanelConfig(main: "demo:week", subs: ["demo:day"], size: "large"),
+                             ConfigDocument.PanelConfig(main: "", subs: nil, size: "small")]
+        check(doc.desktopColumns == 6 && doc.desktopPanels.count == 2 && doc.desktopPanels[0].subs == ["demo:day"], "desktop config round trip")
+        let slots = LayoutSettingsView.emptySlots(count: 30)
+        let restored = LayoutSettingsView.restoreLayout(config: doc.desktopPanels, status: [], count: 30)
+        check(slots.count == 90 && restored.splits.count == 30, "desktop supports thirty cells")
+        let emptySaved = LayoutSettingsView.panelsForSave(slots: slots, splits: [Bool](repeating: false, count: 30), count: 4, preserveEmpty: true)
+        check(emptySaved.isEmpty, "all-empty desktop cells save as auto layout")
+        check(LayoutSettingsView.desktopCellCount(config: doc.desktopPanels, status: []) == 2, "desktop cell count matches config")
+        check(!LayoutSettingsView.shouldApplyAutoDesktopStatus(awaiting: true, confirmedPanels: [], previousUpdatedAt: "t1", currentUpdatedAt: "t1"),
+              "auto reset ignores stale status snapshot")
+        check(LayoutSettingsView.shouldApplyAutoDesktopStatus(awaiting: true, confirmedPanels: [], previousUpdatedAt: "t1", currentUpdatedAt: "t2"),
+              "auto reset applies refreshed auto layout status")
+        check(!LayoutSettingsView.shouldApplyAutoDesktopStatus(awaiting: true, confirmedPanels: doc.desktopPanels, previousUpdatedAt: "t1", currentUpdatedAt: "t2"),
+              "manual edit cancels pending auto layout apply")
+        let status = try JSONDecoder().decode(EngineStatus.self, from: Data(#"{"layout":[{"main":"demo:week"}],"desktop_columns":4}"#.utf8))
+        check(status.desktopLayout?.first?.main == "demo:week" && status.desktopColumns == 4, "desktop status defaults to layout")
     }
 
     @MainActor static func testDisabledNotificationRetry(client: EngineClient, current: Data, now: Date) async {

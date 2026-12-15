@@ -303,7 +303,7 @@ struct MenuPopoverView: View {
         if cards.isEmpty && (statusStore.status?.balances ?? []).isEmpty {
             Text("表示するカードがありません").font(.callout).foregroundStyle(.secondary)
         }
-        let ordered = Self.orderedCards(cards, layout: statusStore.status?.layout, windows: statusStore.status?.windows,
+        let ordered = Self.orderedCards(cards, layout: (statusStore.status?.desktopLayout?.isEmpty == false ? statusStore.status?.desktopLayout : statusStore.status?.layout), windows: statusStore.status?.windows,
                                         errorProviders: Set((statusStore.status?.errors ?? []).compactMap(\.provider)))
         if detailedCards {
             detailedRows(ordered)

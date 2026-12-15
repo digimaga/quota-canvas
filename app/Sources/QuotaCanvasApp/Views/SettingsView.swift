@@ -8,12 +8,12 @@ struct SettingsRootView: View {
             TabView {
                 ServiceSettingsView()
                     .tabItem { Label("サービス", systemImage: "list.bullet.rectangle") }
-                LayoutSettingsView()
-                    .tabItem { Label("配置", systemImage: "rectangle.split.3x1") }
+                DesktopSettingsView()
+                    .tabItem { Label("デスクトップ", systemImage: "desktopcomputer") }
                 DisplaySettingsView()
                     .tabItem { Label("表示", systemImage: "slider.horizontal.3") }
-                DesktopOverlaySettingsView()
-                    .tabItem { Label("デスクトップ", systemImage: "desktopcomputer") }
+                ExternalMonitorSettingsView()
+                    .tabItem { Label("外部モニター", systemImage: "display") }
                 RoutingSettingsView()
                     .tabItem { Label("振り分け", systemImage: "arrow.triangle.branch") }
             }
@@ -27,6 +27,7 @@ struct SettingsRootView: View {
 // MARK: - 表示タブ
 
 struct DisplaySettingsView: View {
+    var externalMonitor = false
     @ViewState private var enginePathDraft = ""
     @AppStorage(AppEngineAgent.enabledKey) private var agentEnabled = true
     @AppStorage(AppEngineAgent.screenKey) private var agentScreen = true
@@ -119,12 +120,15 @@ struct DisplaySettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             if let doc {
                 Form {
-                    gaugeSection(doc: doc)
-                    languageSection(doc: doc)
-                    brightnessSection(doc: doc)
-                    nightSection(doc: doc)
-                    notificationSection
-                    loginSection
+                    if externalMonitor {
+                        brightnessSection(doc: doc)
+                        nightSection(doc: doc)
+                    } else {
+                        gaugeSection(doc: doc)
+                        languageSection(doc: doc)
+                        notificationSection
+                        loginSection
+                    }
                 }
                 .formStyle(.grouped)
                 .disabled(busy)
@@ -135,7 +139,7 @@ struct DisplaySettingsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .safeAreaInset(edge: .bottom) { Form { engineSection }.formStyle(.grouped).frame(height: 220) }
+        .safeAreaInset(edge: .bottom) { if !externalMonitor { Form { engineSection }.formStyle(.grouped).frame(height: 220) } }
         .task {
             enginePathDraft = UserDefaults.standard.string(forKey: AppDefaults.enginePathKey) ?? ""
             await load()
@@ -300,8 +304,6 @@ struct DisplaySettingsView: View {
                 if AppDefaults.bundledEnginePath != nil {
                     Toggle("エンジンを常駐させる", isOn: $agentEnabled)
                         .onChange(of: agentEnabled) { _, _ in agent.reconcile() }
-                    Toggle("TURZX 画面を使う", isOn: $agentScreen)
-                        .onChange(of: agentScreen) { _, _ in agent.reconcile() }
                     if agent.conflict {
                         Text("既存のリポジトリ版 LaunchAgent があるため、同梱エンジンの常駐は開始しません。")
                             .foregroundStyle(.orange)
@@ -433,4 +435,75 @@ struct DisplaySettingsView: View {
     private static func hhmm(_ date: Date) -> String { hhmmFormatter.string(from: date) }
 
     static func parseHHMM(_ s: String) -> Date? { hhmmFormatter.date(from: s) } // テストから時刻の比較に使う
+}
+
+struct DesktopSettingsView: View {
+    @AppStorage(DesktopOverlayController.enabledKey) private var enabled = false
+    @ViewState private var section = 0
+
+    var body: some View {
+        VStack {
+            HStack {
+                Toggle("デスクトップに表示", isOn: $enabled)
+                Picker("設定", selection: $section) {
+                    Text("配置").tag(0)
+                    Text("位置・サイズ").tag(1)
+                }.pickerStyle(.segmented).frame(width: 220)
+            }.padding([.horizontal, .top])
+            if section == 0 { LayoutSettingsView(desktop: true) }
+            else { DesktopOverlaySettingsView() }
+        }
+        .onChange(of: enabled) { _, _ in DesktopOverlayController.shared.settingsChanged() }
+    }
+}
+
+struct ExternalMonitorSettingsView: View {
+    @AppStorage(AppEngineAgent.screenKey) private var enabled = true
+    @ViewState private var section = 0
+    @StateObject private var agent = AppEngineAgent.shared
+
+    private var canToggleScreen: Bool {
+        AppDefaults.bundledEnginePath != nil && !agent.conflict
+    }
+
+    private var showControls: Bool {
+        enabled || !canToggleScreen
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Toggle("TURZX USB 画面を使う", isOn: $enabled)
+                    .disabled(!canToggleScreen)
+                Spacer()
+                if showControls {
+                    Picker("設定", selection: $section) {
+                        Text("配置").tag(0)
+                        Text("明るさ・スリープ").tag(1)
+                    }.pickerStyle(.segmented).frame(width: 250)
+                }
+            }.padding([.horizontal, .top])
+            if agent.conflict {
+                Text("既存のリポジトリ版 LaunchAgent があるため、同梱エンジンの常駐は開始しません。")
+                    .font(.caption).foregroundStyle(.orange).padding(.horizontal)
+            } else if AppDefaults.bundledEnginePath == nil {
+                Text("外部エンジンを使用中のため、USB 画面の切り替えは常駐設定側で行ってください。")
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal)
+            }
+            if let error = agent.error {
+                Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal)
+            }
+            if showControls {
+                if section == 0 { LayoutSettingsView() }
+                else { DisplaySettingsView(externalMonitor: true) }
+            } else {
+                Text("外部モニターはオプションです。デスクトップ表示だけでも使えます。")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onChange(of: enabled) { _, _ in
+            guard canToggleScreen else { return }
+            agent.reconcile()
+        }
+    }
 }

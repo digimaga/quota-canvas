@@ -408,4 +408,27 @@ struct ConfigDocument {
             object["layout"] = layout
         }
     }
+    var desktopColumns: Int {
+        get { (object["desktop"] as? [String: Any])?["columns"] as? Int ?? 3 }
+        set {
+            var desktop = object["desktop"] as? [String: Any] ?? [:]
+            desktop["columns"] = newValue
+            object["desktop"] = desktop
+        }
+    }
+
+    var desktopPanels: [PanelConfig] {
+        get {
+            var copy = self
+            copy.object["layout"] = object["desktop"]
+            return copy.layoutPanels
+        }
+        set {
+            var copy = self
+            copy.object["layout"] = object["desktop"]
+            copy.layoutPanels = newValue
+            object["desktop"] = copy.object["layout"]
+        }
+    }
+
 }
