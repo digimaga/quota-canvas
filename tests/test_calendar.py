@@ -760,3 +760,48 @@ def test_calendar_four_services_same_day_small():
         n = _count_color(px, _brand_color(None, prov), 1540, 1904, 95, 230,
                          tol=2)
         assert n >= 60, (prov, n)
+
+
+def test_provider_glyphs_are_distinct_from_plain_dot():
+    from PIL import Image
+    from quotacanvas.render import _S, _draw_provider_glyph
+
+    known = ("claude", "codex", "gemini", "glm", "devin", "grok",
+             "opencode", "opendesign", "commandcode", "muse",
+             "deepseek", "kimi", "openrouter")
+    samples = {}
+    for prov in known + ("unknown_custom",):
+        img = Image.new("RGB", (32, 32), (0, 0, 0))
+        _draw_provider_glyph(_S(img, (0, 0), 1.0), prov, 16, 16, 10, (255, 255, 255))
+        samples[prov] = img.tobytes()
+    fallback = samples["unknown_custom"]
+    for prov in known:
+        assert samples[prov] != fallback, prov
+    assert len({samples[p] for p in known}) == len(known)
+
+
+def test_calendar_large_wraps_legend_to_two_rows(monkeypatch):
+    from quotacanvas.render import render_desktop
+
+    texts = _drawn_texts(monkeypatch)
+    resets = datetime(2026, 10, 2, 0, 0, 0, tzinfo=timezone.utc)
+    names = [
+        ("claude", "Claude"), ("codex", "Codex"), ("gemini", "Gemini"),
+        ("glm", "GLM"), ("devin", "Devin"), ("grok", "Grok"),
+        ("opencode", "OpenCode"), ("opendesign", "OpenDesign"),
+        ("commandcode", "CmdCode"), ("muse", "Muse"),
+    ]
+    cards = [_card(p, n, "weekly", timedelta(days=7), resets + timedelta(days=i % 5))
+             for i, (p, n) in enumerate(names)]
+    render_desktop(cards, NOW, columns=1, layout=[PanelSpec(CALENDAR_MAIN)])
+    drawn = {r[1] for r in texts}
+    for _p, n in names:
+        assert n in drawn, n
+    # 5 列の狭い large カレンダーでも凡例を縮小して全 10 サービス名を描画する
+    start = len(texts)
+    render(cards, NOW, layout=[PanelSpec(CALENDAR_MAIN), PanelSpec("claude:weekly"),
+                               PanelSpec("codex:weekly"), PanelSpec("gemini:weekly"),
+                               PanelSpec("glm:weekly")])
+    drawn_five = {r[1] for r in texts[start:]}
+    for _p, n in names:
+        assert n in drawn_five, n
