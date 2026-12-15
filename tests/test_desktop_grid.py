@@ -103,6 +103,40 @@ def test_empty_configured_cell_keeps_its_grid_position():
     assert image.width == 2 * MARGIN + 2 * DESKTOP_CELL_W + GAP
 
 
+def test_desktop_local_meter_aligns_with_service_gauge(monkeypatch):
+    from datetime import timedelta
+    from quotacanvas import render as render_mod
+    from quotacanvas.models import LocalSlots, Window
+    from quotacanvas.pacing import compute_pace
+
+    gauge_ys = []
+    meter_ys = []
+    orig_gauge = render_mod._draw_gauge
+    orig_meter = render_mod._draw_local_meter
+
+    def spy_gauge(s, box, *args, **kwargs):
+        gauge_ys.append((box[1], box[3]))
+        return orig_gauge(s, box, *args, **kwargs)
+
+    def spy_meter(s, box, *args, **kwargs):
+        meter_ys.append((box[1], box[3]))
+        return orig_meter(s, box, *args, **kwargs)
+
+    monkeypatch.setattr(render_mod, "_draw_gauge", spy_gauge)
+    monkeypatch.setattr(render_mod, "_draw_local_meter", spy_meter)
+
+    win = Window("glm", "5h", "5時間", 10.0, NOW + timedelta(hours=4), timedelta(hours=5))
+    pu = ProviderUsage("glm", "GLM Pro", [win], None, NOW)
+    local_pu = ProviderUsage("local:ds", "DeepSeek", [], None, NOW, slots=LocalSlots(0, 0, 4))
+    cards = [(pu, compute_pace(win, [], NOW)), (local_pu, None)]
+    for size in ("large", "small", "slim"):
+        gauge_ys.clear()
+        meter_ys.clear()
+        render_desktop(cards, NOW, columns=2,
+                       layout=[PanelSpec("glm:5h", size=size), PanelSpec("local:ds", size=size)])
+        assert gauge_ys and meter_ys and gauge_ys[0] == meter_ys[0], (size, gauge_ys, meter_ys)
+
+
 def test_empty_large_cell_is_desktop_only():
     from quotacanvas.cli import _render_layout
     data = {"main": "", "size": "large"}

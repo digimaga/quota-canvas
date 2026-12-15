@@ -159,7 +159,7 @@ def test_non_narrow_card_skips_indicators_when_width_is_tight(text_calls):
         win = _window(40.0, label=label)
         pace = _pace(win)
         pu = ProviderUsage("claude", "Claude Max", [win], None, NOW)
-        _draw_service_card(_s(), (0, 0, 540, 440), "Claude Max", (pu, pace),
+        _draw_service_card(_s(), (0, 0, 720, 440), "Claude Max", (pu, pace),
                            [], NOW, "remaining", (1, 2, 3))
         return [text for _xy, text, _font, _anchor in text_calls]
 

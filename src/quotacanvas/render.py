@@ -2668,55 +2668,77 @@ def _local_state(slots):
     return "free"
 
 
+def _draw_local_meter(s, box, free, capacity, color):
+    # type: (_S, Tuple[float, float, float, float], int, int, tuple) -> None
+    """ローカル LLM の空き枠メーターを box 内に描く。"""
+    tx0, by0, tx1, by1 = box
+    bar_h = by1 - by0
+    bw = tx1 - tx0
+    s.rrect((tx0, by0, tx1, by1), radius=bar_h / 2.0, fill=TRACK)
+    lit_w = round(free / float(capacity) * bw) if capacity > 0 else 0
+    if lit_w > 0:
+        s.rrect((tx0, by0, tx0 + lit_w, by1),
+                radius=min(bar_h / 2.0, lit_w / 2.0), fill=color)
+    if 1 < capacity <= 16:
+        div_dark = _mix(color, BLACK, 0.35)
+        div_light = _mix(TRACK, WHITE, 0.35)
+        for k in range(1, capacity):
+            lx = round(tx0 + bw * k / float(capacity))
+            s.line((lx, by0, lx, by1),
+                   fill=div_dark if k < free else div_light, width=1)
+
+
 def _draw_local_card(s, box, g, theme):
     # type: (_S, Tuple[int, int, int, int], dict, tuple) -> None
     """ローカル LLM サーバー (providers.local) の並列枠のカード。
-    「残り n/capacity・待ち n」(n は空き本数 = capacity - running - waiting。
-    待ち行列の分も枠を埋めているので引く (deepseek-run の事前確認と同じ
-    実行中＋待ち)。ほかのカードの残量と同じく減っていく向き) を、空き (緑) / 満杯 (黄) / 待ちあり (赤) の
-    状態色で描く。大きい列にも小パネルにも使う (高さで切り替え)。
-    取得失敗中は呼び出し側がエラーカードに流すので、ここには成功時しか来ない。"""
+    ヘッダー・数字・ゲージの Y 位置は通常のサービスカード (_draw_service_card /
+    _draw_small_panel) と揃える。"""
     x0, y0, x1, y1 = box
+    card_w = x1 - x0
+    narrow = card_w < NARROW_W
+    compact = (y1 - y0) < 300            # 小パネルかどうか
     slots = g["items"][0][0].slots
     state = _local_state(slots)
     color = _LOCAL_STATE_COLOR[state]
-    compact = (y1 - y0) < 300            # 小パネルかどうか
     s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=color,
             corners=(True, False, False, True))
-    pad = 16 if compact else 22
-    tx0 = x0 + 6 + pad + 2
+    pad = 16 if compact else (12 if narrow else 18)
+    tx0 = x0 + 6 + pad + (2 if compact else 4)
     tx1 = x1 - pad
     cw = tx1 - tx0
 
     # -- 1. header: theme dot + name, state badge on the right --
-    hy = y0 + (26 if compact else 30)
     badge = t(_LOCAL_STATE_KEY[state])
-    bf = F("w6", 13)
-    bh = 22
+    bf = F("w6", 13 if compact else 17)
+    bh = 22 if compact else 26
     bx1 = tx1
-    bx0 = bx1 - s.textlength(badge, font=bf) - 20
-    s.rrect((bx0, hy - bh / 2.0, bx1, hy + bh / 2.0), radius=bh / 2.0, fill=color)
+    bx0 = bx1 - s.textlength(badge, font=bf) - (20 if compact else 22)
+    by0 = y0 + (12 if compact else 14)
+    by1 = by0 + bh
+    hy = (by0 + by1) / 2.0
+    s.rrect((bx0, by0, bx1, by1), radius=bh / 2.0, fill=color)
     s.text(((bx0 + bx1) / 2.0, hy + 1), badge, font=bf, fill=_on(color),
            anchor="mm")
-    s.rrect((tx0, hy - 5, tx0 + 10, hy + 5), radius=5, fill=theme)
-    nf, name_shown = _fit_text(s, g["name"], "w7", 20 if compact else 22,
-                               bx0 - 10 - (tx0 + 18), min_size=12)
-    s.text((tx0 + 18, hy), name_shown, font=nf, fill=TEXT, anchor="lm")
+    dot_r = 5 if compact else 6
+    name_gap = 18 if compact else 20
+    s.rrect((tx0, hy - dot_r, tx0 + dot_r * 2, hy + dot_r),
+            radius=dot_r, fill=theme)
+    nf, name_shown = _fit_text(s, g["name"], "w7",
+                               19 if compact else (20 if narrow else 24),
+                               max(1.0, bx0 - 10 - (tx0 + name_gap)),
+                               min_size=12 if compact else 13)
+    s.text((tx0 + name_gap, hy), name_shown, font=nf, fill=TEXT, anchor="lm")
 
     # -- 2. big "free/capacity" + waiting count -----------------------------
-    # 残量カードと向きを揃え、使用中の本数ではなく空き本数を出す。
-    # 待ちがあるのに「残り 3/4」と出ないよう、待ちの本数も埋まっている扱い。
     free = _clamp(slots.capacity - slots.running - slots.waiting, 0, slots.capacity)
     frac = "%d/%d" % (free, slots.capacity)
     free_word = t("render.local.free_word")
     wtxt = t("render.local.waiting", waiting=slots.waiting)
-    # 行全体 (frac + 空き語 + 待ち) の必要幅から文字サイズを決める。
-    # 5 列 (列幅約 365px) で 64px のままだと「残り」と「待ち n」が重なる。
-    frac_sz = 44 if compact else 64
+    frac_sz = 52 if compact else (64 if narrow else 84)
     word_sz = 15 if compact else 17
     wait_sz = 16 if compact else 18
-    gap1, gap2 = 10, 12
+    gap1, gap2 = (10 if compact else 12), 12
     while frac_sz > 24 and (
             s.textlength(frac, font=F("w8", frac_sz)) + gap1
             + s.textlength(free_word, font=F("w5", word_sz)) + gap2
@@ -2725,7 +2747,7 @@ def _draw_local_card(s, box, g, theme):
         word_sz = max(11, word_sz - 1)
         wait_sz = max(10, wait_sz - 1)
     pf = F("w8", frac_sz)
-    cy = y0 + (100 if compact else 170)
+    cy = y0 + (94 if compact else (138 if narrow else 150))
     s.text((tx0, cy), frac, font=pf, fill=color, anchor="ls")
     wx = tx0 + s.textlength(frac, font=pf) + gap1
     word_f = F("w5", word_sz)
@@ -2736,28 +2758,15 @@ def _draw_local_card(s, box, g, theme):
     s.text((tx1, cy + 2), shown_wait, font=wf,
            fill=RED if slots.waiting > 0 else TEXT_DIM, anchor="rs")
 
-    # -- 3. capacity meter: 空きマスを左から光らせる --------------------------
-    # メーターは「空き」を表す: capacity を等分したマスのうち、使用中＋待ちの本数ぶん
-    # 右端から 1 マスずつ消える (running + waiting 0 = 端から端まで点灯、満杯で全消灯。
-    # running > capacity でもはみ出さない = 全消灯)。区切り線はサービスカードの
-    # ゲージの目盛りと同じ見た目 (点線マスの上は暗く、消灯マスの上は明るい 1px
-    # 縦線)。capacity が大きくマスが細すぎる (16 超) ときは区切り線を省く。
-    bar_h = 12 if compact else 16
-    by1 = y1 - pad - 6
-    by0 = by1 - bar_h
-    bw = tx1 - tx0
-    s.rrect((tx0, by0, tx1, by1), radius=bar_h / 2.0, fill=TRACK)
-    lit_w = free / float(slots.capacity) * bw if slots.capacity > 0 else 0.0
-    if lit_w > 0:
-        s.rrect((tx0, by0, tx0 + lit_w, by1),
-                radius=min(bar_h / 2.0, lit_w / 2.0), fill=color)
-    if 1 < slots.capacity <= 16:
-        div_dark = _mix(color, BLACK, 0.35)
-        div_light = _mix(TRACK, WHITE, 0.35)
-        for k in range(1, slots.capacity):
-            lx = tx0 + bw * k / float(slots.capacity)
-            s.line((lx, by0, lx, by1),
-                   fill=div_dark if k < free else div_light, width=1)
+    # -- 3. capacity meter (通常カードとゲージ Y 位置・高さを揃える) --------
+    if compact:
+        s.line((tx0, y0 + 108, tx1, y0 + 108), fill=DIVIDER, width=1)
+        gy0, gy1 = y0 + 122, y0 + 140
+    elif narrow or card_w <= DESKTOP_CELL_W:
+        gy0, gy1 = y0 + 220, y0 + 246
+    else:
+        gy0, gy1 = y0 + 192, y0 + 218
+    _draw_local_meter(s, (tx0, gy0, tx1, gy1), free, slots.capacity, color)
 
 
 def _draw_large_column(s, box, p, colors, gauge, now):
@@ -2970,15 +2979,38 @@ def _draw_slim_local(s, box, g, theme):
     slots = g["items"][0][0].slots
     state = _local_state(slots)
     color = _LOCAL_STATE_COLOR[state]
+    free = _clamp(slots.capacity - slots.running - slots.waiting, 0, slots.capacity)
     s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=color,
             corners=(True, False, False, True))
-    label = "%s · %s" % (g["name"], t(_LOCAL_STATE_KEY[state]))
-    font, label = _fit_text(s, label, "w7", 19, x1 - x0 - 48, min_size=12)
-    s.text((x0 + 24, y0 + 27), label, font=font, fill=TEXT, anchor="lm")
-    text = "%d / %d · %s %d" % (max(0, slots.capacity - slots.running - slots.waiting),
-                                    slots.capacity, t("render.local.state_queued"), slots.waiting)
-    s.text((x0 + 24, y0 + 68), text, font=F("w6", 18), fill=color, anchor="lm")
+    left, right = x0 + 24, x1 - 16
+    badge = t(_LOCAL_STATE_KEY[state])
+    bf = F("w6", 12)
+    bw = s.textlength(badge, font=bf) + 16
+    bx = right - bw
+    s.rrect((bx, y0 + 12, right, y0 + 34), radius=11, fill=color)
+    s.text((bx + bw / 2, y0 + 23), badge, font=bf, fill=_on(color), anchor="mm")
+    frac = "%d/%d" % (free, slots.capacity)
+    pf = F("w8", 27)
+    px = bx - 10
+    s.text((px, y0 + 30), frac, font=pf, fill=color, anchor="rs")
+    end = px - s.textlength(frac, font=pf) - 12
+    s.rrect((left, y0 + 18, left + 10, y0 + 28), radius=5, fill=theme)
+    wait_txt = t("render.local.waiting", waiting=slots.waiting)
+    wf = F("w6", 14)
+    wait_w = s.textlength(wait_txt, font=wf)
+    wait_x = end
+    name_avail = wait_x - wait_w - 10 - (left + 18)
+    if name_avail >= 40:
+        s.text((wait_x, y0 + 23), wait_txt, font=wf,
+               fill=RED if slots.waiting > 0 else TEXT_DIM, anchor="rm")
+        nf, shown = _fit_text(s, g["name"], "w7", 18, name_avail, min_size=11)
+        s.text((left + 18, y0 + 23), shown, font=nf, fill=TEXT, anchor="lm")
+    else:
+        nf, shown = _fit_text(s, wait_txt, "w6", 14, max(1, end - left - 18), min_size=10)
+        s.text((left + 18, y0 + 23), shown, font=nf,
+               fill=RED if slots.waiting > 0 else TEXT_DIM, anchor="lm")
+    _draw_local_meter(s, (left, y0 + 64, right, y0 + 81), free, slots.capacity, color)
 
 
 def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", colors=None,
