@@ -11,6 +11,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from quotacanvas import cli, keychain, providers
@@ -835,6 +836,57 @@ def test_muse_ingest_401_is_logged_out(monkeypatch, capsys, tmp_path):
     assert rc == 0
     assert json.loads(out)["result"] == "logged_out"
     assert json.loads(path.read_text())["result"] == "logged_out"
+
+
+def test_muse_ingest_403_is_error_not_logged_out(monkeypatch, capsys, tmp_path):
+    path = _usage_path(monkeypatch, tmp_path)
+    rc, out = _run(monkeypatch, capsys,
+                   ["muse-ingest", "--status", "403"], stdin="{}")
+    assert rc == 0
+    assert json.loads(out)["result"] == "error"
+    data = json.loads(path.read_text())
+    assert data["result"] == "error"
+    assert data["detail"] == "HTTP 403"
+
+
+def test_muse_ingest_failure_records_stage(monkeypatch, capsys, tmp_path):
+    path = _usage_path(monkeypatch, tmp_path)
+    rc, out = _run(monkeypatch, capsys,
+                   ["muse-ingest", "--failure", "page_load"])
+    assert rc == 0
+    result = json.loads(out)
+    assert result["ok"] is True
+    assert result["result"] == "failure"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["result"] == "failure"
+    assert data["stage"] == "page_load"
+    assert "status" not in data
+
+
+@pytest.mark.parametrize("argv", [
+    ["muse-ingest", "--clear", "--failure", "page_load"],
+    ["muse-ingest", "--status", "200", "--failure", "page_load"],
+    ["muse-ingest", "--clear", "--status", "401"],
+])
+def test_muse_ingest_rejects_conflicting_flags(
+        monkeypatch, capsys, tmp_path, argv):
+    path = _usage_path(monkeypatch, tmp_path)
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(list(argv))
+    assert excinfo.value.code != 0
+    assert not path.exists()
+
+
+def test_muse_ingest_rejects_bad_failure_without_echoing_value(
+        monkeypatch, capsys, tmp_path):
+    path = _usage_path(monkeypatch, tmp_path)
+    secret = "secret-stage-value-xyz"
+    rc = cli.main(["muse-ingest", "--failure", secret])
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert secret not in captured.out
+    assert secret not in captured.err
+    assert not path.exists()
 
 
 def test_muse_ingest_too_large(monkeypatch, capsys, tmp_path):

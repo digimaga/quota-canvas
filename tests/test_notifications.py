@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -416,6 +417,26 @@ def test_unconfigured_providers_do_not_notify_on_first_build_status(tmp_path, mo
     payload = status.build_status(cfg, [], usages, NOW)
     assert {u['error_kind'] for u in payload['provider_fetches'].values()} == {'unconfigured'}
     assert plan(None, payload, NOW, set()) == []
+
+
+def test_muse_logged_out_notifies_relogin_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(providers.muse, '_usage_file',
+                        lambda: tmp_path / 'muse-usage.json')
+    assert providers.muse.ingest_usage(401, '{}', now=NOW) == 'logged_out'
+    cfg = load_config(tmp_path / 'missing.toml')
+    usages = providers.fetch_all(NOW, enabled={'muse'})
+    assert len(usages) == 1
+    assert usages[0].error_kind == 'relogin'
+    # Poller が付ける失敗開始時刻 (直接 build_status するのでここで添える)
+    usages = [replace(usages[0], failed_at=NOW)]
+    payload = status.build_status(cfg, [], usages, NOW)
+    entry = payload['provider_fetches']['muse']
+    assert entry['error'] == t('providers.muse.logged_out')
+    assert entry['error_kind'] == 'relogin'
+    first = plan(None, payload, NOW, set())
+    assert [(c['kind'], c['provider']) for c in first] == [('relogin', 'muse')]
+    assert first[0]['key'] == 'relogin|muse|' + entry['failed_at']
+    assert plan(payload, payload, NOW + timedelta(minutes=5), set()) == []
 
 
 def test_notifications_cli_invalid_config_falls_back_to_defaults(monkeypatch, capsys, tmp_path):

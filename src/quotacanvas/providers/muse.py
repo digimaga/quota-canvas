@@ -9,12 +9,13 @@
    muse-usage.json に {fetched_at, status, result} を原子的に書く
    (本文そのものや Cookie は残さない)。result は 200 で subscription を
    解釈できたとき {used_percent, resets_at, tier, topup_left_percent} の
-   秘密なし dict、401/403 のとき "logged_out"、それ以外は "error"
-   (+detail)。`--clear` はファイルを消す。200 で解析に成功したら
-   Action ID キャッシュを verified=true にする。
+   秘密なし dict、401 のとき "logged_out"、それ以外 (403 を含む) は "error"
+   (+detail)。`muse-ingest --failure STAGE` はアプリ側の取得失敗の段階だけを
+   {fetched_at, result: "failure", stage} として書く。`--clear` はファイルを消す。
+   200 で解析に成功したら Action ID キャッシュを verified=true にする。
 3. fetch は muse-usage.json を読んで ProviderUsage を作るだけ (通信しない)。
-   ファイル無し・古い (USAGE_MAX_AGE 秒超)・logged_out・error は取得失敗
-   (last-good の stale 表示に乗る)。
+   ファイル無し・古い (USAGE_MAX_AGE 秒超)・logged_out・error・failure は
+   取得失敗 (last-good の stale 表示に乗る)。
 
 Action ID (fetchSubscriptionAction) は `quota-canvas muse-action-id` が
 解決する: GET https://muse.ai/ (Cookie 不要) の HTML から、そのページが
@@ -84,11 +85,16 @@ USAGE_FILE_NAME = "muse-usage.json"
 _INVALID_RESPONSE = "invalid response"
 
 # muse-usage.json がこの秒数より古いときは「アプリが更新していない」取得失敗。
-# アプリのポーリング間隔 (5 分) より十分長い。
-USAGE_MAX_AGE = 20 * 60.0
+# アプリのポーリング間隔 (5 分) より十分長い。アプリが再起動・復帰して次の
+# 取得まで待つ間も古い値扱いにしないよう 90 分にする。
+USAGE_MAX_AGE = 90 * 60.0
 
 # muse-ingest が stdin から読む本文の上限 (1MB)。アプリ側も同じ長さで切る。
 INGEST_BODY_LIMIT = 1024 * 1024
+
+# アプリ側 (WebKit) が取得に失敗したときの固定の段階。muse-ingest --failure で
+# 記録し、fetch() の失敗メッセージ (providers.muse.failure) に含める。
+FAILURE_STAGES = ("page_load", "chunk_probe", "action_id", "fetch_failed", "timeout")
 
 # 実例: (0,t.createServerReference)("<40 桁の hex>",t.callServer,void 0,
 #   t.findSourceMapURL,"fetchSubscriptionAction")
@@ -115,6 +121,13 @@ _LINE_ID_RE = re.compile(r"[0-9a-fA-F]+")
 
 class _NoSubscription(ValueError):
     """RSC 応答に success:true の subscription 行が無い。"""
+
+
+class _MuseFailureError(RuntimeError, CredentialError):
+    """アプリが記録した Muse 取得失敗 (一時的な失敗として扱う)。
+
+    RuntimeError として投げるが、固定メッセージを _fetch_usage の短い理由に
+    残して一時失敗に分類できるよう CredentialError も継承する。"""
 
 
 # ------------------------------------------------------------- detection
@@ -579,14 +592,19 @@ def ingest_usage(status: int, text: str,
                  now: Optional[datetime] = None) -> str:
     """アプリの WebKit が取ってきた応答を muse-usage.json に保存する。
 
-    戻り値は "parsed" | "logged_out" | "error"。本文そのものや Cookie は
-    保存しない。200 で解析に成功したら Action ID キャッシュを
-    verified=true にする。"""
+    戻り値は "parsed" | "logged_out" | "error"。401 だけを logged_out にし、
+    403 は bot 対策などの失敗として error (detail="HTTP 403") にする。
+    本文そのものや Cookie は保存しない。200 で解析に成功したら Action ID
+    キャッシュを verified=true にする。"""
     fetched_at = int((now or datetime.now(timezone.utc)).timestamp())
     payload: Dict[str, Any] = {"fetched_at": fetched_at, "status": int(status)}
-    if status in (401, 403):
+    if status == 401:
         payload["result"] = "logged_out"
         kind = "logged_out"
+    elif status == 403:
+        payload["result"] = "error"
+        payload["detail"] = "HTTP 403"
+        kind = "error"
     elif status == 200:
         try:
             payload["result"] = _parsed_result(_extract_subscription(text))
@@ -603,6 +621,18 @@ def ingest_usage(status: int, text: str,
     if kind == "parsed":
         _mark_action_verified()
     return kind
+
+
+def ingest_failure(stage: str, now: Optional[float] = None) -> None:
+    """アプリ側の取得失敗を `muse-ingest --failure STAGE` で記録する。
+
+    stage は FAILURE_STAGES の固定語だけを受け付ける (それ以外は ValueError)。
+    秘密・URL は保存せず、status キーも付けない。"""
+    if stage not in FAILURE_STAGES:
+        raise ValueError("invalid muse failure stage")
+    fetched_at = int(time.time() if now is None else now)
+    _write_usage_file({"fetched_at": fetched_at, "result": "failure",
+                       "stage": stage})
 
 
 def clear_usage_file() -> None:
@@ -628,6 +658,11 @@ def fetch(now: datetime) -> ProviderUsage:
         raise CredentialError(t("providers.muse.login_required"))
     if result == "logged_out":
         raise CredentialError(t("providers.muse.logged_out"))
+    if result == "failure":
+        stage = data.get("stage")
+        if not isinstance(stage, str) or stage not in FAILURE_STAGES:
+            stage = "unknown"
+        raise _MuseFailureError(t("providers.muse.failure", stage=stage))
     if not isinstance(result, dict):
         status = data.get("status")
         detail = ("HTTP %d" % status if type(status) is int

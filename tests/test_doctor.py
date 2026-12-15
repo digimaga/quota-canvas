@@ -8,7 +8,7 @@ import pytest
 from quotacanvas import cli, providers, status
 from quotacanvas.config import load_config
 from quotacanvas.history import History
-from quotacanvas.i18n import t
+from quotacanvas.i18n import t, translations
 from quotacanvas.keychain import KeychainError
 from quotacanvas.models import ProviderUsage
 
@@ -107,6 +107,8 @@ def test_doctor_old_status_and_missing_credentials(local_state, tmp_path, capsys
     ("gemini", "providers.gemini.agy_failed", "permanent"),
     ("muse", "providers.muse_resolve_unavailable", "transient"),
     ("muse", "providers.muse.app_stale", "transient"),
+    ("muse", "providers.muse.logged_out", "relogin"),
+    ("muse", "providers.muse.login_required", "unconfigured"),
     ("opendesign", "providers.opendesign_bad_api_url", "permanent"),
     ("claude", "providers.security_unavailable", "permanent"),
     ("claude", "providers.token_expired_refreshing", "transient"),
@@ -230,6 +232,35 @@ def test_doctor_classifies_muse_ingest_failures(local_state, tmp_path, capsys, m
     assert rows["muse"]["error"] == expected
     assert rows["muse"]["error_kind"] == kind
     assert dummy_private not in json.dumps(report)
+
+
+@pytest.mark.parametrize("stage", ["page_load", "timeout"])
+def test_doctor_classifies_muse_failure_stage(local_state, tmp_path, capsys,
+                                             monkeypatch, stage):
+    cache = tmp_path / "muse-usage.json"
+    monkeypatch.setattr(providers.muse, "_usage_file", lambda: cache)
+    providers.muse.ingest_failure(stage, now=NOW.timestamp())
+    cfg = load_config(local_state)
+    providers.REGISTRY["muse"] = replace(providers.REGISTRY["muse"],
+                                         fetch=providers.muse.fetch)
+    usages = providers.fetch_all(NOW, enabled={"muse"})
+    assert usages[0].error_kind == "transient"
+    payload = status.build_status(cfg, [], usages, NOW)
+    saved = payload["provider_fetches"]["muse"]
+    expected = t("providers.muse.failure", stage=stage)
+    assert saved["error"] == expected
+    assert saved["error_kind"] == "transient"
+    # Legacy status with an untrusted stage must be sanitized and classified.
+    secret = "DUMMY_SECRET https://example.test/private"
+    saved["error"] = t("providers.muse.failure", stage=secret)
+    saved["error_kind"] = "permanent"
+    status.write_status(payload, cli.STATUS_PATH)
+    report, rows = _run_doctor(local_state, capsys)
+    expected_unknown = {tpl.format(stage="unknown")
+                        for tpl in translations("providers.muse.failure")}
+    assert rows["muse"]["error"] in expected_unknown
+    assert rows["muse"]["error_kind"] == "transient"
+    assert "DUMMY_SECRET" not in json.dumps(report)
 
 
 @pytest.mark.parametrize("mode, cli_found, expected_source", [

@@ -15,7 +15,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from quotacanvas import providers
+from quotacanvas.i18n import t
 from quotacanvas.providers import CredentialError, muse
+from quotacanvas.providers._base import public_error
 
 NOW = datetime(2026, 11, 9, 6, 0, 0, tzinfo=timezone.utc)
 UTC = timezone.utc
@@ -613,12 +615,38 @@ def test_ingest_200_marks_action_verified(monkeypatch, tmp_path):
     assert json.loads(cache.read_text(encoding="utf-8"))["verified"] is True
 
 
-@pytest.mark.parametrize("code", [401, 403])
-def test_ingest_auth_error_is_logged_out(monkeypatch, tmp_path, code):
+def test_ingest_401_is_logged_out(monkeypatch, tmp_path):
     path = _usage_file_patch(monkeypatch, tmp_path)
-    kind = muse.ingest_usage(code, '{"error":"Authentication required"}', now=NOW)
+    kind = muse.ingest_usage(401, '{"error":"Authentication required"}', now=NOW)
     assert kind == "logged_out"
     assert json.loads(path.read_text(encoding="utf-8"))["result"] == "logged_out"
+
+
+def test_ingest_403_is_error_not_logged_out(monkeypatch, tmp_path):
+    path = _usage_file_patch(monkeypatch, tmp_path)
+    kind = muse.ingest_usage(403, '{"error":"Forbidden"}', now=NOW)
+    assert kind == "error"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["status"] == 403
+    assert data["result"] == "error"
+    assert data["detail"] == "HTTP 403"
+
+
+@pytest.mark.parametrize("stage", muse.FAILURE_STAGES)
+def test_ingest_failure_writes_only_stage(monkeypatch, tmp_path, stage):
+    path = _usage_file_patch(monkeypatch, tmp_path)
+    muse.ingest_failure(stage, now=NOW.timestamp())
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data == {"fetched_at": int(NOW.timestamp()), "result": "failure",
+                    "stage": stage}
+    assert "status" not in data
+
+
+def test_ingest_failure_rejects_unknown_stage(monkeypatch, tmp_path):
+    path = _usage_file_patch(monkeypatch, tmp_path)
+    with pytest.raises(ValueError):
+        muse.ingest_failure("dummy-secret-value", now=NOW.timestamp())
+    assert not path.exists()
 
 
 def test_ingest_broken_body_is_error(monkeypatch, tmp_path):
@@ -701,6 +729,67 @@ def test_fetch_error_result_is_ingest_error(monkeypatch, tmp_path):
     assert "invalid response" in str(excinfo.value)
     assert "no quota" not in str(excinfo.value)
     assert providers.describe_error(excinfo.value).startswith("parse:")
+
+
+def test_fetch_403_error_is_not_logged_out(monkeypatch, tmp_path):
+    _usage_file_patch(monkeypatch, tmp_path)
+    muse.ingest_usage(403, "{}", now=NOW)
+    with pytest.raises(CredentialError) as excinfo:
+        muse.fetch(NOW)
+    assert "ログインが切れました" not in str(excinfo.value)
+    assert "HTTP 403" in str(excinfo.value)
+
+
+def test_usage_max_age_is_90_minutes():
+    assert muse.USAGE_MAX_AGE == 90 * 60
+
+
+@pytest.mark.parametrize("stage", muse.FAILURE_STAGES)
+def test_fetch_failure_result_raises_transient_runtime_error(monkeypatch, tmp_path, stage):
+    path = _usage_file_patch(monkeypatch, tmp_path)
+    # 古い fetched_at でも age チェックより先に failure を扱う
+    payload = {"fetched_at": int(NOW.timestamp() - muse.USAGE_MAX_AGE - 1),
+               "result": "failure", "stage": stage}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(RuntimeError) as excinfo:
+        muse.fetch(NOW)
+    expected = t("providers.muse.failure", stage=stage)
+    assert str(excinfo.value) == expected
+    assert public_error(str(excinfo.value)) == (expected, "transient")
+    assert providers.describe_error(excinfo.value).startswith("transient:")
+
+
+@pytest.mark.parametrize("payload", [
+    {"fetched_at": int(NOW.timestamp()), "result": "failure"},
+    {"fetched_at": int(NOW.timestamp()), "result": "failure", "stage": "dummy"},
+    {"fetched_at": int(NOW.timestamp()), "result": "failure",
+     "stage": "dummy-secret-value"},
+])
+def test_fetch_failure_uses_unknown_for_invalid_stage(monkeypatch, tmp_path, payload):
+    path = _usage_file_patch(monkeypatch, tmp_path)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(RuntimeError) as excinfo:
+        muse.fetch(NOW)
+    expected = t("providers.muse.failure", stage="unknown")
+    assert str(excinfo.value) == expected
+    assert "dummy" not in str(excinfo.value)
+    assert public_error(str(excinfo.value)) == (expected, "transient")
+
+
+def test_logged_out_classified_relogin_and_login_required_unconfigured():
+    logged_out = t("providers.muse.logged_out")
+    login_required = t("providers.muse.login_required")
+    assert public_error(logged_out) == (logged_out, "relogin")
+    assert public_error(login_required) == (login_required, "unconfigured")
+
+
+def test_failure_template_sanitizes_untrusted_stage():
+    secret = "dummy-https://example.test/private"
+    raw = t("providers.muse.failure", stage=secret)
+    reason, kind = public_error(raw)
+    assert kind == "transient"
+    assert secret not in reason
+    assert "unknown" in reason
 
 
 # ------------------------------------------------------------- detection

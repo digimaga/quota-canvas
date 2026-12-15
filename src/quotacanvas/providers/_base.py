@@ -576,14 +576,16 @@ _PUBLIC_REASONS = {
         "providers.login_expired_run_grok",
         "providers.opendesign_login_expired",
         "providers.commandcode_login_expired",
+        "providers.muse.logged_out",
     ),
     ErrorKind.UNCONFIGURED: (
         "providers.no_credentials", "providers.api_key_not_set",
         "providers.opendesign_login_required", "providers.commandcode_login_required",
-        "providers.muse.login_required", "providers.muse.logged_out",
+        "providers.muse.login_required",
     ),
     ErrorKind.TRANSIENT: (
         "providers.muse_resolve_unavailable", "providers.muse.app_stale",
+        "providers.muse.failure",
         "providers.token_expired_refreshing", "providers.login_expired_refreshing",
         "providers.gemini.agy_timeout", "cli.keychain.timeout", "providers.keychain_unavailable",
         "cli.keychain.disabled", "cli.keychain.paused",
@@ -595,6 +597,14 @@ _PUBLIC_REASONS = {
         "providers.gemini.agy_version_old", "providers.gemini.agy_failed",
     ),
 }
+
+
+#: Muse の失敗段階として外部向け診断に載せてよい固定語 (providers/muse.py の
+#: FAILURE_STAGES と同じもの + 不明扱いの "unknown")。任意の文字列は秘密を
+#: 含みうるので公開せず "unknown" に置き換える。
+_MUSE_FAILURE_STAGES = frozenset((
+    "page_load", "chunk_probe", "action_id", "fetch_failed", "timeout", "unknown",
+))
 
 
 def _public_diagnostic(value: str) -> Tuple[str, Optional[ErrorKind]]:
@@ -617,6 +627,15 @@ def _public_diagnostic(value: str) -> Tuple[str, Optional[ErrorKind]]:
             if re.fullmatch(r"HTTP [1-5][0-9]{2}", detail):
                 return value, classify_error(detail)
             return template.format(detail="invalid response"), ErrorKind.PARSE
+    # Muse の取得失敗 (アプリが失敗段階を記録したもの)。固定語の段階だけを
+    # 再利用し、それ以外は "unknown" に置き換えて秘密を公開しない。
+    for template in translations("providers.muse.failure"):
+        before, _, after = template.partition("{stage}")
+        if value.startswith(before) and value.endswith(after):
+            stage = value.removeprefix(before).removesuffix(after)
+            if stage not in _MUSE_FAILURE_STAGES:
+                stage = "unknown"
+            return template.format(stage=stage), ErrorKind.TRANSIENT
     return value, None
 
 

@@ -338,11 +338,22 @@ def all_window_paces(usages: List[ProviderUsage], history: History, now: datetim
 
 
 def _rolled_usage(usage: ProviderUsage, now: datetime) -> ProviderUsage:
-    """usage の窓のうちリセット時刻を過ぎたものをリセット済みにする (Window.rolled_over)。"""
+    """usage の窓のうちリセット時刻を過ぎたものをリセット済みにする (Window.rolled_over)。
+
+    再ログイン待ち・未設定の失敗中は、前回値が今の期間のものか分からないので
+    リセット時刻を過ぎていても使用 0% に繰り越さない。"""
+    if usage.stale_error and usage.error_kind in ("relogin", "unconfigured"):
+        return usage
     windows = [w.rolled_over(now) for w in usage.windows]
     if all(a is b for a, b in zip(windows, usage.windows)):
         return usage
     return replace(usage, windows=windows)
+
+
+def _last_good_expired(usage: ProviderUsage, now: datetime) -> bool:
+    """前回の成功値の窓がすべてリセット時刻を過ぎているか (窓なしも True)。"""
+    return all(w.resets_at is not None and w.resets_at <= now
+               for w in usage.windows)
 
 
 def _saved_backoff(path: Path, now: datetime) -> Dict[str, Tuple[datetime, int]]:
@@ -409,6 +420,9 @@ class Poller:
         self._failure_since: Dict[str, datetime] = {}
         self._last_failure_attempt: Dict[str, datetime] = {}
         self._auto_refresh_since: Dict[str, datetime] = {}
+        # 最後にログ出力した失敗理由の公開文言 (provider ごと)。同じ失敗が
+        # 続く間の毎周回の log.warning を抑え、変わったときだけ出す。
+        self._last_logged_error: Dict[str, str] = {}
         self._load_failure_state(status_path)
         self._load_backoff()
 
@@ -655,10 +669,20 @@ class Poller:
             if u.error:
                 if u.error == "HTTP 429":
                     self._start_backoff(u, now)  # 警告は 1 回だけこちらで出す
+                    self._last_logged_error[pid] = "HTTP 429"
                 else:
                     self._clear_backoff(pid, now)
-                    log.warning("%s: %s", u.provider, public_error(u.error, u.error_kind)[0])
+                    public_msg = public_error(u.error, u.error_kind)[0]
+                    if self._last_logged_error.get(pid) != public_msg:
+                        log.warning("%s: %s", u.provider, public_msg)
+                        self._last_logged_error[pid] = public_msg
                 prev = self.last_good.get(u.provider)
+                if (prev is not None
+                        and u.error_kind in ("relogin", "unconfigured")
+                        and _last_good_expired(prev, now)):
+                    # 古い前回値はすべて前の期間のもので、今の残量の根拠にならない。
+                    # 0% に繰り越して見せる代わりに、失敗 (要ログイン等) のカードにする。
+                    prev = None
                 if prev is not None:
                     # 失敗中も最後の成功データを表示し続ける (経過時間は問わない)。
                     # この周回の失敗情報を添える。保存済みの last_good 本体は成功値のまま。
@@ -668,6 +692,8 @@ class Poller:
                                 auto_refresh_started_at=u.auto_refresh_started_at)
             else:
                 self._clear_backoff(pid, now)
+                if self._last_logged_error.pop(pid, None) is not None:
+                    log.info("%s: recovered", u.provider)
                 self.last_good[u.provider] = u
                 if self.record:
                     self.store.set(u)
@@ -2200,6 +2226,13 @@ def _cmd_muse_ingest(args) -> int:
             return _fail(str(exc))
         _print_json({"ok": True, "cleared": True})
         return 0
+    if args.failure is not None:
+        try:
+            muse.ingest_failure(args.failure)
+        except (OSError, ValueError) as exc:
+            return _fail(str(exc))
+        _print_json({"ok": True, "result": "failure"})
+        return 0
     if args.status is None:
         return _fail(t("cli.muse_ingest.status_required"))
     body = sys.stdin.read(muse.INGEST_BODY_LIMIT + 1)
@@ -2340,10 +2373,13 @@ def main(argv=None) -> int:
                        help="read newline-separated chunk paths from stdin "
                             "and resolve from them without fetching the page HTML")
     p_ingest = sub.add_parser("muse-ingest", help=t("cli.help.muse_ingest"))
-    p_ingest.add_argument("--status", type=int, default=None, metavar="N",
-                          help="HTTP status of the fetched response")
-    p_ingest.add_argument("--clear", action="store_true",
-                          help="delete the stored usage file")
+    ingest_mode = p_ingest.add_mutually_exclusive_group()
+    ingest_mode.add_argument("--status", type=int, default=None, metavar="N",
+                             help="HTTP status of the fetched response")
+    ingest_mode.add_argument("--clear", action="store_true",
+                             help="delete the stored usage file")
+    ingest_mode.add_argument("--failure", default=None, metavar="STAGE",
+                             help="record an app-side fetch failure stage")
     p_refresh = sub.add_parser("refresh",
                                help=t("cli.help.refresh", path=refresh_mod.REFRESH_REQUEST_PATH))
     p_refresh.add_argument("--json", action="store_true", help='print {"requested": true} as JSON')

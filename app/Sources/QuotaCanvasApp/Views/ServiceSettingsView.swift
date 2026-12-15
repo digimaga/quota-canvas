@@ -480,7 +480,7 @@ private struct ServiceRow: View {
                         .disabled(busy || museCoordinator.polling) // 取得中は押せない。押せてしまっても coordinator が取得の完了を待ってから消す
                 }
                 .padding(.leading, 24)
-                Text("ログイン状態はアプリ専用の WebKit 領域に、取得した利用枠はデータフォルダの muse-usage.json に保存されます。アプリが 5 分ごとに更新し、「削除」で両方を消します。")
+                Text("ログイン状態はアプリ専用の WebKit 領域に、取得した利用枠はデータフォルダの muse-usage.json に保存されます。アプリが 30 分ごとに更新し、「削除」で両方を消します。")
                     .font(.caption2).foregroundStyle(.secondary)
                     .padding(.leading, 24)
             } else if service.needsKey {

@@ -28,7 +28,7 @@ struct MuseLoginView: View {
                     Task {
                         guard await model.canFinish() else { return }
                         close()
-                        await MuseUsagePoller.shared.poll() // 保存後は即時に取得する
+                        await MuseUsagePoller.shared.poll(reason: .loginCompleted) // 保存後は即時に取得する
                     }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -103,19 +103,26 @@ final class MuseCredentialCoordinator: ObservableObject {
     /// を消す。削除が始まると beginPoll は nil を返すので、clear の後に新しい
     /// 取得が着地することもない。
     func deleteCredential(client: EngineClient,
-                          clearWebsiteData: (() async -> Void)? = nil) async throws {
+                          clearWebsiteData: (() async -> Void)? = nil,
+                          clearPollState: () -> Void = {
+                              MusePollStateStore.shared.clear()
+                          }) async throws {
         try await deleteCredential(
             deleteKey: { try await client.deleteKey(provider: "muse") },
             clearWebsiteData: {
                 if let clearWebsiteData { await clearWebsiteData() }
                 else { await MuseLoginModel.clearMuseWebsiteData() }
             },
-            clearUsage: { try await client.museIngestClear() })
+            clearUsage: { try await client.museIngestClear() },
+            clearPollState: clearPollState)
     }
 
     func deleteCredential(deleteKey: () async throws -> Void,
                           clearWebsiteData: () async throws -> Void,
-                          clearUsage: () async throws -> Void) async throws {
+                          clearUsage: () async throws -> Void,
+                          clearPollState: () -> Void = {
+                              MusePollStateStore.shared.clear()
+                          }) async throws {
         await waitForPollEnd()
         // Do not let another delete overlap this one after the poll wakes waiters.
         guard !deleting else { throw DeleteError(failures: [String(localized: "削除処理が実行中です。")]) }
@@ -129,6 +136,8 @@ final class MuseCredentialCoordinator: ObservableObject {
         catch { failures.append(String(localized: "ログイン情報") + ": " + error.localizedDescription) }
         do { try await clearUsage() }
         catch { failures.append(String(localized: "利用状況") + ": " + error.localizedDescription) }
+        // 削除の成否にかかわらず、古い認証に対する停止・バックオフ状態は捨てる。
+        clearPollState()
         NotificationCenter.default.post(name: .museUsageUpdated, object: nil)
         if !failures.isEmpty { throw DeleteError(failures: failures) }
     }
@@ -158,18 +167,50 @@ final class MuseLoginModel: ObservableObject {
     /// ログイン中の WKWebView（MuseWebView がセットする）。未ログイン判定に使う。
     weak var webView: WKWebView?
 
-    /// 表示されているログイン入力欄を探す JS。1 つでも見つかれば true を返す。
-    private static let loginFieldProbe = """
-        (function () {
-            var inputs = document.querySelectorAll(
-                'input[type=email],input[type=tel],input[type=password],' +
-                'input[autocomplete=username],input[name=email]');
-            for (var i = 0; i < inputs.length; i++) {
-                if (inputs[i].getClientRects().length > 0) { return true; }
+    /// 認証済みセッションであることを肯定的に確認する JS:
+    /// 読み込み完了・ログイン入力欄なしに加え、未認証では 401 になる
+    /// /subscriptions が 2xx で未ログイン画面へ遷移しないことを確かめる。
+    private static let loginSessionProbe = """
+        if (document.readyState !== 'complete') { return false; }
+        var inputs = document.querySelectorAll(
+            'input[type=email],input[type=tel],input[type=password],' +
+            'input[autocomplete=username],input[name=email]');
+        for (var i = 0; i < inputs.length; i++) {
+            if (inputs[i].getClientRects().length > 0) { return false; }
+        }
+        var ctl = new AbortController();
+        var timer = setTimeout(function () { ctl.abort(); }, 10000);
+        try {
+            var res = await fetch('/subscriptions', {
+                method: 'GET',
+                credentials: 'include',
+                signal: ctl.signal
+            });
+            if (!res.ok) { return false; }
+            var finalUrl = new URL(res.url || location.href, location.origin);
+            if (finalUrl.origin !== 'https://muse.ai') { return false; }
+            var p = finalUrl.pathname.toLowerCase();
+            if (p === '/oidc/logged-out' || p.indexOf('/oidc/logged-out/') === 0 ||
+                p === '/login' || p.indexOf('/login/') === 0 ||
+                p === '/signin' || p.indexOf('/signin/') === 0 ||
+                p === '/auth' || p.indexOf('/auth/') === 0) {
+                return false;
             }
+            return true;
+        } catch (e) {
             return false;
-        })()
+        } finally {
+            clearTimeout(timer);
+        }
         """
+
+    /// ログイン済み画面の候補 URL か。https://muse.ai かつ未ログイン専用パスでないこと。
+    static func isAuthenticatedCandidateURL(_ url: URL?) -> Bool {
+        guard let url, url.scheme == "https", url.host == "muse.ai" else { return false }
+        let path = url.path.lowercased()
+        let loggedOutPrefixes = ["/oidc/logged-out", "/login", "/signin", "/auth"]
+        return !loggedOutPrefixes.contains(where: { path == $0 || path.hasPrefix($0 + "/") })
+    }
 
     /// エンジンが https://muse.ai/ に送る Cookie だけに絞る:
     /// domain が muse.ai / .muse.ai、path は "/"（または空）、期限切れは除く。
@@ -188,41 +229,35 @@ final class MuseLoginModel: ObservableObject {
         return byName.values.sorted { $0.name < $1.name }
     }
 
-    /// ページの見た目からログイン済みかを判定する: muse.ai のページにいて、
-    /// ログイン用の入力欄が表示されていないこと。判定できないときは安全側
-    /// （未ログイン扱い）に倒す。
+    /// ログイン済みかを肯定的に判定する: 読み込み中でなく、muse.ai の
+    /// 未ログイン専用以外のページにいて、認証必須の /subscriptions が
+    /// 2xx を返すこと。判定できないときは安全側（未ログイン扱い）に倒す。
     private func looksLoggedIn() async -> Bool {
-        guard let webView, webView.url?.host == "muse.ai" else { return false }
-        let result = try? await webView.evaluateJavaScript(Self.loginFieldProbe)
-        return (result as? Bool) == false
+        guard let webView,
+              !webView.isLoading,
+              Self.isAuthenticatedCandidateURL(webView.url) else { return false }
+        let result = try? await webView.callAsyncJavaScript(
+            Self.loginSessionProbe, arguments: [:], in: nil, contentWorld: .page
+        )
+        return (result as? Bool) == true
     }
 
-    /// 「完了」で閉じてよい状態か。明らかに未ログインなら false（注意表示）。
-    /// 判定本体は MuseUsagePoller 側（Cookie が無ければ何もしない）なので、
-    /// ここではページ状態と Cookie の有無の緩い確認だけにする。
+    /// 「完了」で閉じてよい状態か。古い Cookie が残っているだけでは通さず、
+    /// ページの見た目からログイン済みと判定できたときだけ true にする。
     func canFinish() async -> Bool {
         busy = true
         message = nil
         defer { busy = false }
         if await looksLoggedIn() { return true }
-        let cookies = Self.museCookies(
-            from: await Self.dataStore.httpCookieStore.allCookies())
-        if !cookies.isEmpty { return true }
         message = String(localized: "まだログインしていないようです")
         return false
     }
 
-    /// キーの「削除」に合わせて、専用データストアの muse.ai のデータも消す
-    /// （ログアウト相当。キーを消すだけではログイン状態が残るため）。
+    /// キーの「削除」に合わせて、専用データストアの全データを消す
+    /// （ログアウト相当。OAuth 先の Cookie も残さない）。
     static func clearMuseWebsiteData() async {
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        let records = await dataStore.dataRecords(ofTypes: types)
-        let museRecords = records.filter {
-            $0.displayName == "muse.ai" || $0.displayName.hasSuffix(".muse.ai")
-        }
-        if !museRecords.isEmpty {
-            await dataStore.removeData(ofTypes: types, for: museRecords)
-        }
+        await dataStore.removeData(ofTypes: types, modifiedSince: .distantPast)
     }
 }
 

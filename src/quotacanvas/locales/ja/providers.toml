@@ -65,6 +65,7 @@ source_app = "メニューバーアプリのログイン"
 login_required = "メニューバーアプリの設定で muse.ai にログインしてください"
 logged_out = "muse.ai のログインが切れました（アプリの設定でログインし直してください）"
 app_stale = "メニューバーアプリが Muse を更新していません"
+failure = "Muse の取得に失敗しました ({stage})"
 ingest_error = "Muse の利用枠を解釈できませんでした ({detail})"
 
 [gemini]

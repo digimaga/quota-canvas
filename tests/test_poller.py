@@ -630,6 +630,74 @@ def test_last_good_past_reset_is_rolled_over(tmp_path, monkeypatch):
     assert w.resets_at == NOW + timedelta(hours=4)
 
 
+@pytest.mark.parametrize("kind, reason", [
+    ("relogin", "providers.muse.logged_out"),
+    ("unconfigured", "providers.muse.login_required"),
+])
+def test_last_good_past_reset_is_not_rolled_for_relogin_or_unconfigured(
+        tmp_path, monkeypatch, kind, reason):
+    old = Window("codex", "5h", "5h", 100.0, NOW - timedelta(hours=11),
+                 timedelta(hours=5))
+    future = _win("codex", "weekly", 30.0)
+    state = {"ok": True}
+
+    def behavior(pid, now):
+        if pid != "codex":
+            return _other(pid, now)
+        if state["ok"]:
+            return _usage("codex", [old, future], fetched_at=now)
+        return replace(_usage("codex", error=t(reason), fetched_at=now),
+                       error_kind=kind)
+
+    FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path)
+    poller.fetch(NOW - timedelta(hours=12))
+    state["ok"] = False
+    codex = next(u for u in poller.fetch(NOW) if u.provider == "codex")
+    assert codex.stale_error == t(reason)
+    assert codex.error_kind == kind
+    past, still_future = codex.windows
+    # リセット時刻を過ぎていても 0% に繰り越さず前回の値をそのまま残す
+    assert past.used_percent == 100.0
+    assert past.resets_at == old.resets_at
+    assert past.reset_estimated is False
+    assert still_future.used_percent == 30.0
+
+
+@pytest.mark.parametrize("kind, reason", [
+    ("relogin", "providers.muse.logged_out"),
+    ("unconfigured", "providers.muse.login_required"),
+])
+def test_last_good_all_past_reset_becomes_error_for_relogin_or_unconfigured(
+        tmp_path, monkeypatch, kind, reason):
+    old = Window("codex", "5h", "5h", 100.0, NOW - timedelta(hours=11),
+                 timedelta(hours=5))
+    state = {"ok": True}
+
+    def behavior(pid, now):
+        if pid != "codex":
+            return _other(pid, now)
+        if state["ok"]:
+            return _usage("codex", [old], fetched_at=now)
+        return replace(_usage("codex", error=t(reason), fetched_at=now),
+                       error_kind=kind)
+
+    FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path)
+    poller.fetch(NOW - timedelta(hours=12))
+    state["ok"] = False
+    codex = next(u for u in poller.fetch(NOW) if u.provider == "codex")
+    # 古い前回値しか残らないので 0% 化けさせず、エラー (要ログイン等) のカードにする
+    assert codex.windows == []
+    assert codex.error == t(reason)
+    assert codex.error_kind == kind
+    assert codex.stale_error is None
+    payload = status.build_status(Config(), [], [codex], NOW)
+    assert [e["provider"] for e in payload["errors"]] == ["codex"]
+    assert payload["provider_fetches"]["codex"]["error_kind"] == kind
+    assert [c for c in payload["cards"] if c["provider"] == "codex"] == []
+
+
 def test_future_reset_window_is_unchanged(tmp_path, monkeypatch):
     # リセット時刻が未来・不明の窓は繰り越さない (条件を逆にして未過ぎの窓まで
     # 0% にする過剰適用を used_percent の実値で検出する)。内訳窓 (part_of) や
@@ -823,3 +891,79 @@ def test_fetch_warning_hides_private_error(tmp_path, monkeypatch, caplog):
     assert secret not in caplog.text
     assert 'Failure details withheld' in caplog.text
     assert result[0].error == secret
+
+
+def test_fetch_logs_same_error_once_again_on_change_and_recovery_once(
+        tmp_path, monkeypatch, caplog):
+    state = {"mode": "500"}
+
+    def behavior(pid, now):
+        if pid != "claude":
+            return _other(pid, now)
+        if state["mode"] == "500":
+            return _usage("claude", error="HTTP 500", fetched_at=now)
+        if state["mode"] == "503":
+            return _usage("claude", error="HTTP 503", fetched_at=now)
+        return _usage("claude", [_win("claude", "weekly")], fetched_at=now)
+
+    FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path, enabled={"claude"})
+    with caplog.at_level(logging.INFO, logger="quotacanvas"):
+        poller.fetch(NOW)
+        poller.fetch(NOW + timedelta(minutes=1))
+        warnings = [r.getMessage() for r in caplog.records
+                    if r.levelno == logging.WARNING]
+        assert warnings == ["claude: HTTP 500"]
+
+        caplog.clear()
+        state["mode"] = "503"
+        poller.fetch(NOW + timedelta(minutes=2))
+        poller.fetch(NOW + timedelta(minutes=3))
+        warnings = [r.getMessage() for r in caplog.records
+                    if r.levelno == logging.WARNING]
+        assert warnings == ["claude: HTTP 503"]
+
+        caplog.clear()
+        state["mode"] = "ok"
+        poller.fetch(NOW + timedelta(minutes=4))
+        poller.fetch(NOW + timedelta(minutes=5))
+        infos = [r.getMessage() for r in caplog.records
+                 if r.levelno == logging.INFO]
+        assert infos == ["claude: recovered"]
+
+
+def test_fetch_logs_500_after_429_and_recovery_after_429(
+        tmp_path, monkeypatch, caplog):
+    state = {"mode": "500"}
+
+    def behavior(pid, now):
+        if pid != "claude":
+            return _other(pid, now)
+        if state["mode"] == "500":
+            return _usage("claude", error="HTTP 500", fetched_at=now)
+        if state["mode"] == "429":
+            return _usage("claude", error="HTTP 429", fetched_at=now)
+        return _usage("claude", [_win("claude", "weekly")], fetched_at=now)
+
+    FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path, enabled={"claude"})
+    with caplog.at_level(logging.INFO, logger="quotacanvas"):
+        poller.fetch(NOW)
+        state["mode"] = "429"
+        poller.fetch(NOW + timedelta(minutes=1))
+
+        caplog.clear()
+        state["mode"] = "500"
+        poller.fetch(NOW + timedelta(hours=2))
+        warnings = [r.getMessage() for r in caplog.records
+                    if r.levelno == logging.WARNING]
+        assert warnings == ["claude: HTTP 500"]
+
+        state["mode"] = "429"
+        poller.fetch(NOW + timedelta(hours=2, minutes=1))
+        caplog.clear()
+        state["mode"] = "ok"
+        poller.fetch(NOW + timedelta(hours=5))
+        infos = [r.getMessage() for r in caplog.records
+                 if r.levelno == logging.INFO]
+        assert infos == ["claude: recovered"]

@@ -688,6 +688,12 @@ final class EngineClient: @unchecked Sendable {
                           stdin: Data(body.utf8), timeout: timeout)
     }
 
+    /// `quota-canvas muse-ingest --failure <stage>`（固定語の失敗段階のみ）
+    func museIngestFailure(stage: String, timeout: TimeInterval? = nil) async throws {
+        _ = try await run(["muse-ingest", "--failure", stage],
+                          timeout: timeout ?? Self.museTimeout)
+    }
+
     /// `quota-canvas muse-ingest --clear`（muse-usage.json を消す）
     func museIngestClear() async throws {
         _ = try await run(["muse-ingest", "--clear"])

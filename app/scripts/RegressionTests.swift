@@ -151,6 +151,7 @@ struct RegressionTests {
         testPythonFixtureAvailability()
         try await testConfigLossRetry()
         try testRefreshAndMuseActionID()
+        try await testMusePollState()
         testValidationAndFreshness()
         try testRoutingModelLedger()
         try testStatusCardColors()
@@ -182,6 +183,237 @@ struct RegressionTests {
         let museInterval = MuseUsagePoller.refreshRetryInterval
         check(!MuseUsagePoller.shouldRefreshActionId(status: 409, lastFailedRefresh: museNow.addingTimeInterval(-museInterval + 1), now: museNow), "muse waits after a failed refresh")
         check(MuseUsagePoller.shouldRefreshActionId(status: 409, lastFailedRefresh: museNow.addingTimeInterval(-museInterval), now: museNow), "muse refreshes again after the interval")
+    }
+
+    @MainActor static func testMusePollState() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 401: 1 回目では止めず、2 回連続で再ログイン待ちにして定期・起動時を止める。
+        var state = MusePollState()
+        check(state.shouldPoll(reason: .periodic, now: now)
+              && state.shouldPoll(reason: .startup, now: now)
+              && state.shouldPoll(reason: .loginCompleted, now: now)
+              && state.shouldPoll(reason: .manual, now: now),
+              "fresh muse poll state allows every reason")
+        state.recordUnauthorized(now: now)
+        check(state.consecutiveUnauthorized == 1 && !state.pausedForRelogin
+              && state.shouldPoll(reason: .periodic, now: now),
+              "one 401 counts but does not stop periodic polls")
+        state.recordUnauthorized(now: now)
+        check(state.consecutiveUnauthorized == 2 && state.pausedForRelogin
+              && state.nextAllowedAt == nil
+              && !state.shouldPoll(reason: .periodic, now: now)
+              && !state.shouldPoll(reason: .startup, now: now),
+              "two consecutive 401s pause periodic and startup polls")
+        check(state.shouldPoll(reason: .loginCompleted, now: now)
+              && state.shouldPoll(reason: .manual, now: now),
+              "login completion and manual polls bypass relogin pause")
+
+        state.recordSuccess()
+        check(state == MusePollState()
+              && state.shouldPoll(reason: .periodic, now: now),
+              "success resets all muse poll state")
+
+        // 401 の間に別の失敗（403 / 429 / 一時失敗）が入ると連続 401 はリセットされる。
+        var nonConsecutive = MusePollState()
+        nonConsecutive.recordUnauthorized(now: now)
+        nonConsecutive.recordForbiddenOrSpecFailure(stage: nil, now: now)
+        check(nonConsecutive.consecutiveUnauthorized == 0 && !nonConsecutive.pausedForRelogin,
+              "403 resets consecutive 401 streak")
+        nonConsecutive.recordUnauthorized(now: now.addingTimeInterval(4000))
+        check(nonConsecutive.consecutiveUnauthorized == 1 && !nonConsecutive.pausedForRelogin,
+              "401 -> 403 -> 401 does not trigger relogin pause")
+        nonConsecutive.recordRateLimited(retryAfterHeader: "600", now: now.addingTimeInterval(4100))
+        check(nonConsecutive.consecutiveUnauthorized == 0, "429 resets consecutive 401 streak")
+        nonConsecutive.recordUnauthorized(now: now.addingTimeInterval(5000))
+        nonConsecutive.recordTransientFailure(stage: "timeout", now: now.addingTimeInterval(5100))
+        check(nonConsecutive.consecutiveUnauthorized == 0 && !nonConsecutive.pausedForRelogin,
+              "transient failure resets consecutive 401 streak")
+
+        // 停止済みの状態から再ログイン後に 403 / 429 / 一時失敗が起きた場合、
+        // 停止フラグが解除されてバックオフ待機後に定期取得が再開する。
+        for kind in ["forbidden", "rateLimited", "transient"] {
+            var resumed = MusePollState()
+            resumed.recordUnauthorized(now: now)
+            resumed.recordUnauthorized(now: now.addingTimeInterval(60))
+            check(resumed.pausedForRelogin, "paused before relogin attempt (\(kind))")
+            let retryTime = now.addingTimeInterval(120)
+            switch kind {
+            case "forbidden":
+                resumed.recordForbiddenOrSpecFailure(stage: nil, now: retryTime)
+            case "rateLimited":
+                resumed.recordRateLimited(retryAfterHeader: "600", now: retryTime)
+            default:
+                resumed.recordTransientFailure(stage: "timeout", now: retryTime)
+            }
+            let next = resumed.nextAllowedAt!
+            check(!resumed.pausedForRelogin && resumed.consecutiveUnauthorized == 0
+                  && !resumed.shouldPoll(reason: .periodic, now: next.addingTimeInterval(-1))
+                  && resumed.shouldPoll(reason: .periodic, now: next),
+                  "non-401 after relogin clears pause and resumes after backoff (\(kind))")
+        }
+        var stillUnauthorized = MusePollState()
+        stillUnauthorized.recordUnauthorized(now: now)
+        stillUnauthorized.recordUnauthorized(now: now.addingTimeInterval(60))
+        stillUnauthorized.recordUnauthorized(now: now.addingTimeInterval(120))
+        check(stillUnauthorized.pausedForRelogin && !stillUnauthorized.shouldPoll(reason: .periodic, now: now.addingTimeInterval(9999)),
+              "401 after relogin keeps relogin pause active")
+
+        // ログイン画面の候補 URL 判定: 未ログイン専用パスや別ホストは弾く。
+        check(MuseLoginModel.isAuthenticatedCandidateURL(URL(string: "https://muse.ai/")),
+              "muse.ai root is an authenticated candidate URL")
+        check(MuseLoginModel.isAuthenticatedCandidateURL(URL(string: "https://muse.ai/subscriptions")),
+              "muse.ai subscriptions is an authenticated candidate URL")
+        for rejected in [
+            "https://muse.ai/oidc/logged-out",
+            "https://muse.ai/oidc/logged-out?next=/",
+            "https://muse.ai/login",
+            "https://muse.ai/signin",
+            "https://muse.ai/auth",
+            "https://muse.ai/auth/callback",
+            "http://muse.ai/",
+            "https://example.test/",
+        ] {
+            check(!MuseLoginModel.isAuthenticatedCandidateURL(URL(string: rejected)),
+                  "rejects non-authenticated candidate URL: \(rejected)")
+        }
+
+        // 403 / 仕様変更の失敗: 401 の停止にならず、1h→2h→4h→8h→16h→24h。
+        var step = 0
+        let forbiddenDelays: [TimeInterval] = [3600, 7200, 14400, 28800, 57600, 86400, 86400]
+        for delay in forbiddenDelays {
+            let base = now.addingTimeInterval(TimeInterval(step) * 200_000)
+            state.recordForbiddenOrSpecFailure(stage: "chunk_probe", now: base)
+            step += 1
+            check(state.consecutiveFailures == step
+                  && state.consecutiveUnauthorized == 0
+                  && !state.pausedForRelogin
+                  && state.lastFailureStage == "chunk_probe"
+                  && state.nextAllowedAt == base.addingTimeInterval(delay),
+                  "403/spec failure step \(step) backs off without relogin pause")
+            check(!state.shouldPoll(reason: .periodic, now: base.addingTimeInterval(delay - 1))
+                  && state.shouldPoll(reason: .periodic, now: base.addingTimeInterval(delay)),
+                  "403/spec failure backoff blocks periodic polls until nextAllowedAt")
+            check(state.shouldPoll(reason: .loginCompleted, now: base)
+                  && state.shouldPoll(reason: .manual, now: base),
+                  "manual and loginCompleted bypass backoff")
+        }
+
+        var parseFailure = MusePollState()
+        parseFailure.recordForbiddenOrSpecFailure(stage: nil, now: now)
+        check(parseFailure.consecutiveFailures == 1
+              && parseFailure.lastFailureStage == nil
+              && parseFailure.nextAllowedAt == now.addingTimeInterval(3600),
+              "a 200 parse failure enters backoff instead of resetting")
+        parseFailure.recordSuccess()
+        check(parseFailure == MusePollState(), "success after a parse failure resets backoff")
+
+        // 200 の解析成否は muse-usage.json の result が JSON オブジェクトかで判定する。
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let usageURL = tempDir.appendingPathComponent("muse-usage.json")
+        try Data("{\"result\":{\"used_percent\":42}}".utf8).write(to: usageURL)
+        check(MuseUsagePoller.museUsageParsedSuccessfully(at: usageURL),
+              "a parsed dict result counts as 200 success")
+        for bad in ["{\"result\":\"error\"}", "{\"result\":\"logged_out\"}",
+                    "{\"result\":\"failure\"}", "{bad"] {
+            try Data(bad.utf8).write(to: usageURL)
+            check(!MuseUsagePoller.museUsageParsedSuccessfully(at: usageURL),
+                  "non-object 200 result is not success: \(bad)")
+        }
+        try FileManager.default.removeItem(at: usageURL)
+        check(!MuseUsagePoller.museUsageParsedSuccessfully(at: usageURL),
+              "missing muse-usage.json is not success")
+
+        // 429: Retry-After の秒数・HTTP-date・上下限クランプ・無しのフォールバック。
+        var limited = MusePollState()
+        limited.recordRateLimited(retryAfterHeader: "600", now: now)
+        check(limited.nextAllowedAt == now.addingTimeInterval(600),
+              "429 honors Retry-After seconds")
+        limited.recordRateLimited(retryAfterHeader: "10", now: now)
+        check(limited.nextAllowedAt == now.addingTimeInterval(300),
+              "429 clamps Retry-After below 300 seconds")
+        limited.recordRateLimited(retryAfterHeader: "999999", now: now)
+        check(limited.nextAllowedAt == now.addingTimeInterval(86400),
+              "429 clamps Retry-After above 86400 seconds")
+        let httpNow = Date(timeIntervalSince1970: 0)
+        limited.recordRateLimited(
+            retryAfterHeader: "Thu, 01 Jan 1970 01:00:00 GMT", now: httpNow)
+        check(limited.nextAllowedAt == httpNow.addingTimeInterval(3600),
+              "429 honors Retry-After HTTP-date")
+        limited.recordRateLimited(
+            retryAfterHeader: "Wed, 31 Dec 1969 23:00:00 GMT", now: httpNow)
+        check(limited.nextAllowedAt == httpNow.addingTimeInterval(300),
+              "429 clamps a past Retry-After HTTP-date to 300 seconds")
+        check(limited.consecutiveFailures == 5, "429 increments consecutive failures")
+
+        var fallback = MusePollState()
+        let rateDelays: [TimeInterval] = [1800, 3600, 7200, 14400, 28800, 57600, 86400, 86400]
+        step = 0
+        for delay in rateDelays {
+            let base = now.addingTimeInterval(TimeInterval(step) * 100_000)
+            fallback.recordRateLimited(
+                retryAfterHeader: step.isMultiple(of: 2) ? nil : "not-a-date", now: base)
+            step += 1
+            check(fallback.nextAllowedAt == base.addingTimeInterval(delay),
+                  "429 without usable Retry-After uses exponential backoff step \(step)")
+        }
+
+        // 一時失敗: 30m→1h→2h→4h→6h（上限 6h）。
+        var transient = MusePollState()
+        let transientDelays: [TimeInterval] = [1800, 3600, 7200, 14400, 21600, 21600]
+        step = 0
+        for delay in transientDelays {
+            let base = now.addingTimeInterval(TimeInterval(step) * 100_000)
+            transient.recordTransientFailure(stage: "timeout", now: base)
+            step += 1
+            check(transient.nextAllowedAt == base.addingTimeInterval(delay)
+                  && transient.lastFailureStage == "timeout"
+                  && transient.consecutiveFailures == step,
+                  "transient failure backoff step \(step)")
+        }
+
+        // 状態ファイルの保存→再読込（再起動相当）、クリア、壊れたファイルの既定値。
+        let storeURL = tempDir.appendingPathComponent(MusePollStateStore.fileName)
+        let store = MusePollStateStore(url: storeURL)
+        check(store.load() == MusePollState(), "missing poll state loads defaults")
+        var persisted = MusePollState()
+        persisted.recordUnauthorized(now: now)
+        persisted.recordForbiddenOrSpecFailure(stage: "action_id", now: now)
+        persisted.recordTransientFailure(stage: "timeout", now: now)
+        store.save(persisted)
+        let reloaded = MusePollStateStore(url: storeURL).load()
+        check(reloaded == persisted, "poll state survives save and reload (restart)")
+        store.clear()
+        check(!FileManager.default.fileExists(atPath: storeURL.path)
+              && store.load() == MusePollState(),
+              "poll state clear removes the file and loads defaults")
+        try Data("not-json".utf8).write(to: storeURL)
+        check(store.load() == MusePollState(), "corrupt poll state falls back to defaults")
+
+        // museIngestFailure は固定語の --failure 引数を渡す。
+        let script = tempDir.appendingPathComponent("engine")
+        let python = #"""
+        #!/usr/bin/python3
+        import pathlib, sys
+        pathlib.Path(__file__ + ".args").write_text(" ".join(sys.argv[1:]))
+        """#
+        try Data(python.utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        try await EngineClient(enginePathOverride: script.path)
+            .museIngestFailure(stage: MuseFailureStage.pageLoad.rawValue)
+        let args = try String(contentsOfFile: script.path + ".args", encoding: .utf8)
+        check(args == "muse-ingest --failure page_load",
+              "museIngestFailure passes the fixed failure stage argument")
+
+        // 削除完了時には保存した取得状態も消す。
+        var clearedState = false
+        try await MuseCredentialCoordinator().deleteCredential(
+            deleteKey: {}, clearWebsiteData: {}, clearUsage: {},
+            clearPollState: { clearedState = true })
+        check(clearedState, "muse credential deletion clears the poll state")
     }
 
     @MainActor static func testValidationAndFreshness() {
@@ -1449,7 +1681,8 @@ struct RegressionTests {
 
         let coord = MuseCredentialCoordinator()
         check(coord.beginPoll() == 0 && coord.polling, "a muse poll starts and reports its generation")
-        let deleteTask = Task { try await coord.deleteCredential(client: coordClient, clearWebsiteData: {}) }
+        let deleteTask = Task { try await coord.deleteCredential(
+            client: coordClient, clearWebsiteData: {}, clearPollState: {}) }
         try await Task.sleep(nanoseconds: 200_000_000)
         check(coord.deleting == false && !FileManager.default.fileExists(atPath: coordLog),
               "a muse delete waits for the in-flight poll before calling the engine")
@@ -1469,7 +1702,8 @@ struct RegressionTests {
         let coordLog2 = coordDir.appendingPathComponent("calls2.log").path
         _ = setenv("QC_COORD_LOG", coordLog2, 1)
         let coord2 = MuseCredentialCoordinator()
-        let deleteTask2 = Task { try await coord2.deleteCredential(client: coordClient, clearWebsiteData: {}) }
+        let deleteTask2 = Task { try await coord2.deleteCredential(
+            client: coordClient, clearWebsiteData: {}, clearPollState: {}) }
         while !FileManager.default.fileExists(atPath: coordLog2) {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1980,7 +2214,8 @@ struct RegressionTests {
         check(EngineClient.defaultTimeout(for: ["detect", "--json", "--cached"]) == EngineClient.detectTimeout,
               "detect --cached keeps the network timeout (cache miss refetches)")
         check(EngineClient.defaultTimeout(for: ["muse-action-id"]) == EngineClient.museTimeout
-              && EngineClient.defaultTimeout(for: ["muse-ingest", "--status", "200"]) == EngineClient.museTimeout,
+              && EngineClient.defaultTimeout(for: ["muse-ingest", "--status", "200"]) == EngineClient.museTimeout
+              && EngineClient.defaultTimeout(for: ["muse-ingest", "--failure", "page_load"]) == EngineClient.museTimeout,
               "muse commands use the muse timeout")
         check(EngineClient.defaultTimeout(for: ["refresh", "--json"]) == EngineClient.readTimeout
               && EngineClient.defaultTimeout(for: ["set-key", "demo"]) == EngineClient.readTimeout,
@@ -3011,7 +3246,8 @@ struct RegressionTests {
             try await deleteCoordinator.deleteCredential(
                 deleteKey: { deleteSteps.append("key"); throw DeleteTestError.failed },
                 clearWebsiteData: { deleteSteps.append("website") },
-                clearUsage: { deleteSteps.append("usage"); throw DeleteTestError.failed })
+                clearUsage: { deleteSteps.append("usage"); throw DeleteTestError.failed },
+                clearPollState: {})
             check(false, "partial deletion must report failures")
         } catch let failure as MuseCredentialCoordinator.DeleteError {
             check(failure.failures.count == 2 && deleteSteps == ["key", "website", "usage"],
@@ -3021,7 +3257,8 @@ struct RegressionTests {
         try await deleteCoordinator.deleteCredential(
             deleteKey: { deleteSteps.append("key") },
             clearWebsiteData: { deleteSteps.append("website") },
-            clearUsage: { deleteSteps.append("usage") })
+            clearUsage: { deleteSteps.append("usage") },
+            clearPollState: {})
         check(deleteSteps == ["key", "website", "usage"], "partial deletion can be retried")
     }
 

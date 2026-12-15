@@ -65,6 +65,7 @@ source_app = "menu bar app login"
 login_required = "Log in to muse.ai in the menu bar app's settings"
 logged_out = "muse.ai login expired (log in again in the app settings)"
 app_stale = "The menu bar app has not refreshed Muse"
+failure = "Muse fetch failed ({stage})"
 ingest_error = "Could not parse the Muse usage response ({detail})"
 
 [gemini]

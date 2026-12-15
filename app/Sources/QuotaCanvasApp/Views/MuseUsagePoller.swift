@@ -6,14 +6,14 @@ import WebKit
 /// エンジン (urllib) からの Server Action POST はボット対策で 403 になるため、
 /// 専用データストアの WebKit (muse.ai ログイン済み) でページと同じ fetch を
 /// 実行し、応答を `quota-canvas muse-ingest` に渡す。アプリ起動時・ログイン
-/// ウィンドウの「完了」後・以後 5 分ごとに 1 回動く。
+/// ウィンドウの「完了」後・以後 30 分ごとに 1 回動く。
 @MainActor
 final class MuseUsagePoller: ObservableObject {
     static let shared = MuseUsagePoller()
     private init() {}
 
-    /// ポーリング間隔（5 分）。
-    private static let pollInterval: TimeInterval = 300
+    /// ポーリング間隔（30 分）。
+    private static let pollInterval: TimeInterval = 1800
     /// ページ読み込みの打ち切り。
     private static let pageTimeout: TimeInterval = 30
     /// 応答本文は先頭 1MB まで（エンジンの INGEST_BODY_LIMIT と同じ）。
@@ -21,21 +21,25 @@ final class MuseUsagePoller: ObservableObject {
     private static let pageURL = URL(string: "https://muse.ai/")!
 
     private let client = EngineClient()
+    private let stateStore = MusePollStateStore.shared
     private var timer: Timer?
 
-    /// アプリ起動時に 1 回呼ぶ。即時 1 回 + 以後 5 分ごとに取得する。
+    /// アプリ起動時に 1 回呼ぶ。即時 1 回 + 以後 30 分ごとに取得する。
     func start() {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval,
                                      repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.poll() }
+            Task { @MainActor in await self?.poll(reason: .periodic) }
         }
-        Task { await poll() }
+        Task { await poll(reason: .startup) }
     }
 
-    /// 1 回取得。専用ストアに muse.ai の Cookie が無ければ（未ログイン）
+    /// 1 回取得。停止・バックオフ中なら（ログイン完了・手動を除き）何もせず
+    /// WebKit を起動しない。専用ストアに muse.ai の Cookie が無ければ
     /// ページも開かず何もしない。beginPoll が同時実行と削除中の実行を防ぐ。
-    func poll() async {
+    func poll(reason: MusePollReason = .periodic) async {
+        let state = stateStore.load()
+        guard state.shouldPoll(reason: reason, now: Date()) else { return }
         let cookies = MuseLoginModel.museCookies(
             from: await MuseLoginModel.dataStore.httpCookieStore.allCookies())
         guard !cookies.isEmpty else { return }
@@ -45,13 +49,39 @@ final class MuseUsagePoller: ObservableObject {
         do {
             try await run(generation: generation)
         } catch {
-            // 失敗は次の周期に任せる
+            // run が扱わなかった想定外の失敗。段階を特定できないので通信失敗として
+            // 記録する（削除競合で世代切れなら recordFailure 側で無視する）。
+            await recordFailure(.fetchFailed, generation: generation)
         }
     }
 
     /// 1 回分の取得全体にかける上限（開始からの絶対期限として各待機に渡す。
     /// TaskGroup のキャンセルではなく、各ステップが deadline で必ず返るようにする）。
     private static let runTimeout: TimeInterval = 60
+
+    /// 段階別の失敗をエンジンに記録し、状態遷移を保存して画面へ通知する。
+    private func recordFailure(_ stage: MuseFailureStage, generation: Int) async {
+        guard MuseCredentialCoordinator.shared.isCurrent(generation) else { return }
+        try? await client.museIngestFailure(stage: stage.rawValue)
+        var state = stateStore.load()
+        let now = Date()
+        switch stage {
+        case .chunkProbe, .actionId:
+            state.recordForbiddenOrSpecFailure(stage: stage.rawValue, now: now)
+        case .pageLoad, .fetchFailed, .timeout:
+            state.recordTransientFailure(stage: stage.rawValue, now: now)
+        }
+        stateStore.save(state)
+        NotificationCenter.default.post(name: .museUsageUpdated, object: nil)
+    }
+
+    private struct PollTimeoutError: Error {}
+
+    private static func isTimeoutError(_ error: Error) -> Bool {
+        if error is PollTimeoutError { return true }
+        let message = error.localizedDescription
+        return message.contains("timed out") || message.contains("応答しない")
+    }
 
     /// ページ読み込み → ページ内 fetch → muse-ingest への書き込み。
     /// 途中で削除が走ったり deadline を超えたら ingest で書き込まない。
@@ -65,55 +95,141 @@ final class MuseUsagePoller: ObservableObject {
             webView.navigationDelegate = nil // 毎回作って使い捨てる
             webView.stopLoading()
         }
-        guard await Self.loadPage(webView, deadline: deadline) else {
-            throw EngineError(message: "muse.ai page load failed")
+        switch await Self.loadPage(webView, deadline: deadline) {
+        case .loaded:
+            break
+        case .timedOut:
+            await recordFailure(.timeout, generation: generation)
+            return
+        case .failed:
+            await recordFailure(.pageLoad, generation: generation)
+            return
         }
         // 未ログインの HTML には該当 chunk が無いので、ページが実際に読み込んだ
         // chunk のパスを集めてエンジンに渡して解決させる。
-        let chunks: [String] = (try? await Self.withDeadline(deadline) { finish in
-            webView.evaluateJavaScript(Self.chunkListProbe) { value, error in
-                if let error { finish(.failure(error)) }
-                else { finish(.success(value as? [String] ?? [])) }
+        let chunks: [String]
+        do {
+            chunks = try await Self.withDeadline(deadline) { finish in
+                webView.evaluateJavaScript(Self.chunkListProbe) { value, error in
+                    if let error { finish(.failure(error)) }
+                    else { finish(.success(value as? [String] ?? [])) }
+                }
             }
-        }) ?? []
-        let actionId = try await client.museActionId(
-            refresh: false, chunks: chunks,
-            timeout: deadline.timeIntervalSinceNow)
-        var reply = try await Self.postAction(webView, actionId: actionId,
+        } catch {
+            await recordFailure(.chunkProbe, generation: generation)
+            return
+        }
+        guard !chunks.isEmpty else {
+            await recordFailure(.chunkProbe, generation: generation)
+            return
+        }
+        let actionId: String
+        do {
+            actionId = try await client.museActionId(
+                refresh: false, chunks: chunks,
+                timeout: deadline.timeIntervalSinceNow)
+        } catch {
+            await recordFailure(.actionId, generation: generation)
+            return
+        }
+        var reply: ActionReply
+        do {
+            reply = try await Self.postAction(webView, actionId: actionId,
                                               deadline: deadline)
+        } catch {
+            await recordFailure(Self.isTimeoutError(error) ? .timeout : .fetchFailed,
+                                generation: generation)
+            return
+        }
+        if reply.status == 0 {
+            await recordFailure(.fetchFailed, generation: generation)
+            return
+        }
         if Self.shouldRefreshActionId(status: reply.status,
                                       lastFailedRefresh: lastFailedRefresh,
                                       now: Date()) {
             // キャッシュの ID が古いかもしれない → 1 回だけ解決し直して再試行。
             // 抑制（lastFailedRefresh）を記録するのは「取り直しても直らなかった」
             // とき: ID を解決できなかった・同じ ID だった・新しい ID でも 4xx 等。
-            // 再 POST の通信失敗（throw・status 0）は一時的なので記録せず、
-            // 1 回目の応答を残す。
-            if let fresh = try? await client.museActionId(
+            do {
+                let fresh = try await client.museActionId(
                     refresh: true, chunks: chunks,
-                    timeout: deadline.timeIntervalSinceNow) {
+                    timeout: deadline.timeIntervalSinceNow)
                 if fresh == actionId {
                     lastFailedRefresh = Date()
-                } else if let retried = try? await Self.postAction(
-                            webView, actionId: fresh, deadline: deadline),
-                          retried.status != 0 {
+                } else {
+                    let retried: ActionReply
+                    do {
+                        retried = try await Self.postAction(
+                            webView, actionId: fresh, deadline: deadline)
+                    } catch {
+                        await recordFailure(
+                            Self.isTimeoutError(error) ? .timeout : .fetchFailed,
+                            generation: generation)
+                        return
+                    }
+                    if retried.status == 0 {
+                        await recordFailure(.fetchFailed, generation: generation)
+                        return
+                    }
                     reply = retried
                     lastFailedRefresh = retried.status == 200 ? nil : Date()
                 }
-            } else {
-                lastFailedRefresh = Date()
+            } catch {
+                await recordFailure(.actionId, generation: generation)
+                return
             }
         } else if reply.status == 200 {
             lastFailedRefresh = nil
         }
         // 期限切れ・途中で削除済みなら ingest しない（消したデータの復活を防ぐ）。
-        guard Date() < deadline,
-              MuseCredentialCoordinator.shared.isCurrent(generation)
-        else { return }
-        try await client.museIngest(status: reply.status, body: reply.text,
-                                    timeout: deadline.timeIntervalSinceNow)
+        guard MuseCredentialCoordinator.shared.isCurrent(generation) else { return }
+        guard Date() < deadline else {
+            await recordFailure(.timeout, generation: generation)
+            return
+        }
+        do {
+            try await client.museIngest(status: reply.status, body: reply.text,
+                                        timeout: deadline.timeIntervalSinceNow)
+        } catch {
+            await recordFailure(Self.isTimeoutError(error) ? .timeout : .fetchFailed,
+                                generation: generation)
+            return
+        }
+        let now = Date()
+        var state = stateStore.load()
+        switch reply.status {
+        case 401:
+            state.recordUnauthorized(now: now)
+        case 403:
+            state.recordForbiddenOrSpecFailure(stage: nil, now: now)
+        case 429:
+            state.recordRateLimited(retryAfterHeader: reply.retryAfter, now: now)
+        case 200:
+            // HTTP 200 でも muse-ingest が本文を解析できたかは muse-usage.json の
+            // result が JSON オブジェクトかどうかで判断する（"error" は失敗）。
+            if Self.museUsageParsedSuccessfully() {
+                state.recordSuccess()
+            } else {
+                state.recordForbiddenOrSpecFailure(stage: nil, now: now)
+            }
+        default:
+            state.recordTransientFailure(stage: nil, now: now)
+        }
+        stateStore.save(state)
         // サービス一覧（detect は muse-usage.json の有無を見る）を再検出させる。
         NotificationCenter.default.post(name: .museUsageUpdated, object: nil)
+    }
+
+    /// `muse-usage.json` の result が解析成功の JSON オブジェクトか。
+    static func museUsageParsedSuccessfully(
+        at url: URL = AppPaths.supportDir.appendingPathComponent("muse-usage.json")
+    ) -> Bool {
+        guard let data = try? Data(contentsOf: url),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let object = raw as? [String: Any],
+              let result = object["result"] else { return false }
+        return result is [String: Any]
     }
 
     /// POST の応答が「キャッシュの Action ID が古い」可能性を示すか。
@@ -123,7 +239,7 @@ final class MuseUsagePoller: ObservableObject {
     /// 4xx は、ログイン切れ（401・403）と混雑（429）を除いてすべて取り直す。
     /// 5xx と通信失敗（0）は ID の問題ではないので取り直さない。
     /// 取り直しても直らなかった（lastFailedRefresh）後は、ID 以外が原因の 4xx が
-    /// 続いても JS を 5 分ごとに取り直さないよう refreshRetryInterval 空ける。
+    /// 続いても JS を 1 時間ごとにしか取り直さないよう refreshRetryInterval 空ける。
     static func shouldRefreshActionId(status: Int, lastFailedRefresh: Date?,
                                       now: Date) -> Bool {
         guard (400..<500).contains(status),
@@ -161,8 +277,15 @@ final class MuseUsagePoller: ObservableObject {
         })()
         """
 
+    private enum PageLoadOutcome {
+        case loaded
+        case failed
+        case timedOut
+    }
+
     /// didFinish / 失敗 / deadline（pageTimeout との早い方）のいずれかで返る。
-    private static func loadPage(_ webView: WKWebView, deadline: Date) async -> Bool {
+    private static func loadPage(_ webView: WKWebView,
+                                 deadline: Date) async -> PageLoadOutcome {
         let loader = PageLoader()
         webView.navigationDelegate = loader
         webView.load(URLRequest(url: pageURL))
@@ -173,6 +296,7 @@ final class MuseUsagePoller: ObservableObject {
     private struct ActionReply {
         let status: Int
         let text: String
+        let retryAfter: String?
     }
 
     /// WebKit の完了コールバック型の呼び出しを、通常の完了と deadline の
@@ -183,7 +307,7 @@ final class MuseUsagePoller: ObservableObject {
         _ start: (@escaping (Result<T, Error>) -> Void) -> Void
     ) async throws -> T {
         let remaining = deadline.timeIntervalSinceNow
-        guard remaining > 0 else { throw EngineError(message: "muse poll timed out") }
+        guard remaining > 0 else { throw PollTimeoutError() }
         return try await withCheckedThrowingContinuation { cont in
             var done = false // WebKit のコールバックとタイマーはどちらもメインキュー
             let finish: (Result<T, Error>) -> Void = { result in
@@ -192,7 +316,7 @@ final class MuseUsagePoller: ObservableObject {
                 cont.resume(with: result)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
-                finish(.failure(EngineError(message: "muse poll timed out")))
+                finish(.failure(PollTimeoutError()))
             }
             start(finish)
         }
@@ -215,10 +339,11 @@ final class MuseUsagePoller: ObservableObject {
             + " 'Content-Type': 'text/plain;charset=UTF-8'},"
             + " body: '[{\"includeAgreement\":false}]'}).then(function (r) {"
             + " return r.text().then(function (t) {"
-            + " return {status: r.status, text: t.slice(0, limit)}; }); })"
+            + " return {status: r.status, text: t.slice(0, limit),"
+            + " retryAfter: r.headers.get('Retry-After')}; }); })"
             + " .then(function (r) { clearTimeout(timer); resolve(r); })"
             + " .catch(function () { clearTimeout(timer);"
-            + " resolve({status: 0, text: ''}); }); });",
+            + " resolve({status: 0, text: '', retryAfter: null}); }); });",
             arguments: ["actionId": actionId, "limit": bodyLimit],
             in: nil, in: .page) { result in finish(result) }
         }
@@ -227,41 +352,48 @@ final class MuseUsagePoller: ObservableObject {
             throw EngineError(message: "muse action response invalid")
         }
         return ActionReply(status: status,
-                           text: dict["text"] as? String ?? "")
+                           text: dict["text"] as? String ?? "",
+                           retryAfter: dict["retryAfter"] as? String)
     }
 
-    /// didFinish / 失敗 / タイムアウトのどれか早い方で Bool を返すローダー。
+    /// didFinish / 失敗 / タイムアウトのどれか早い方で結果を返すローダー。
     private final class PageLoader: NSObject, WKNavigationDelegate {
-        private var continuation: CheckedContinuation<Bool, Never>?
+        private var continuation: CheckedContinuation<PageLoadOutcome, Never>?
 
-        func wait(timeout: TimeInterval) async -> Bool {
+        func wait(timeout: TimeInterval) async -> PageLoadOutcome {
             await withCheckedContinuation { cont in
                 continuation = cont
                 Task { [weak self] in
                     try? await Task.sleep(
                         nanoseconds: UInt64(timeout * 1_000_000_000))
-                    self?.resume(false)
+                    self?.resume(.timedOut)
                 }
             }
         }
 
-        private func resume(_ ok: Bool) {
-            continuation?.resume(returning: ok)
+        private func resume(_ outcome: PageLoadOutcome) {
+            continuation?.resume(returning: outcome)
             continuation = nil
+        }
+
+        private func failureOutcome(_ error: Error) -> PageLoadOutcome {
+            let ns = error as NSError
+            return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut
+                ? .timedOut : .failed
         }
 
         func webView(_ webView: WKWebView,
                      didFinish navigation: WKNavigation!) {
-            resume(true)
+            resume(.loaded)
         }
         func webView(_ webView: WKWebView,
                      didFail navigation: WKNavigation!, withError error: Error) {
-            resume(false)
+            resume(failureOutcome(error))
         }
         func webView(_ webView: WKWebView,
                      didFailProvisionalNavigation navigation: WKNavigation!,
                      withError error: Error) {
-            resume(false)
+            resume(failureOutcome(error))
         }
     }
 }
