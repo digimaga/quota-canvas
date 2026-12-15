@@ -426,7 +426,11 @@ struct ConfigDocument {
         set {
             var copy = self
             copy.object["layout"] = object["desktop"]
-            copy.layoutPanels = newValue
+            copy.layoutPanels = newValue.map { panel in
+                var panel = panel
+                if panel.size != "large" { panel.subs = nil }
+                return panel
+            }
             object["desktop"] = copy.object["layout"]
         }
     }

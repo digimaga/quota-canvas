@@ -450,7 +450,7 @@ struct DesktopSettingsView: View {
                     Text("位置・サイズ").tag(1)
                 }.pickerStyle(.segmented).frame(width: 220)
             }.padding([.horizontal, .top])
-            if section == 0 { LayoutSettingsView(desktop: true) }
+            if section == 0 { DesktopLayoutSettingsView() }
             else { DesktopOverlaySettingsView() }
         }
         .onChange(of: enabled) { _, _ in DesktopOverlayController.shared.settingsChanged() }

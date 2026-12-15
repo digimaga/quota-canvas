@@ -384,3 +384,11 @@
 "デスクトップの自動配置は有効なサービスをすべて表示します。外部モニターは自動で最大 8 サービス、手動で最大 10 枚です。" = "Desktop auto layout shows all enabled services. The external monitor shows up to 8 services automatically or 10 panels manually.";
 "設定" = "Settings";
 "外部エンジンを使用中のため、USB 画面の切り替えは常駐設定側で行ってください。" = "Using an external engine; switch the USB screen option in the daemon configuration.";
+"配置できるサービス" = "Available services";
+"ここにドロップ" = "Drop here";
+"スリム" = "Slim";
+"サブ: 自動" = "Subs: automatic";
+"2本目の窓: 自動" = "Second window: automatic";
+"選択した枠" = "Selected panel";
+"サブ窓（最大 3）" = "Sub-windows (up to 3)";
+"サービス名・％・ゲージバー 1 本でコンパクトに表示します。" = "Displays the service name, percentage, and one gauge bar compactly.";

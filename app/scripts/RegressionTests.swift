@@ -3097,6 +3097,23 @@ struct RegressionTests {
         doc.desktopPanels = [ConfigDocument.PanelConfig(main: "demo:week", subs: ["demo:day"], size: "large"),
                              ConfigDocument.PanelConfig(main: "", subs: nil, size: "small")]
         check(doc.desktopColumns == 6 && doc.desktopPanels.count == 2 && doc.desktopPanels[0].subs == ["demo:day"], "desktop config round trip")
+        let initial = DesktopLayoutSettingsView.drop("palette:demo:week", at: 2, cells: [])!
+        check(initial.count == 3 && initial[0].main.isEmpty && initial[2].main == "demo:week", "palette drop preserves empty cells")
+        var configured = initial
+        configured[2].size = "small"
+        configured[2].secondWindow = "demo:day"
+        let moved = DesktopLayoutSettingsView.drop("cell:2", at: 0, cells: configured)!
+        check(moved.count == 1 && moved[0].secondWindow == "demo:day", "move preserves panel settings and trims trailing cells")
+        let added = DesktopLayoutSettingsView.drop("palette:other:week", at: 1, cells: moved)!
+        let swapped = DesktopLayoutSettingsView.drop("cell:0", at: 1, cells: added)!
+        check(swapped[0].main == "other:week" && swapped[1].secondWindow == "demo:day", "swap preserves both panels")
+        let removed = DesktopLayoutSettingsView.remove(at: 1, cells: swapped)
+        check(removed.count == 1 && DesktopLayoutSettingsView.remove(at: 0, cells: removed).isEmpty, "deletion trims trailing cells and restores auto")
+        check(DesktopLayoutSettingsView.displayCount(initial, columns: 3) == 6 && DesktopLayoutSettingsView.displayCount([], columns: 3) == 3, "grid adds one empty row")
+        doc.desktopPanels = [ConfigDocument.PanelConfig(main: "demo:week", subs: ["demo:day"], size: "slim", secondBar: true, secondWindow: "demo:day")]
+        let encodedSlim = ((doc.object["desktop"] as? [String: Any])?["panels"] as? [[String: Any]])?.first
+        check(doc.desktopPanels.first?.size == "slim" && encodedSlim?["subs"] == nil && encodedSlim?["second_bar"] == nil && encodedSlim?["second_window"] == nil, "slim round trip omits other size fields")
+        doc.desktopPanels = [ConfigDocument.PanelConfig(main: "demo:week", subs: ["demo:day"], size: "large"), ConfigDocument.PanelConfig(main: "", subs: nil, size: "small")]
         let slots = LayoutSettingsView.emptySlots(count: 30)
         let restored = LayoutSettingsView.restoreLayout(config: doc.desktopPanels, status: [], count: 30)
         check(slots.count == 90 && restored.splits.count == 30, "desktop supports thirty cells")

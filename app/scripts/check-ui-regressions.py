@@ -700,7 +700,8 @@ def settings_tabs_and_sections():
                  'Label("外部モニター"', 'Label("振り分け"']
         positions = [root_view.index(name) for name in names]
         return (positions == sorted(positions)
-                and 'LayoutSettingsView(desktop: true)' in source
+                and 'DesktopLayoutSettingsView()' in source
+                and 'LayoutSettingsView()' in source
                 and 'DisplaySettingsView(externalMonitor: true)' in source
                 and 'agent.reconcile()' in source[source.index('struct ExternalMonitorSettingsView'):])
     except ValueError:
