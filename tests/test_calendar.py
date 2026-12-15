@@ -762,26 +762,21 @@ def test_calendar_four_services_same_day_small():
         assert n >= 60, (prov, n)
 
 
-def test_provider_glyphs_are_distinct_from_plain_dot():
-    from PIL import Image
-    from quotacanvas.render import _S, _draw_provider_glyph
+def test_provider_badges_are_unique_and_contrasting():
+    from quotacanvas.render import BLACK, WHITE, _PROVIDER_BADGES, _badge_text_color, _provider_badge
 
-    known = ("claude", "codex", "gemini", "glm", "devin", "grok",
-             "opencode", "opendesign", "commandcode", "muse",
-             "deepseek", "kimi", "openrouter")
-    samples = {}
-    for prov in known + ("unknown_custom",):
-        img = Image.new("RGB", (32, 32), (0, 0, 0))
-        _draw_provider_glyph(_S(img, (0, 0), 1.0), prov, 16, 16, 10, (255, 255, 255))
-        samples[prov] = img.tobytes()
-    fallback = samples["unknown_custom"]
-    for prov in known:
-        assert samples[prov] != fallback, prov
-    assert len({samples[p] for p in known}) == len(known)
+    labels = [_provider_badge(p) for p in _PROVIDER_BADGES]
+    assert len(set(labels)) == len(labels)
+    assert all(len(lb) == 2 for lb in labels)
+    assert _provider_badge("custom_ai", "MyService") == "My"
+    assert _provider_badge("local:gpu01", "Local GPU") == "Lo"
+    assert _badge_text_color((229, 231, 235)) == BLACK
+    assert _badge_text_color((59, 130, 246)) == BLACK   # GLM 青も黒文字が高コントラスト
+    assert _badge_text_color((30, 58, 138)) == WHITE    # 暗い紺は白文字が高コントラスト
 
 
 def test_calendar_large_wraps_legend_to_two_rows(monkeypatch):
-    from quotacanvas.render import render_desktop
+    from quotacanvas.render import _provider_badge, render_desktop
 
     texts = _drawn_texts(monkeypatch)
     resets = datetime(2026, 10, 2, 0, 0, 0, tzinfo=timezone.utc)
@@ -795,13 +790,42 @@ def test_calendar_large_wraps_legend_to_two_rows(monkeypatch):
              for i, (p, n) in enumerate(names)]
     render_desktop(cards, NOW, columns=1, layout=[PanelSpec(CALENDAR_MAIN)])
     drawn = {r[1] for r in texts}
-    for _p, n in names:
+    for p, n in names:
         assert n in drawn, n
+        assert _provider_badge(p, n) in drawn, p
     # 5 列の狭い large カレンダーでも凡例を縮小して全 10 サービス名を描画する
     start = len(texts)
     render(cards, NOW, layout=[PanelSpec(CALENDAR_MAIN), PanelSpec("claude:weekly"),
                                PanelSpec("codex:weekly"), PanelSpec("gemini:weekly"),
                                PanelSpec("glm:weekly")])
     drawn_five = {r[1] for r in texts[start:]}
-    for _p, n in names:
+    for p, n in names:
         assert n in drawn_five, n
+        assert _provider_badge(p, n) in drawn_five, p
+
+
+def test_calendar_eight_same_day_badges_stay_within_day_column(monkeypatch):
+    from quotacanvas import render as render_mod
+
+    boxes = []
+    orig = render_mod._draw_provider_badge
+
+    def spy(s, label, x0, y0, x1, y1, color, font):
+        boxes.append((label, x0, y0, x1, y1))
+        return orig(s, label, x0, y0, x1, y1, color, font)
+
+    monkeypatch.setattr(render_mod, "_draw_provider_badge", spy)
+    resets = datetime(2026, 10, 2, 0, 0, 0, tzinfo=timezone.utc)
+    provs = ["claude", "codex", "gemini", "glm", "devin", "grok", "opencode", "opendesign"]
+    cards = [_card(p, p.title(), "weekly", timedelta(days=7), resets) for p in provs]
+    render(cards, NOW, layout=[PanelSpec(CALENDAR_MAIN), PanelSpec("claude:weekly"),
+                               PanelSpec("codex:weekly"), PanelSpec("gemini:weekly"),
+                               PanelSpec("glm:weekly")])
+    # 5 列の先頭列 (x: 16..381, 内側 tx0=40..tx1=365, col_w≈46.4) の金曜列 (col=5) に収まること
+    col_w = (365 - 40) / 7.0
+    fri_x0 = 40 + col_w * 5
+    fri_x1 = 40 + col_w * 6
+    grid_boxes = [b for b in boxes if b[2] < 395]
+    assert len(grid_boxes) == 8 * 5  # 10 月の金曜は 5 日 × 8 サービス
+    for label, x0, _y0, x1, _y1 in grid_boxes:
+        assert x0 >= fri_x0 - 0.5 and x1 <= fri_x1 + 0.5, (label, x0, x1, fri_x0, fri_x1)

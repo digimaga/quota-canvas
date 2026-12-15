@@ -1425,129 +1425,99 @@ def calendar_marks(cards, year, month):
     return out
 
 
-def _draw_provider_glyph(s, provider, cx, cy, r, color):
-    # type: (_S, str, float, float, float, tuple) -> None
-    """カレンダー用の簡易プロバイダーシルエット (コード描画の幾何学マーク)。
-    既知サービスは特徴的な形状で描き、未知サービス・local は丸ドットに落とす。"""
+_PROVIDER_BADGES = {
+    "claude": "Cl",
+    "codex": "Cx",
+    "gemini": "Ge",
+    "glm": "Gl",
+    "devin": "Dv",
+    "grok": "Gr",
+    "opencode": "OC",
+    "opendesign": "OD",
+    "commandcode": "CC",
+    "muse": "Mu",
+    "deepseek": "DS",
+    "kimi": "Ki",
+    "openrouter": "OR",
+}
+
+
+def _provider_badge(provider, name=""):
+    # type: (str, str) -> str
+    """カレンダーの 2 文字カラーバッジ表記。既知サービスは固定略称、
+    それ以外は表示名または識別子の先頭 2 文字を使う。"""
     base = base_provider(provider)
-    px = (cx + s.ox) * s.scale
-    py = (cy + s.oy) * s.scale
-    pr = max(1.5, r * s.scale)
-    lw = max(1, round(pr * 0.28))
-    d = s.d
-
-    if base == "claude":
-        for i in range(8):
-            ang = math.radians(i * 45)
-            d.line((px, py, px + math.cos(ang) * pr, py + math.sin(ang) * pr),
-                   fill=color, width=lw)
-        cr = max(1.0, pr * 0.28)
-        d.ellipse((px - cr, py - cr, px + cr, py + cr), fill=color)
-    elif base == "gemini":
-        pts = []
-        for i in range(8):
-            ang = math.radians(i * 45)
-            rad = pr if i % 2 == 0 else pr * 0.34
-            pts.append((px + math.cos(ang) * rad, py + math.sin(ang) * rad))
-        d.polygon(pts, fill=color)
-    elif base == "codex":
-        pts = [(px + math.cos(math.radians(i * 60 + 30)) * pr,
-                py + math.sin(math.radians(i * 60 + 30)) * pr) for i in range(6)]
-        d.polygon(pts, outline=color, width=lw)
-        ir = max(1.0, pr * 0.40)
-        d.ellipse((px - ir, py - ir, px + ir, py + ir), fill=color)
-    elif base == "grok":
-        rr = pr * 0.85
-        d.ellipse((px - rr, py - rr, px + rr, py + rr), outline=color, width=lw)
-        d.line((px - pr, py + pr, px + pr, py - pr), fill=color, width=lw)
-    elif base == "glm":
-        s0 = pr * 0.78
-        d.line((px - s0, py - s0, px + s0, py - s0,
-                px - s0, py + s0, px + s0, py + s0), fill=color, width=lw)
-    elif base == "devin":
-        pts = [(px - pr * 0.75, py - pr * 0.85),
-               (px + pr * 0.85, py),
-               (px - pr * 0.75, py + pr * 0.85)]
-        d.polygon(pts, fill=color)
-    elif base == "opencode":
-        s0 = pr * 0.84
-        d.rectangle((px - s0, py - s0, px + s0, py + s0), outline=color, width=lw)
-        s1 = max(1.0, pr * 0.36)
-        d.rectangle((px - s1, py - s1, px + s1, py + s1), fill=color)
-    elif base == "opendesign":
-        pts = [(px, py - pr), (px + pr, py), (px, py + pr), (px - pr, py)]
-        d.polygon(pts, outline=color, width=lw)
-    elif base == "commandcode":
-        s0 = pr * 0.78
-        d.line((px - s0, py - s0 * 0.85, px + s0 * 0.15, py,
-                px - s0, py + s0 * 0.85), fill=color, width=lw)
-        d.line((px + s0 * 0.05, py + s0 * 0.85, px + s0, py + s0 * 0.85),
-               fill=color, width=lw)
-    elif base == "muse":
-        s0 = pr * 0.82
-        d.line((px - s0, py + s0, px - s0, py - s0, px, py + s0 * 0.05,
-                px + s0, py - s0, px + s0, py + s0), fill=color, width=lw)
-    elif base == "deepseek":
-        s0 = pr * 0.82
-        d.arc((px - s0, py - s0, px + s0 * 0.2, py + s0 * 0.2), 180, 360, fill=color, width=lw)
-        d.arc((px - s0 * 0.2, py - s0 * 0.2, px + s0, py + s0), 0, 180, fill=color, width=lw)
-        d.line((px - s0, py + s0 * 0.2, px + s0, py - s0 * 0.2), fill=color, width=lw)
-    elif base == "kimi":
-        s0 = pr * 0.80
-        d.line((px - s0 * 0.65, py - s0, px - s0 * 0.65, py + s0), fill=color, width=lw)
-        d.line((px + s0 * 0.75, py - s0, px - s0 * 0.55, py,
-                px + s0 * 0.75, py + s0), fill=color, width=lw)
-    elif base == "openrouter":
-        s0 = pr * 0.78
-        d.line((px - s0, py, px, py, px + s0, py - s0 * 0.75), fill=color, width=lw)
-        d.line((px, py, px + s0, py + s0 * 0.75), fill=color, width=lw)
-        nr = max(1.0, pr * 0.25)
-        for nx, ny in ((px - s0, py), (px + s0, py - s0 * 0.75), (px + s0, py + s0 * 0.75)):
-            d.ellipse((nx - nr, ny - nr, nx + nr, ny + nr), fill=color)
-    else:
-        d.ellipse((px - pr, py - pr, px + pr, py + pr), fill=color)
+    if base in _PROVIDER_BADGES:
+        return _PROVIDER_BADGES[base]
+    source = (name or provider).strip()
+    if source.startswith("local:"):
+        source = source[6:].strip() or "Lc"
+    alnum = "".join(ch for ch in source if ch.isalnum())
+    token = alnum or source or "?"
+    return token[:2]
 
 
-def _calendar_legend_rows(s, legend, max_w, font, icon_d, gap=4.0, item_gap=8.0, max_rows=2):
-    # type: (_S, Sequence[Tuple[str, str, tuple]], float, object, float, float, float, int) -> Tuple[List[List[Tuple[str, str, tuple, float]]], bool]
+def _badge_text_color(rgb):
+    # type: (tuple) -> tuple
+    """WCAG 相対輝度に基づき、黒と白のうちコントラスト比が高い文字色を選ぶ。"""
+    def _lin(c):
+        v = c / 255.0
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+    lum = 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+    return BLACK if lum > 0.179 else WHITE
+
+
+def _draw_provider_badge(s, label, x0, y0, x1, y1, color, font):
+    # type: (_S, str, float, float, float, float, tuple, object) -> None
+    """角丸の色付きチップに 2 文字略称を中央描画する。"""
+    radius = min(3.5, max(1.0, (y1 - y0) * 0.25))
+    s.rrect((x0, y0, x1, y1), radius=radius, fill=color)
+    s.text(((x0 + x1) / 2.0, (y0 + y1) / 2.0 + 0.5), label, font=font,
+           fill=_badge_text_color(color), anchor="mm")
+
+
+def _calendar_legend_rows(s, legend, max_w, font, badge_w, gap=4.0, item_gap=8.0, max_rows=2):
+    # type: (_S, Sequence[Tuple[str, str, str, tuple]], float, object, float, float, float, int) -> Tuple[List[List[Tuple[str, str, str, tuple, float]]], bool]
     """凡例項目を max_w に収まるよう最大 max_rows 行に折り返す。
     戻り値は (行リスト, 全件収まったか)。"""
     rows = []
     cur = []
     used = 0.0
     truncated = False
-    for prov, name, col in legend:
-        w = icon_d + gap + s.textlength(name, font=font)
+    for prov, badge, name, col in legend:
+        w = badge_w + gap + s.textlength(name, font=font)
         if cur and used + item_gap + w > max_w:
             if len(rows) + 1 >= max_rows:
                 truncated = True
                 break
             rows.append(cur)
-            cur = [(prov, name, col, w)]
+            cur = [(prov, badge, name, col, w)]
             used = w
         else:
             used = (used + item_gap + w) if cur else w
-            cur.append((prov, name, col, w))
+            cur.append((prov, badge, name, col, w))
     if cur:
         rows.append(cur)
     return rows, not truncated
 
 
 def _fit_calendar_legend(s, legend, max_w):
-    # type: (_S, Sequence[Tuple[str, str, tuple]], float) -> Tuple[List[List[Tuple[str, str, tuple, float]]], object, float, float, float]
-    """凡例が 2 行に全件収まるようフォントと余白を段階的に調整する。"""
+    # type: (_S, Sequence[Tuple[str, str, str, tuple]], float) -> Tuple[List[List[Tuple[str, str, str, tuple, float]]], object, object, float, float, float, float]
+    """凡例が 2 行に全件収まるようフォントとバッジ幅を段階的に調整する。"""
     candidates = (
-        (11, 5.0, 4.0, 8.0),
-        (10, 4.5, 3.5, 6.0),
-        (9, 4.0, 3.0, 5.0),
-        (8, 3.5, 2.5, 4.0),
+        (11, 8, 18.0, 12.0, 4.0, 8.0),
+        (10, 8, 16.0, 11.0, 3.5, 6.0),
+        (9, 7, 15.0, 10.0, 3.0, 5.0),
+        (8, 7, 14.0, 9.5, 2.5, 4.0),
     )
     best = None
-    for fsz, icon_r, gap, item_gap in candidates:
+    for fsz, bfsz, bw, bh, gap, item_gap in candidates:
         font = F("w5", fsz)
-        rows, fits = _calendar_legend_rows(s, legend, max_w, font, icon_r * 2,
+        bfont = F("w7", bfsz)
+        rows, fits = _calendar_legend_rows(s, legend, max_w, font, bw,
                                            gap=gap, item_gap=item_gap, max_rows=2)
-        best = (rows, font, icon_r, gap, item_gap)
+        best = (rows, font, bfont, bw, bh, gap, item_gap)
         if fits:
             return best
     return best
@@ -1557,8 +1527,8 @@ def _draw_calendar(s, box, cards, colors, now, week_start="sunday", small=False)
     # type: (_S, Tuple[int, int, int, int], Sequence[Tuple[ProviderUsage, Optional[Pace]]], Optional[dict], datetime, str, bool) -> None
     """カレンダーパネル本体。見出し (年月) + 曜日見出し行 + 7 列 × 週数の
     マス目 + (large のみ) 印のあるサービスの凡例 (最大 2 行折り返し)。
-    large ではサービスごとのミニアイコンを描き、4 個以上重なる日は 2 段に
-    折り返す。small では凡例を省き色丸ドットで描く。"""
+    large ではサービスごとの 2 文字カラーバッジを描き、3 個以上重なる日は
+    2 段に折り返す。small では凡例を省き色丸ドットで描く。"""
     x0, y0, x1, y1 = box
     s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
     s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=TEXT_FAINT,
@@ -1573,6 +1543,7 @@ def _draw_calendar(s, box, cards, colors, now, week_start="sunday", small=False)
 
     marks = calendar_marks(cards, lnow.year, lnow.month)
     mark_color = {prov: _brand_color(colors, prov) for prov, _n, _d in marks}
+    mark_badge = {prov: _provider_badge(prov, name) for prov, name, _d in marks}
     day_marks = {}  # type: dict
     for prov, _name, days in marks:
         for d in days:
@@ -1596,17 +1567,19 @@ def _draw_calendar(s, box, cards, colors, now, week_start="sunday", small=False)
                font=wf, fill=head_colors.get(key, TEXT_FAINT), anchor="mm")
 
     # -- マス目と凡例行数の決定 -----------------------------------------------
-    legend = [(prov, name, mark_color[prov]) for prov, name, days in marks if days] \
-        if not small else []
+    legend = [(prov, mark_badge[prov], name, mark_color[prov])
+              for prov, name, days in marks if days] if not small else []
     if legend:
-        legend_rows, lf, legend_icon_r, legend_gap, legend_item_gap = _fit_calendar_legend(s, legend, cw)
+        (legend_rows, lf, lbf, legend_bw, legend_bh,
+         legend_gap, legend_item_gap) = _fit_calendar_legend(s, legend, cw)
     else:
-        legend_rows, lf, legend_icon_r, legend_gap, legend_item_gap = [], F("w5", 11), 5.0, 4.0, 8.0
+        legend_rows, lf, lbf, legend_bw, legend_bh, legend_gap, legend_item_gap = (
+            [], F("w5", 11), F("w7", 8), 18.0, 12.0, 4.0, 8.0)
     legend_h = (22 if len(legend_rows) == 1 else 38) if legend_rows else 4
     grid_top = wd_cy + wd_off[3] + (3 if small else 6)
     grid_bottom = y1 - pad - legend_h
     cell_h = (grid_bottom - grid_top) / float(len(weeks))
-    day_sz = max(8, min(12 if small else 18, int(cell_h * 0.44),
+    day_sz = max(8, min(12 if small else 17, int(cell_h * 0.42),
                         int(col_w * 0.52)))
     num_off = _text_bbox(s, (0, 0), "8", F("w8", day_sz), "mm")
     dot_gap = 3.0
@@ -1643,8 +1616,8 @@ def _draw_calendar(s, box, cards, colors, now, week_start="sunday", small=False)
                 col = WHITE
                 weight = "w8"
             provs = day_marks.get(d.day)
-            two_rows = (not small) and bool(provs) and len(provs) >= 4
-            num_y = cy0 + (cell_h * 0.26 if two_rows else cell_h * (0.40 if small else 0.35))
+            two_rows = (not small) and bool(provs) and len(provs) >= 3
+            num_y = cy0 + (cell_h * 0.24 if two_rows else cell_h * (0.40 if small else 0.34))
             s.text((cx, num_y), "%d" % d.day, font=F(weight, day_sz), fill=col,
                    anchor="mm")
             if not provs:
@@ -1658,52 +1631,58 @@ def _draw_calendar(s, box, cards, colors, now, week_start="sunday", small=False)
                             radius=dot_r, fill=mark_color.get(p, _BRAND_DEFAULT))
                     dx += dot_step
             elif two_rows:
-                # 4 個以上は 2 段折り返しでミニアイコンの視認性を保つ
+                # 3 個以上は 2 段折り返しで 2 文字バッジを見やすく保ち、列幅内に収める
                 split = (len(provs) + 1) // 2
                 mark_rows = [provs[:split], provs[split:]]
                 max_row_n = max(len(mr) for mr in mark_rows)
-                row_gap = 2.0
+                gap_x = 2.5 if max_row_n <= 3 else 1.5
+                gap_y = 2.0
                 avail_h = cell_h - bot_margin - (num_y - cy0 + num_off[3]) - 1.5
-                r_icon = min(6.0,
-                             (avail_h - row_gap) / 4.0,
-                             (col_w - 4 - dot_gap * (max_row_n - 1)) / (2.0 * max_row_n))
-                r_icon = max(2.2, r_icon)
-                step = r_icon * 2 + dot_gap
-                total_h = r_icon * 4 + row_gap
-                top_cy = cy0 + cell_h - bot_margin - total_h + r_icon
+                bh = max(7.0, min(14.0, (avail_h - gap_y) / 2.0))
+                max_w = max(4.0, (col_w - 3.0 - gap_x * (max_row_n - 1)) / max_row_n)
+                bw = min(26.0, max_w)
+                bf = F("w7", max(6, min(10, int(bh * 0.72), int(bw * 0.46))))
+                total_h = bh * 2 + gap_y
+                top_y = cy0 + cell_h - bot_margin - total_h
+                step = bw + gap_x
                 for ri, rprovs in enumerate(mark_rows):
-                    dx = cx - (len(rprovs) * step - dot_gap) / 2.0 + r_icon
-                    dy = top_cy + ri * (r_icon * 2 + row_gap)
+                    dx = cx - (len(rprovs) * step - gap_x) / 2.0
+                    dy = top_y + ri * (bh + gap_y)
                     for p in rprovs:
-                        _draw_provider_glyph(s, p, dx, dy, r_icon,
-                                             mark_color.get(p, _BRAND_DEFAULT))
+                        _draw_provider_badge(
+                            s, mark_badge.get(p, _provider_badge(p)),
+                            dx, dy, dx + bw, dy + bh,
+                            mark_color.get(p, _BRAND_DEFAULT), bf)
                         dx += step
             else:
+                gap_x = 2.5
                 avail_h = cell_h - bot_margin - (num_y - cy0 + num_off[3]) - 1.5
-                r_icon = min(7.0, avail_h / 2.0)
-                if len(provs) > 1:
-                    r_icon = min(r_icon,
-                                 (col_w - 4 - dot_gap * (len(provs) - 1)) / (2.0 * len(provs)))
-                r_icon = max(2.5, r_icon)
-                step = r_icon * 2 + dot_gap
-                dx = cx - (len(provs) * step - dot_gap) / 2.0 + r_icon
-                dy = cy0 + cell_h - r_icon - bot_margin
+                bh = max(10.0, min(15.0, avail_h))
+                bw = max(16.0, min(26.0, (col_w - 4 - gap_x * (len(provs) - 1)) / len(provs)))
+                bf = F("w7", max(8, min(11, int(bh * 0.72), int(bw * 0.46))))
+                step = bw + gap_x
+                dx = cx - (len(provs) * step - gap_x) / 2.0
+                dy = cy0 + cell_h - bh - bot_margin
                 for p in provs:
-                    _draw_provider_glyph(s, p, dx, dy, r_icon,
-                                         mark_color.get(p, _BRAND_DEFAULT))
+                    _draw_provider_badge(
+                        s, mark_badge.get(p, _provider_badge(p)),
+                        dx, dy, dx + bw, dy + bh,
+                        mark_color.get(p, _BRAND_DEFAULT), bf)
                     dx += step
 
-    # -- 凡例 (最大 2 行折り返し、各サービスをミニアイコン付きで表示) ----------
+    # -- 凡例 (最大 2 行折り返し、各サービスを 2 文字バッジ付きで表示) --------
     if legend_rows:
         row_step = 16.0
         start_y = y1 - pad - (9.0 if len(legend_rows) == 1 else 25.0)
         for ri, row_items in enumerate(legend_rows):
             ly = start_y + ri * row_step
             lx = tx0
-            for prov, name, col, w in row_items:
-                _draw_provider_glyph(s, prov, lx + legend_icon_r, ly,
-                                     legend_icon_r, col)
-                s.text((lx + legend_icon_r * 2 + legend_gap, ly), name, font=lf,
+            for _prov, badge, name, col, w in row_items:
+                _draw_provider_badge(
+                    s, badge,
+                    lx, ly - legend_bh / 2.0, lx + legend_bw, ly + legend_bh / 2.0,
+                    col, lbf)
+                s.text((lx + legend_bw + legend_gap, ly), name, font=lf,
                        fill=TEXT_DIM, anchor="lm")
                 lx += w + legend_item_gap
 
