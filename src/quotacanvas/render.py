@@ -3028,19 +3028,38 @@ def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", 
     panels = [_resolve_panel(lookups, sp, fb) if sp.main else None
               for sp, fb in zip(specs, fallbacks)]
     effective_cols = max(1, min(columns, len(specs)))
-    rows = [list(zip(specs[i:i + effective_cols], panels[i:i + effective_cols]))
-            for i in range(0, len(specs), effective_cols)] or [[]]
-    def height(spec, panel):
-        if panel is None:
-            return 0
+
+    def _cell_height(spec, panel):
         if spec.size == "large":
             return CELL_H
-        if spec.size == "small" or panel.get("calendar"):
+        if spec.size == "small" or (panel is not None and panel.get("calendar")):
             return SMALL_H
         return SLIM_H
-    heights = [max([height(sp, p) for sp, p in row] or [0]) or SMALL_H for row in rows]
+
+    # 各列を独立に上詰め配置 (Masonry) する。隣の列に背の高いカードがあっても
+    # 短いカードの直下に無駄な隙間が空かない (small 2 枚 + GAP = large 1 枚)。
+    col_items = [[] for _ in range(effective_cols)]
+    for idx, (sp, p) in enumerate(zip(specs, panels)):
+        col_items[idx % effective_cols].append((sp, p))
+
+    placements = []
+    col_bottoms = []
+    for col, items in enumerate(col_items):
+        last_real = -1
+        for k, (_sp, p) in enumerate(items):
+            if p is not None:
+                last_real = k
+        y = AREA_TOP
+        for sp, p in items[:last_real + 1]:
+            h = _cell_height(sp, p)
+            if p is not None:
+                placements.append((col, y, h, sp, p))
+            y += h + GAP
+        if last_real >= 0:
+            col_bottoms.append(y - GAP)
+
     base_w = MARGIN * 2 + effective_cols * DESKTOP_CELL_W + (effective_cols - 1) * GAP
-    base_h = AREA_TOP + sum(heights) + max(0, len(heights) - 1) * GAP + 8
+    base_h = (max(col_bottoms) + 8) if col_bottoms else (AREA_TOP + SMALL_H + 8)
     desired = max(0.5, target_width / base_w) if target_width is not None else 1.0
     scale = min(desired, 3840 / base_w, 3840 / base_h)
     img = Image.new("RGBA", (max(1, round(base_w * scale)), max(1, round(base_h * scale))), (0, 0, 0, 0))
@@ -3051,33 +3070,28 @@ def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", 
     s.credit_in_use = frozenset(credit_in_use or ())
     s.service_status, s.service_status_stale = _service_states(service_status)
     _draw_header(s, now, recommendation, width=base_w, pill=True)
-    y = AREA_TOP
-    for row, row_h in zip(rows, heights):
-        for col, (spec, panel) in enumerate(row):
-            if panel is None:
-                continue
-            x = MARGIN + col * (DESKTOP_CELL_W + GAP)
-            box = (x, y, x + DESKTOP_CELL_W, y + height(spec, panel))
-            if panel.get("calendar"):
-                _draw_calendar(s, box, cards, colors, now, week_start, small=spec.size != "large")
-            elif spec.size == "large":
-                _draw_large_column(s, box, panel, colors, gauge, now)
-            elif spec.size == "slim":
-                _draw_slim_panel(s, box, panel, colors, gauge, now)
+    for col, y, h, spec, panel in placements:
+        x = MARGIN + col * (DESKTOP_CELL_W + GAP)
+        box = (x, y, x + DESKTOP_CELL_W, y + h)
+        if panel.get("calendar"):
+            _draw_calendar(s, box, cards, colors, now, week_start, small=spec.size != "large")
+        elif spec.size == "large":
+            _draw_large_column(s, box, panel, colors, gauge, now)
+        elif spec.size == "slim":
+            _draw_slim_panel(s, box, panel, colors, gauge, now)
+        else:
+            g = panel["g"]
+            theme = _brand_color(colors, g["provider"])
+            if panel["main"] is None and not g["error"] and g["items"][0][0].balances:
+                _draw_balance_card(s, box, g, theme)
+            elif panel["main"] is None and not g["error"] and g["items"][0][0].slots is not None:
+                _draw_local_card(s, box, g, theme)
+            elif panel["main"] is None:
+                _draw_small_error(s, box, g["name"], g["error"], theme, provider=g["provider"])
             else:
-                g = panel["g"]
-                theme = _brand_color(colors, g["provider"])
-                if panel["main"] is None and not g["error"] and g["items"][0][0].balances:
-                    _draw_balance_card(s, box, g, theme)
-                elif panel["main"] is None and not g["error"] and g["items"][0][0].slots is not None:
-                    _draw_local_card(s, box, g, theme)
-                elif panel["main"] is None:
-                    _draw_small_error(s, box, g["name"], g["error"], theme, provider=g["provider"])
-                else:
-                    _draw_small_panel(s, box, g["name"], panel["main"], now, gauge, theme,
-                                      stale=g.get("stale"), parts=panel.get("parts") or [],
-                                      second=panel.get("second"), windows=[wp for _pu, wp in g["usable"]])
-        y += row_h + GAP
+                _draw_small_panel(s, box, g["name"], panel["main"], now, gauge, theme,
+                                  stale=g.get("stale"), parts=panel.get("parts") or [],
+                                  second=panel.get("second"), windows=[wp for _pu, wp in g["usable"]])
     return img
 
 

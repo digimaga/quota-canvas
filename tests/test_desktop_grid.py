@@ -137,6 +137,35 @@ def test_desktop_local_meter_aligns_with_service_gauge(monkeypatch):
         assert gauge_ys and meter_ys and gauge_ys[0] == meter_ys[0], (size, gauge_ys, meter_ys)
 
 
+def test_desktop_columns_pack_upward_without_vertical_gaps(monkeypatch):
+    from quotacanvas import render as render_mod
+
+    boxes = []
+    orig_cal = render_mod._draw_calendar
+
+    def spy_cal(s, box, *args, **kwargs):
+        boxes.append(tuple(box))
+        return orig_cal(s, box, *args, **kwargs)
+
+    monkeypatch.setattr(render_mod, "_draw_calendar", spy_cal)
+    # 2 列: 列0=[large, small, small], 列1=[large, large]
+    # 列0の3枚目 small は隣列の large に引っ張られず、2枚目 small の真下に詰まること
+    specs = [
+        PanelSpec("calendar", size="large"), PanelSpec("calendar", size="large"),
+        PanelSpec("calendar", size="small"), PanelSpec("calendar", size="large"),
+        PanelSpec("calendar", size="small"),
+    ]
+    img = render_desktop([], NOW, columns=2, layout=specs)
+    col0 = [b for b in boxes if b[0] == MARGIN]
+    col1 = [b for b in boxes if b[0] > MARGIN]
+    assert len(col0) == 3 and len(col1) == 2
+    assert col0[1][1] == AREA_TOP + CELL_H + GAP
+    assert col0[2][1] == col0[1][3] + GAP
+    # small 2 枚 + GAP (193 + 16 + 193 = 402) は large 1 枚と下端が揃う
+    assert col0[2][3] == col1[1][3]
+    assert img.height == col1[1][3] + 8
+
+
 def test_empty_large_cell_is_desktop_only():
     from quotacanvas.cli import _render_layout
     data = {"main": "", "size": "large"}
@@ -187,7 +216,9 @@ def test_desktop_rows_use_independent_cell_heights():
              PanelSpec("calendar", size="slim"), PanelSpec("", size="large")]
     image = render_desktop(cards, NOW, columns=2, layout=specs)
     assert image.height == AREA_TOP + CELL_H + SLIM_H + SMALL_H + 2 * GAP + 8
-    assert image.getpixel((MARGIN + DESKTOP_CELL_W + GAP + 200, AREA_TOP + 200))[3] == 0
+    # 列 1 の 2 枚目 slim は上詰めされ、その下が透明になる
+    assert image.getpixel((MARGIN + DESKTOP_CELL_W + GAP + 200, AREA_TOP + SLIM_H + GAP + 20))[3] == 255
+    assert image.getpixel((MARGIN + DESKTOP_CELL_W + GAP + 200, AREA_TOP + 2 * SLIM_H + GAP + 20))[3] == 0
     assert image.getpixel((MARGIN + 200, AREA_TOP + CELL_H + GAP + 50))[3] == 255
 
 
