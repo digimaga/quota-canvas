@@ -2820,6 +2820,12 @@ struct RegressionTests {
         let frame = DesktopOverlayController.overlayFrame(position: .topRight, width: 900, margin: 16,
             visibleFrame: CGRect(x: 0, y: 0, width: 1000, height: 500), aspectRatio: 2)
         check(frame.width == 234 && frame.height == 468, "tall desktop frame fits visible screen")
+        check(DesktopOverlaySettingsView.parseWidth("1000") == 1000, "width parser accepts 1000")
+        check(DesktopOverlaySettingsView.parseWidth("１０００") == 1000, "width parser accepts fullwidth digits")
+        check(DesktopOverlaySettingsView.parseWidth("1") == 320, "width parser clamps below minimum on commit")
+        check(DesktopOverlaySettingsView.parseWidth("5000") == 1920, "width parser clamps above maximum on commit")
+        check(DesktopOverlaySettingsView.parseWidth("") == nil && DesktopOverlaySettingsView.parseWidth("abc") == nil,
+              "width parser rejects empty and non-numeric input")
         var doc = ConfigDocument(object: [:])
         check(doc.desktopColumns == 3 && doc.desktopPanels.isEmpty, "desktop defaults")
         doc.desktopColumns = 6

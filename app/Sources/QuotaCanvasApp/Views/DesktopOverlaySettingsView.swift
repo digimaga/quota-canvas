@@ -9,6 +9,47 @@ struct DesktopOverlaySettingsView: View {
     @AppStorage(DesktopOverlayController.aboveIconsKey) private var aboveIcons = false
     @AppStorage(DesktopOverlayController.screenKey) private var screen = ""
     @ViewState private var screens = NSScreen.screens
+    @ViewState private var widthText = ""
+    @FocusState private var widthFocused: Bool
+
+    static let minWidth = 320.0
+    static let maxWidth = 1920.0
+
+    static func formatWidth(_ value: Double) -> String {
+        String(Int(min(maxWidth, max(minWidth, value.rounded()))))
+    }
+
+    /// 入力途中の自由入力文字列を幅（320〜1920）へ変換する。全角数字も受け付ける。
+    static func parseWidth(_ text: String) -> Double? {
+        let normalized = text
+            .applyingTransform(.fullwidthToHalfwidth, reverse: false)?
+            .replacingOccurrences(of: ",", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !normalized.isEmpty, let parsed = Double(normalized), parsed.isFinite else {
+            return nil
+        }
+        return min(maxWidth, max(minWidth, parsed.rounded()))
+    }
+
+    private func commitWidthText() {
+        if let parsed = Self.parseWidth(widthText) {
+            if width != parsed { width = parsed }
+            widthText = Self.formatWidth(parsed)
+        } else {
+            widthText = Self.formatWidth(width)
+        }
+    }
+
+    private var directWidthBinding: Binding<Double> {
+        Binding(
+            get: { width },
+            set: { newValue in
+                let clamped = min(Self.maxWidth, max(Self.minWidth, newValue.rounded()))
+                width = clamped
+                widthText = Self.formatWidth(clamped)
+            }
+        )
+    }
 
     var body: some View {
         Form {
@@ -28,14 +69,16 @@ struct DesktopOverlaySettingsView: View {
             }
             LabeledContent("幅") {
                 HStack {
-                    Slider(value: $width, in: 320...1920, step: 1)
-                    // スライダーに加えて 1pt 単位で直接入力・増減できるようにする
-                    TextField("幅", value: $width, format: .number.precision(.fractionLength(0)).grouping(.never))
+                    Slider(value: directWidthBinding, in: Self.minWidth...Self.maxWidth, step: 1)
+                    // 入力中は 320 へ強制戻しせず、確定時（Enter / フォーカス外れ）に範囲へ丸める
+                    TextField("幅", text: $widthText)
                         .labelsHidden()
                         .multilineTextAlignment(.trailing)
                         .monospacedDigit()
-                        .frame(width: 60)
-                    Stepper("幅", value: $width, in: 320...1920, step: 1).labelsHidden()
+                        .frame(width: 64)
+                        .focused($widthFocused)
+                        .onSubmit { commitWidthText() }
+                    Stepper("幅", value: directWidthBinding, in: Self.minWidth...Self.maxWidth, step: 1).labelsHidden()
                     Text(verbatim: "pt")
                 }
             }
@@ -54,14 +97,34 @@ struct DesktopOverlaySettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
+        .onAppear {
+            widthText = Self.formatWidth(width)
+        }
+        .onDisappear {
+            if widthFocused { commitWidthText() }
+        }
         .onChange(of: enabled) { _, _ in DesktopOverlayController.shared.settingsChanged() }
         .onChange(of: position) { _, _ in DesktopOverlayController.shared.settingsChanged() }
         .onChange(of: screen) { _, _ in DesktopOverlayController.shared.settingsChanged() }
         .onChange(of: width) { _, newValue in
-            // 手入力で範囲外や小数が入ったら 320〜1920 の整数に直す（直した値で再度呼ばれる）
-            let clamped = min(1920, max(320, newValue.rounded()))
+            let clamped = min(Self.maxWidth, max(Self.minWidth, newValue.rounded()))
             if clamped != newValue { width = clamped; return }
+            if !widthFocused { widthText = Self.formatWidth(clamped) }
             DesktopOverlayController.shared.settingsChanged()
+        }
+        .onChange(of: widthText) { _, newText in
+            guard widthFocused else { return }
+            let normalized = newText
+                .applyingTransform(.fullwidthToHalfwidth, reverse: false)?
+                .replacingOccurrences(of: ",", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let raw = Double(normalized), raw.isFinite, raw >= Self.minWidth, raw <= Self.maxWidth {
+                let rounded = raw.rounded()
+                if width != rounded { width = rounded }
+            }
+        }
+        .onChange(of: widthFocused) { _, focused in
+            if !focused { commitWidthText() }
         }
         .onChange(of: opacity) { _, _ in DesktopOverlayController.shared.settingsChanged() }
         .onChange(of: aboveIcons) { _, _ in DesktopOverlayController.shared.settingsChanged() }
