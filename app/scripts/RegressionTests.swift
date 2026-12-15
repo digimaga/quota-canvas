@@ -183,6 +183,36 @@ struct RegressionTests {
         let museInterval = MuseUsagePoller.refreshRetryInterval
         check(!MuseUsagePoller.shouldRefreshActionId(status: 409, lastFailedRefresh: museNow.addingTimeInterval(-museInterval + 1), now: museNow), "muse waits after a failed refresh")
         check(MuseUsagePoller.shouldRefreshActionId(status: 409, lastFailedRefresh: museNow.addingTimeInterval(-museInterval), now: museNow), "muse refreshes again after the interval")
+        check(MuseUsagePoller.museChunkPath(from: "https://muse.ai/_next/static/chunks/app-123.js")
+              == "/_next/static/chunks/app-123.js",
+              "accepts legacy muse chunk path")
+        check(MuseUsagePoller.museChunkPath(from: "https://muse.ai:443/_next/static/chunks/app-123.js")
+              == "/_next/static/chunks/app-123.js",
+              "accepts default https port 443 for muse chunk path")
+        check(MuseUsagePoller.museChunkPath(from: "https://muse.ai/_next/static/immutable/chunks/2u55_dur6thrh.js?v=1")
+              == "/_next/static/immutable/chunks/2u55_dur6thrh.js",
+              "accepts turbopack immutable muse chunk path")
+        for badChunk in [
+            "https://muse.ai/_next/static/immutable/chunks/../../evil.js",
+            "https://muse.ai/_next/static/chunks/a/../valid.js",
+            "https://muse.ai/_next/static/immutable/chunks/%2e%2e/%2e%2e/evil.js",
+            "https://muse.ai/_next/static/immutable/chunks/%252e%252e/evil.js",
+            "https://muse.ai/_next/static/chunks/../evil.js",
+            "https://muse.ai:8443/_next/static/immutable/chunks/a.js",
+            "https://muse.ai/_next/static/immutable/chunks/style.css",
+            "https://example.test/_next/static/immutable/chunks/2u55_dur6thrh.js",
+            "http://muse.ai/_next/static/immutable/chunks/2u55_dur6thrh.js",
+        ] {
+            check(MuseUsagePoller.museChunkPath(from: badChunk) == nil,
+                  "rejects non-muse or traversal chunk url: \(badChunk)")
+        }
+        check(MuseUsagePoller.extractMuseChunkPaths(from: [
+            "https://muse.ai/_next/static/immutable/chunks/a.js",
+            "https://muse.ai/_next/static/immutable/chunks/a.js?dup=1",
+            "https://muse.ai/_next/static/chunks/a/../valid.js",
+            "https://muse.ai/_next/static/chunks/b.js",
+        ]) == ["/_next/static/immutable/chunks/a.js", "/_next/static/chunks/b.js"],
+              "extractMuseChunkPaths deduplicates and filters invalid urls")
     }
 
     @MainActor static func testMusePollState() async throws {

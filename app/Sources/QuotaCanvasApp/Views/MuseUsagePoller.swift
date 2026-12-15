@@ -107,9 +107,9 @@ final class MuseUsagePoller: ObservableObject {
         }
         // 未ログインの HTML には該当 chunk が無いので、ページが実際に読み込んだ
         // chunk のパスを集めてエンジンに渡して解決させる。
-        let chunks: [String]
+        let rawURLs: [String]
         do {
-            chunks = try await Self.withDeadline(deadline) { finish in
+            rawURLs = try await Self.withDeadline(deadline) { finish in
                 webView.evaluateJavaScript(Self.chunkListProbe) { value, error in
                     if let error { finish(.failure(error)) }
                     else { finish(.success(value as? [String] ?? [])) }
@@ -119,6 +119,7 @@ final class MuseUsagePoller: ObservableObject {
             await recordFailure(.chunkProbe, generation: generation)
             return
         }
+        let chunks = Self.extractMuseChunkPaths(from: rawURLs)
         guard !chunks.isEmpty else {
             await recordFailure(.chunkProbe, generation: generation)
             return
@@ -253,7 +254,8 @@ final class MuseUsagePoller: ObservableObject {
     /// 直前の「取り直しても 200 にならなかった」時刻。200 を受けたら消す。
     private var lastFailedRefresh: Date?
 
-    /// ページが読み込んだ muse.ai/_next/static/chunks/*.js のパス一覧を返す JS。
+    /// ページが読み込んだスクリプト・リソースの生 URL 一覧を返す JS。
+    /// 同一オリジン・prefix・トラバーサル検証は Swift 側の extractMuseChunkPaths に統一する。
     private static let chunkListProbe = """
         (function () {
             var found = new Set();
@@ -261,21 +263,49 @@ final class MuseUsagePoller: ObservableObject {
                 if (document.scripts[i].src) found.add(document.scripts[i].src);
             }
             performance.getEntriesByType('resource').forEach(function (entry) {
-                found.add(entry.name);
+                if (entry.name) found.add(entry.name);
             });
-            var paths = [];
-            found.forEach(function (url) {
-                try {
-                    var parsed = new URL(url);
-                    var path = parsed.pathname;
-                    if (parsed.origin === 'https://muse.ai'
-                        && path.indexOf('/_next/static/chunks/') === 0
-                        && path.slice(-3) === '.js') paths.push(path);
-                } catch (e) { /* ignore */ }
-            });
-            return paths;
+            return Array.from(found);
         })()
         """
+
+    /// muse.ai 同一オリジンの chunk URL から安全なパスだけを抽出する（本番・テスト共通）。
+    /// URLComponents を使い、正規化前の生パスと復号後パスの双方で `..` と `\` を拒否する。
+    static func museChunkPath(from urlString: String) -> String? {
+        guard let components = URLComponents(string: urlString),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "muse.ai",
+              components.port == nil || components.port == 443 else { return nil }
+        let rawPath = components.percentEncodedPath
+        let isChunkPrefix = rawPath.hasPrefix("/_next/static/chunks/")
+            || rawPath.hasPrefix("/_next/static/immutable/chunks/")
+        guard isChunkPrefix, rawPath.hasSuffix(".js") else { return nil }
+        var cur = rawPath
+        for _ in 0..<2 {
+            if cur.contains("\\") || cur.split(separator: "/").contains("..") {
+                return nil
+            }
+            guard let next = cur.removingPercentEncoding else { return nil }
+            if next == cur { break }
+            cur = next
+        }
+        if cur.contains("\\") || cur.split(separator: "/").contains("..") {
+            return nil
+        }
+        return rawPath
+    }
+
+    /// 生 URL 一覧から muse.ai の chunk パスだけを重複除去・出現順で返す。
+    static func extractMuseChunkPaths(from urlStrings: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in urlStrings {
+            if let path = museChunkPath(from: raw), seen.insert(path).inserted {
+                result.append(path)
+            }
+        }
+        return result
+    }
 
     private enum PageLoadOutcome {
         case loaded

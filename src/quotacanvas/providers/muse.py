@@ -44,6 +44,7 @@ import math
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -85,7 +86,7 @@ USAGE_FILE_NAME = "muse-usage.json"
 _INVALID_RESPONSE = "invalid response"
 
 # muse-usage.json がこの秒数より古いときは「アプリが更新していない」取得失敗。
-# アプリのポーリング間隔 (5 分) より十分長い。アプリが再起動・復帰して次の
+# アプリのポーリング間隔 (30 分) より十分長い。アプリが再起動・復帰して次の
 # 取得まで待つ間も古い値扱いにしないよう 90 分にする。
 USAGE_MAX_AGE = 90 * 60.0
 
@@ -101,10 +102,11 @@ FAILURE_STAGES = ("page_load", "chunk_probe", "action_id", "fetch_failed", "time
 _ACTION_ID_RE = re.compile(
     r'createServerReference\)\s*\(\s*"([0-9a-f]{40,})"[^)]{0,300}?"fetchSubscriptionAction"')
 _ACTION_ID_SHAPE = re.compile(r"^[0-9a-f]{40,}$")
-_CHUNK_PATH_RE = re.compile(r"/_next/static/chunks/[^\"'\s\\]+?\.js")
-# --chunks-stdin で受け取るパス。muse.ai 同一 origin の /_next/static/chunks/ 配下だけ受理。
-_CHUNK_PATH_SHAPE = re.compile(r"^/_next/static/chunks/[^\"'\s\\]+?\.js$")
-_LAZY_CHUNK_RE = re.compile(r'"(static/chunks/[^"\\]+?\.js)"')
+_CHUNK_PATH_RE = re.compile(r"/_next/static/(?:immutable/)?chunks/[^\"'\s\\]+?\.js")
+# --chunks-stdin で受け取るパス。muse.ai 同一 origin の /_next/static/(immutable/)?chunks/ 配下だけ受理。
+_CHUNK_PATH_SHAPE = re.compile(
+    r"^/_next/static/(?:immutable/)?chunks/(?!\.\.(?:/|$))(?!.*/\.\.(?:/|$))[^\"'\s\\]+?\.js$")
+_LAZY_CHUNK_RE = re.compile(r'"(static/(?:immutable/)?chunks/[^"\\]+?\.js)"')
 # ページ HTML の preload / modulepreload / script src から chunk を拾う。
 _LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
 _SCRIPT_SRC_RE = re.compile(r"<script\b[^>]*\bsrc\s*=\s*([\"'])(.*?)\1",
@@ -209,13 +211,28 @@ def _get_text(url: str, headers: Dict[str, str], timeout: float = TIMEOUT,
 
 # ------------------------------------------------------ action id resolve
 
+def _is_valid_chunk_path(path: str) -> bool:
+    """muse.ai の chunks 配下を指す安全なパスか。生文字・復号後の双方で .. と \\ を拒否。"""
+    if not isinstance(path, str) or not _CHUNK_PATH_SHAPE.fullmatch(path):
+        return False
+    cur = path
+    for _ in range(2):
+        if "\\" in cur or any(seg == ".." for seg in cur.split("/")):
+            return False
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return "\\" not in cur and all(seg != ".." for seg in cur.split("/"))
+
+
 def _chunk_paths(html: str) -> List[str]:
-    """HTML 中の /_next/static/chunks/*.js のパスを重複なく並び順どおりに返す。"""
+    """HTML 中の /_next/static/(immutable/)?chunks/*.js のパスを重複なく並び順どおりに返す。"""
     seen = set()
     paths = []
     for match in _CHUNK_PATH_RE.finditer(html):
         path = match.group(0)
-        if path not in seen:
+        if path not in seen and _is_valid_chunk_path(path):
             seen.add(path)
             paths.append(path)
     return paths
@@ -228,7 +245,7 @@ def _attr(tag: str, pattern) -> str:
 
 
 def _chunk_path(href: str) -> Optional[str]:
-    """href を "/_next/static/chunks/*.js" に正規化する。
+    """href を "/_next/static/(immutable/)?chunks/*.js" に正規化する。
 
     絶対 URL・ルート相対のどちらも受け付け、クエリと断片は落とす。
     muse.ai の chunk でなければ None。"""
@@ -237,7 +254,7 @@ def _chunk_path(href: str) -> Optional[str]:
     path = href.strip().split("?", 1)[0].split("#", 1)[0]
     if path.startswith(MUSE_ORIGIN + "/"):
         path = path[len(MUSE_ORIGIN):]
-    return path if _CHUNK_PATH_SHAPE.fullmatch(path) else None
+    return path if _is_valid_chunk_path(path) else None
 
 
 def _link_chunk_paths(html: str) -> List[str]:
@@ -288,7 +305,7 @@ def _page_chunk_paths(html: str) -> Tuple[List[str], List[str]]:
             rest.append(path)
     for lazy in _LAZY_CHUNK_RE.findall(html):
         path = "/_next/" + lazy
-        if path not in seen and _CHUNK_PATH_SHAPE.fullmatch(path):
+        if path not in seen and _is_valid_chunk_path(path):
             seen.add(path)
             rest.append(path)
     return priority, rest
@@ -367,7 +384,7 @@ def _scan_chunks(paths, deadline: float) -> str:
             for lazy in _LAZY_CHUNK_RE.findall(js):
                 deferred = "/_next/" + lazy
                 if deferred not in seen \
-                        and _CHUNK_PATH_SHAPE.fullmatch(deferred):
+                        and _is_valid_chunk_path(deferred):
                     seen.add(deferred)
                     queue.append(deferred)
     raise ValueError("muse action id not found")
@@ -425,14 +442,14 @@ def _resolve_and_cache() -> str:
 def _resolve_chunks(paths) -> str:
     """`--chunks-stdin` 用: ページが読み込んだ chunk のパス一覧から解決する。
 
-    muse.ai 同一 origin の /_next/static/chunks/*.js の絶対パスだけを受理
-    する。明示的な解決 (ignore_backoff と同じ扱い) なので 6 時間抑制を無視
+    muse.ai 同一 origin の /_next/static/(immutable/)?chunks/*.js の絶対パスだけを
+    受理する。明示的な解決 (ignore_backoff と同じ扱い) なので 6 時間抑制を無視
     し、失敗も resolve_failed_at に記録しない。"""
     clean: List[str] = []
     seen = set()
     for raw in paths:
         path = raw.strip() if isinstance(raw, str) else ""
-        if _CHUNK_PATH_SHAPE.fullmatch(path) and path not in seen:
+        if _is_valid_chunk_path(path) and path not in seen:
             seen.add(path)
             clean.append(path)
     if not clean:

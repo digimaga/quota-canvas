@@ -244,3 +244,37 @@ def test_empty_batch_fetches_nothing(monkeypatch):
     calls = _install(monkeypatch, {})
     assert muse._fetch_js_batch([], time.monotonic() + 10.0) == []
     assert calls == []
+
+
+# ------------------------------------------- Turbopack immutable chunks 対応
+
+def test_immutable_chunk_paths_and_lazy_refs(monkeypatch):
+    imm = "/_next/static/immutable/chunks/"
+    pages = {
+        muse.MUSE_PAGE_URL: _html(
+            _script(imm + "05ws2__fde1lv.js"),
+        ),
+        muse.MUSE_ORIGIN + imm + "05ws2__fde1lv.js":
+            'Promise.all(["static/immutable/chunks/2u55_dur6thrh.js"].map(t=>e.l(t)))',
+        muse.MUSE_ORIGIN + imm + "2u55_dur6thrh.js": _js(ACTION_ID),
+    }
+    calls = _install(monkeypatch, pages)
+    assert muse._resolve_action_id() == ACTION_ID
+    assert muse.MUSE_ORIGIN + imm + "2u55_dur6thrh.js" in _urls(calls)
+
+
+def test_resolve_chunks_accepts_immutable_and_rejects_traversal(monkeypatch):
+    imm_path = "/_next/static/immutable/chunks/2u55_dur6thrh.js"
+    pages = {muse.MUSE_ORIGIN + imm_path: _js(ACTION_ID)}
+    calls = _install(monkeypatch, pages)
+    got = muse._resolve_chunks([
+        "/_next/static/immutable/chunks/../../evil.js",
+        "/_next/static/chunks/../evil.js",
+        "/_next/static/immutable/chunks/%2e%2e/%2e%2e/evil.js",
+        "/_next/static/immutable/chunks/%252e%252e/evil.js",
+        "/_next/static/immutable/chunks/a%5c..%5cevil.js",
+        "https://example.test/_next/static/immutable/chunks/a.js",
+        imm_path,
+    ])
+    assert got == ACTION_ID
+    assert _urls(calls) == [muse.MUSE_ORIGIN + imm_path]
