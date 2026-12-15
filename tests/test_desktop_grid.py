@@ -36,9 +36,9 @@ def test_invalid_columns(value):
 
 def test_desktop_cell_limit():
     small = {"main": "", "size": "small"}
-    assert len(config_from_dict({"desktop": {"panels": [small] * 60}}).desktop.panels) == 60
+    assert len(config_from_dict({"desktop": {"panels": [small] * 30}}).desktop.panels) == 30
     with pytest.raises(ConfigError):
-        config_from_dict({"desktop": {"panels": [small] * 61}})
+        config_from_dict({"desktop": {"panels": [small] * 31}})
 
 
 def test_auto_layout_keeps_services_and_caps():
@@ -131,3 +131,65 @@ def test_desktop_empty_cells_and_gaps_are_transparent():
     assert image.getpixel((card_x, card_y))[3] == 255
     # ヘッダー帯は不透明
     assert image.getpixel((image.width // 2, 20))[3] == 255
+
+
+def test_desktop_slim_config_and_external_rejection():
+    spec = {"main": "calendar", "size": "slim"}
+    cfg = config_from_dict({"desktop": {"panels": [spec]}})
+    assert config_to_dict(cfg)["desktop"]["panels"][0]["size"] == "slim"
+    with pytest.raises(ConfigError):
+        config_from_dict({"layout": {"panels": [spec]}})
+    for field, value in [("subs", ["test:daily"]), ("second_bar", True),
+                         ("second_window", "test:daily")]:
+        with pytest.raises(ConfigError):
+            config_from_dict({"desktop": {"panels": [{**spec, field: value}]}})
+
+
+def test_desktop_rows_use_independent_cell_heights():
+    from quotacanvas.render import SMALL_H, SLIM_H
+    cards = [(ProviderUsage("bad", "Bad", [], "error", NOW), None)]
+    specs = [PanelSpec("calendar", size="large"), PanelSpec("bad", size="slim"),
+             PanelSpec("bad", size="slim"), PanelSpec("bad", size="slim"),
+             PanelSpec("calendar", size="slim"), PanelSpec("", size="large")]
+    image = render_desktop(cards, NOW, columns=2, layout=specs)
+    assert image.height == AREA_TOP + CELL_H + SLIM_H + SMALL_H + 2 * GAP + 8
+    assert image.getpixel((MARGIN + DESKTOP_CELL_W + GAP + 200, AREA_TOP + 200))[3] == 0
+    assert image.getpixel((MARGIN + 200, AREA_TOP + CELL_H + GAP + 50))[3] == 255
+
+
+def test_slim_roundtrip_through_config_apply(tmp_path):
+    cfg = config_from_dict({"desktop": {"panels": [{"main": "", "size": "slim"}]}})
+    path = tmp_path / "config.toml"
+    save_config(cfg, path)
+    original = config_to_dict(load_config(path))
+    result = apply_config_changes(original, original, path)
+    assert config_to_dict(result)["desktop"]["panels"][0]["size"] == "slim"
+
+
+def test_auto_layout_prioritizes_detailed_services():
+    from datetime import timedelta
+    from quotacanvas.models import ResetCredit, Window
+    from quotacanvas.pacing import compute_pace
+    def make(provider, credits=()):
+        win = Window(provider, "weekly", "Weekly", 30, NOW + timedelta(days=4), timedelta(days=7))
+        usage = ProviderUsage(provider, provider, [win], None, NOW, reset_credits=list(credits))
+        return usage, compute_pace(win, [], NOW)
+    credit = ResetCredit("Example", NOW, NOW + timedelta(days=3))
+    specs = auto_desktop_layout([make("first"), make("detailed", [credit]), make("last")])
+    assert [(s.main, s.size) for s in specs] == [("detailed:weekly", "large"),
+                                                  ("first:weekly", "small"), ("last:weekly", "small")]
+
+
+def test_slim_card_renders_and_status_keeps_size():
+    from datetime import timedelta
+    from quotacanvas.models import Window
+    from quotacanvas.pacing import compute_pace
+    from quotacanvas.render import SLIM_H
+    win = Window("sample", "weekly", "Weekly", 30, NOW + timedelta(days=4), timedelta(days=7))
+    usage = ProviderUsage("sample", "Sample", [win], None, NOW)
+    cards = [(usage, compute_pace(win, [], NOW))]
+    specs = [PanelSpec("sample:weekly", size="slim")]
+    image = render_desktop(cards, NOW, columns=1, layout=specs)
+    assert image.height == AREA_TOP + SLIM_H + 8
+    assert image.getpixel((MARGIN + 200, AREA_TOP + 50))[3] == 255
+    assert build_status(config_from_dict({}), cards, [usage], NOW, desktop_layout=specs)["desktop_layout"][0]["size"] == "slim"

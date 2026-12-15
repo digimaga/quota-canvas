@@ -878,11 +878,16 @@ Strings the engine returns or draws — `advice`, `status_label`, `label`, `erro
 
 The `[layout]` panels and `frame.png` remain dedicated to the 1920×462
 external display. `[desktop]` has `columns` (1–6, default 3) and optional
-`[[desktop.panels]]` using the same panel fields as `[[layout.panels]]`.
-It supports up to 30 cells; two consecutive small panels share one cell.
-Desktop panels may use `main = ""` with either `large` or `small` to reserve
-an empty cell or slot. On the external display only small panels can be empty.
-When no desktop panels are specified, each available service gets a large cell.
+`[[desktop.panels]]` supports `size` values `large` (default), `small`, and
+`slim`. Each panel occupies one cell, including empty panels (`main = ""`),
+with at most 30 cells. `subs` is only valid on large panels; `second_bar` and
+`second_window` are only valid on small panels. The external display still accepts
+only large and small panels, and only small panels may be empty there.
+Rows fit their tallest card: large is 402 px, small is 193 px, and slim is
+104 px. A slim calendar uses the small calendar's 193 px height. Empty-only
+rows are 193 px high. Automatic placement puts services with additional windows,
+reset credits, or balances first as large cards, followed by single-window
+services as small cards, preserving the relative order within each group.
 `status.json` exposes the resolved `desktop_layout` and `desktop_columns` separately
 from the external display's `layout`.
 

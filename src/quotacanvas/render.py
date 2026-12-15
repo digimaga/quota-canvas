@@ -50,7 +50,7 @@ class PanelSpec:
                             # ("gemini"; error display / auto main pick) or
                             # CALENDAR_MAIN ("calendar"; 月間カレンダー 1 枚)
     subs: List[str] = field(default_factory=list)   # window ids, large only
-    size: str = "large"     # "large" | "small"
+    size: str = "large"     # "large" | "small" | desktop-only "slim"
     # small のときだけ: 2 本目のバー (5 時間・日次など短い窓) を出すか。
     # None = 自動 (SECOND_BAR_AUTO のサービスだけ)、True = 出す、False = 出さない
     second_bar: Optional[bool] = None
@@ -1003,6 +1003,8 @@ DESKTOP_MAX_COLUMNS = 6
 DESKTOP_MAX_CELLS = 30
 DESKTOP_CELL_W = 540
 CELL_H = AREA_BOTTOM - AREA_TOP
+SMALL_H = (CELL_H - GAP) // 2
+SLIM_H = 104
 NARROW_W = 520          # below this a panel switches to the compact layout
 
 _STATUS_RANK = {
@@ -1128,17 +1130,15 @@ def auto_layout(cards):
 
 
 def auto_desktop_layout(cards):
-    """Place each service in its own full-size desktop cell."""
-    groups = _group_services(cards)[:DESKTOP_MAX_CELLS]
+    """Place detailed services first and single-window services afterwards."""
     specs = []
-    for g in groups:
-        if g["best"] is None:
-            specs.append(PanelSpec(main=g["provider"], subs=[], size="large"))
-        else:
-            main = g["best"][1].window.id
-            subs = _select_subs([it[1].window.id for it in g["usable"] if it is not g["best"]])
-            specs.append(PanelSpec(main=main, subs=subs, size="large"))
-    return specs
+    for g in _group_services(cards)[:DESKTOP_MAX_CELLS]:
+        subs = _select_subs([it[1].window.id for it in g["usable"] if it is not g["best"]])
+        detailed = bool(subs) or any(pu.reset_credits or pu.balances for pu, _ in g["items"])
+        size = "large" if detailed or g["best"] is None else "small"
+        main = g["best"][1].window.id if g["best"] is not None else g["provider"]
+        specs.append(PanelSpec(main=main, subs=subs if size == "large" else [], size=size))
+    return sorted(specs, key=lambda spec: spec.size != "large")
 
 
 def _resolve_subs(by_win, sub_ids, main_id):
@@ -2045,9 +2045,6 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
     s.rrect((bx0, by0, bx1, by1), radius=bh / 2.0, fill=badge_color)
     s.text(((bx0 + bx1) / 2.0, (by0 + by1) / 2.0 + 1), badge, font=bf,
            fill=_on(badge_color), anchor="mm")
-    if stale is not None:
-        # 取得失敗中: バッジの真下 (サービス名の行より下) に重ならない位置
-        _draw_stale_mark(s, tx1, by1 + 3, stale, cw)
     # 公式 status 源の障害印はサービス名の右に小さく添える。名前は印の幅を
     # 先に空けておき、長い名前でもバッジに重ならないようにする。
     mark = _service_mark(s, win.provider)
@@ -2142,10 +2139,20 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
     if balances:
         reset_line += " · " + _balance_text(balances[0])
 
-    if narrow:
+    compact_indicators = narrow or tx1 - (block_end + 20) < 230
+    credits = list(getattr(main_item[0], "reset_credits", None) or [])
+    if stale is not None:
+        _draw_stale_mark(s, tx1, by1 + (55 if compact_indicators and credits else 3), stale, cw)
+    if compact_indicators and credits:
+        label = t("render.credit.head", n=len(credits), tz=_tz_label(now))
+        s.text((tx1, by1 + 13), label, font=F("w6", 14), fill=TEXT_DIM, anchor="rt")
+        rows = _credit_rows(credits, now)
+        if rows:
+            f, shown = _fit_text(s, rows[0][0], "w4", 13, cw * 0.5, min_size=10)
+            s.text((tx1, by1 + 34), shown, font=f, fill=rows[0][1], anchor="rt")
+    if compact_indicators:
         l1 = el + ((" · " + blocked_txt) if blocked_txt is not None else
-                   (t("render.card.narrow_el_reset", span=reset_span)
-                    if reset_span else ""))
+                   ((" · " + reset_line) if win.resets_at is not None else ""))
         if balances:
             l1 += " · " + _balance_text(balances[0])
         ind_lines = [l1, proj]
@@ -2154,7 +2161,7 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
             s.text((tx0, num_base + 24 + k * 23), shown, font=f,
                    fill=TEXT, anchor="lm")
         block_bottom = num_base + 24 + 23 + 12
-        gy0, gy1 = y0 + 210, y0 + 236
+        gy0, gy1 = y0 + 220, y0 + 246
     else:
         ix = block_end + 20
         avail = tx1 - ix
@@ -2265,7 +2272,7 @@ def _draw_service_card(s, box, name, main_item, subs, now, gauge, theme,
     # -- 4.5 reset credits: top-aligned under the gauge, or under the sub
     #       rows when there are any, down to the advice line ----------------
     credits = list(getattr(main_item[0], "reset_credits", None) or [])
-    if credits:
+    if credits and not compact_indicators:
         gap_top = (row_cy(n_subs - 1) + 22.0) if subs else (first_cy - 13.0)
         limit = advice_cy - 20.0
         _draw_reset_credits(s, tx0, cw, gap_top, limit, credits, now)
@@ -2911,6 +2918,69 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
     return img
 
 
+def _draw_slim_panel(s, box, panel, colors, gauge, now):
+    """Draw a single compact service cell without content outside its bounds."""
+    g = panel["g"]
+    theme = _brand_color(colors, g["provider"])
+    main = panel["main"]
+    if main is None:
+        if not g["error"] and g["items"][0][0].balances:
+            _draw_balance_card(s, box, g, theme)
+        elif not g["error"] and g["items"][0][0].slots is not None:
+            _draw_slim_local(s, box, g, theme)
+        else:
+            _draw_small_error(s, box, g["name"], g["error"], theme, provider=g["provider"])
+        return
+    x0, y0, x1, y1 = box
+    usage, pace = main
+    win = pace.window
+    blocked = _blocked_by(pace, [p for _, p in g["usable"]], now)
+    status = blocked.status if blocked is not None else pace.status
+    color = _STATUS_COLOR[status]
+    if win.provider in s.monitor_only:
+        color = MONITOR
+    s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
+    s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=color,
+            corners=(True, False, False, True))
+    left, right = x0 + 24, x1 - 16
+    badge = _badge(status)
+    bf = F("w6", 12)
+    bw = s.textlength(badge, font=bf) + 16
+    bx = right - bw
+    s.rrect((bx, y0 + 12, right, y0 + 34), radius=11, fill=color)
+    s.text((bx + bw / 2, y0 + 23), badge, font=bf, fill=_on(color), anchor="mm")
+    pct = _pct(0.0 if gauge == "remaining" else 100.0) if blocked else _window_pct(win, gauge)
+    pf = F("w8", 27)
+    px = bx - 10
+    s.text((px, y0 + 30), pct, font=pf, fill=_num_color(s, status), anchor="rs")
+    end = px - s.textlength(pct, font=pf) - 12
+    s.rrect((left, y0 + 18, left + 10, y0 + 28), radius=5, fill=theme)
+    name = g["name"] + ((" · " + win.label) if win.label else "")
+    credits = list(usage.reset_credits or [])
+    if credits:
+        name += " · " + t("render.credit.count", n=len(credits))
+    nf, shown = _fit_text(s, name, "w7", 18, max(1, end - left - 18), min_size=11)
+    s.text((left + 18, y0 + 23), shown, font=nf, fill=TEXT, anchor="lm")
+    _draw_gauge(s, (left, y0 + 64, right, y0 + 81), win, pace, theme, color,
+                gauge, marks=False, muted=blocked is not None)
+
+
+def _draw_slim_local(s, box, g, theme):
+    x0, y0, x1, y1 = box
+    slots = g["items"][0][0].slots
+    state = _local_state(slots)
+    color = _LOCAL_STATE_COLOR[state]
+    s.rrect(box, radius=CARD_RADIUS, fill=CARD_BG)
+    s.rrect((x0, y0, x0 + 6, y1), radius=3, fill=color,
+            corners=(True, False, False, True))
+    label = "%s · %s" % (g["name"], t(_LOCAL_STATE_KEY[state]))
+    font, label = _fit_text(s, label, "w7", 19, x1 - x0 - 48, min_size=12)
+    s.text((x0 + 24, y0 + 27), label, font=font, fill=TEXT, anchor="lm")
+    text = "%d / %d · %s %d" % (max(0, slots.capacity - slots.running - slots.waiting),
+                                    slots.capacity, t("render.local.state_queued"), slots.waiting)
+    s.text((x0 + 24, y0 + 68), text, font=F("w6", 18), fill=color, anchor="lm")
+
+
 def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", colors=None,
                    layout=None, recommendation=None, percent_colors=True, separator=None,
                    week_start="sunday", monitor_only=None, service_status=None,
@@ -2920,12 +2990,25 @@ def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", 
         raise ValueError("invalid gauge or week_start")
     if isinstance(columns, bool) or not isinstance(columns, int) or not 1 <= columns <= DESKTOP_MAX_COLUMNS:
         raise ValueError("invalid desktop columns")
-    specs = auto_desktop_layout(cards) if layout is None else layout
-    cols = _layout_columns(cards, specs, DESKTOP_MAX_CELLS, preserve_empty=True)
-    effective_cols = max(1, min(columns, len(cols)))
-    nrows = max(1, (len(cols) + effective_cols - 1) // effective_cols)
+    specs = list(auto_desktop_layout(cards) if layout is None else layout)[:DESKTOP_MAX_CELLS]
+    lookups = _lookups(cards)
+    fallbacks = fallback_mains(lookups, specs)
+    panels = [_resolve_panel(lookups, sp, fb) if sp.main else None
+              for sp, fb in zip(specs, fallbacks)]
+    effective_cols = max(1, min(columns, len(specs)))
+    rows = [list(zip(specs[i:i + effective_cols], panels[i:i + effective_cols]))
+            for i in range(0, len(specs), effective_cols)] or [[]]
+    def height(spec, panel):
+        if panel is None:
+            return 0
+        if spec.size == "large":
+            return CELL_H
+        if spec.size == "small" or panel.get("calendar"):
+            return SMALL_H
+        return SLIM_H
+    heights = [max([height(sp, p) for sp, p in row] or [0]) or SMALL_H for row in rows]
     base_w = MARGIN * 2 + effective_cols * DESKTOP_CELL_W + (effective_cols - 1) * GAP
-    base_h = AREA_TOP + nrows * CELL_H + (nrows - 1) * GAP + 8
+    base_h = AREA_TOP + sum(heights) + max(0, len(heights) - 1) * GAP + 8
     desired = max(0.5, target_width / base_w) if target_width is not None else 1.0
     scale = min(desired, 3840 / base_w, 3840 / base_h)
     img = Image.new("RGBA", (max(1, round(base_w * scale)), max(1, round(base_h * scale))), (0, 0, 0, 0))
@@ -2936,45 +3019,33 @@ def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", 
     s.credit_in_use = frozenset(credit_in_use or ())
     s.service_status, s.service_status_stale = _service_states(service_status)
     _draw_header(s, now, recommendation, width=base_w, pill=True)
-    small_h = (CELL_H - GAP) / 2.0
-    for i, (kind, slots) in enumerate(cols):
-        row, col = divmod(i, effective_cols)
-        x = MARGIN + col * (DESKTOP_CELL_W + GAP)
-        y = AREA_TOP + row * (CELL_H + GAP)
-        box = (x, y, x + DESKTOP_CELL_W, y + CELL_H)
-        if kind == "empty":
-            continue
-        if kind == "large":
-            if slots[0].get("calendar"):
-                _draw_calendar(s, box, cards, colors, now, week_start)
-            else:
-                _draw_large_column(s, box, slots[0], colors, gauge, now)
-            continue
-        sboxes = [(box[0], box[1], box[2], int(round(box[1] + small_h))),
-                  (box[0], int(round(box[1] + small_h + GAP)), box[2],
-                   box[3])]
-        for p, sbox in zip(slots, sboxes):
-            if p is None:
-                continue                # 空き段: 何も描かず位置だけ保つ
-            if p.get("calendar"):
-                _draw_calendar(s, sbox, cards, colors, now, week_start,
-                               small=True)
+    y = AREA_TOP
+    for row, row_h in zip(rows, heights):
+        for col, (spec, panel) in enumerate(row):
+            if panel is None:
                 continue
-            theme = _brand_color(colors, p["g"]["provider"])
-            if p["main"] is None and not p["g"]["error"] and p["g"]["items"][0][0].balances:
-                _draw_balance_card(s, sbox, p["g"], theme)
-            elif p["main"] is None and not p["g"]["error"] \
-                    and p["g"]["items"][0][0].slots is not None:
-                _draw_local_card(s, sbox, p["g"], theme)
-            elif p["main"] is None:
-                _draw_small_error(s, sbox, p["g"]["name"], p["g"]["error"],
-                                  theme, provider=p["g"]["provider"])
+            x = MARGIN + col * (DESKTOP_CELL_W + GAP)
+            box = (x, y, x + DESKTOP_CELL_W, y + height(spec, panel))
+            if panel.get("calendar"):
+                _draw_calendar(s, box, cards, colors, now, week_start, small=spec.size != "large")
+            elif spec.size == "large":
+                _draw_large_column(s, box, panel, colors, gauge, now)
+            elif spec.size == "slim":
+                _draw_slim_panel(s, box, panel, colors, gauge, now)
             else:
-                _draw_small_panel(s, sbox, p["g"]["name"], p["main"], now,
-                                  gauge, theme, stale=p["g"].get("stale"),
-                                  parts=p.get("parts") or [],
-                                  second=p.get("second"),
-                                  windows=[wp for _pu, wp in p["g"]["usable"]])
+                g = panel["g"]
+                theme = _brand_color(colors, g["provider"])
+                if panel["main"] is None and not g["error"] and g["items"][0][0].balances:
+                    _draw_balance_card(s, box, g, theme)
+                elif panel["main"] is None and not g["error"] and g["items"][0][0].slots is not None:
+                    _draw_local_card(s, box, g, theme)
+                elif panel["main"] is None:
+                    _draw_small_error(s, box, g["name"], g["error"], theme, provider=g["provider"])
+                else:
+                    _draw_small_panel(s, box, g["name"], panel["main"], now, gauge, theme,
+                                      stale=g.get("stale"), parts=panel.get("parts") or [],
+                                      second=panel.get("second"), windows=[wp for _pu, wp in g["usable"]])
+        y += row_h + GAP
     return img
 
 

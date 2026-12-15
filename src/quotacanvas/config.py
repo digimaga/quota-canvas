@@ -806,15 +806,14 @@ def _worker_order_list(order: Any, path: Path) -> Optional[List[str]]:
 def _panels(value: Any, key: str, path: Path, limit: int = MAX_PANEL_COLUMNS) -> List[Panel]:
     """[[layout.panels]] の配列を検証して Panel のリストにする。
 
-    上限: 列は最大 MAX_PANEL_COLUMNS (large 1 枚 / 連続する small 2 枚で 1 列)。
-    main = "" の空き枠は size = "small" のときだけ可 (render.group_columns と
-    同じ規則で列に組み立てて数える)。
+    外部画面は large 1 枚か small 2 枚で 1 列、空き枠は small のみ。
+    デスクトップは 1 要素が 1 セルで、全サイズで空き枠を許可する。
     """
     if not isinstance(value, list) or any(not isinstance(v, dict) for v in value):
         raise ConfigError(t("config.panels_not_array", path=path, name=key))
     panels = [_panel(item, "%s[%d]" % (key, i), path, allow_empty_large=(key == "desktop.panels"))
               for i, item in enumerate(value)]
-    ncols = len(group_columns(panels))
+    ncols = len(panels) if key == "desktop.panels" else len(group_columns(panels))
     if ncols > limit:
         raise ConfigError(t("config.too_many_columns", path=path, name=key,
                             max=limit, actual=ncols))
@@ -837,7 +836,8 @@ def _panel(table: Any, key: str, path: Path, allow_empty_large: bool = False) ->
             panel.subs = _windows_list(value, key + ".subs", path,
                                        example='subs = ["claude:5h"]')
         elif sub == "size":
-            panel.size = _size(value, key + ".size", path)
+            panel.size = (_choice(value, key + ".size", path, ("large", "small", "slim"))
+                          if allow_empty_large else _size(value, key + ".size", path))
         elif sub == "second_bar":
             if value is None:
                 continue  # JSON null = automatic, same as leaving it out
@@ -851,6 +851,11 @@ def _panel(table: Any, key: str, path: Path, allow_empty_large: bool = False) ->
             panel.second_window = value.strip() or None
         else:
             _unknown(path, key + "." + sub)
+    if allow_empty_large:
+        if panel.size != "large" and panel.subs is not None:
+            raise ConfigError("%s: subs is only valid for large panels" % key)
+        if panel.size != "small" and (panel.second_bar is not None or panel.second_window is not None):
+            raise ConfigError("%s: second_bar and second_window are only valid for small panels" % key)
     if not panel.main:
         if panel.size == "small" or (allow_empty_large and "main" in table):
             return panel  # main = "" の small は空き枠: その段は空のまま位置を保つ

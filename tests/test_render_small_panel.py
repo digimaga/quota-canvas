@@ -163,3 +163,19 @@ def test_monitor_only_card_uses_monitor_badge_and_color():
     assert plain.tobytes() != marked.tobytes()
     pixels = marked.convert("RGB").getcolors(marked.width * marked.height)
     assert any(px == MONITOR for _count, px in pixels)
+
+
+def test_desktop_large_indicators_and_credits_are_not_clipped(text_calls):
+    from quotacanvas.render import render_desktop
+    render_desktop(_codex_card(), NOW, columns=1,
+                   layout=[PanelSpec("codex:weekly")])
+    calls = [(xy, text, font, anchor) for _, xy, text, font, anchor in text_calls]
+    indicators = [(xy, text, font) for xy, text, font, anchor in calls
+                  if anchor == "lm" and ("経過" in text or "消費見込み" in text)]
+    assert len(indicators) == 2
+    assert all("…" not in text and font.size >= 14 for _, text, font in indicators)
+    credits = [(xy, text) for xy, text, _, anchor in calls
+               if anchor == "rt" and "リセット権" in text]
+    assert len(credits) == 1
+    assert AREA_TOP < credits[0][0][1] < AREA_TOP + 150
+    assert not any("リセット権" in text and anchor == "lm" for _, text, _, anchor in calls)
