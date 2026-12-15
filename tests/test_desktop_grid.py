@@ -1,0 +1,117 @@
+from datetime import datetime, timezone
+
+import pytest
+
+from quotacanvas.config import (ConfigError, apply_config_changes, config_from_dict,
+                                config_to_dict, load_config, save_config)
+from quotacanvas.config_loss import detect_config_loss
+from quotacanvas.models import ProviderUsage
+from quotacanvas.render import (AREA_TOP, CELL_H, DESKTOP_CELL_W, GAP, MARGIN,
+                                PanelSpec, auto_desktop_layout, render_desktop)
+from quotacanvas.status import build_status
+
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def test_desktop_config_roundtrip_and_apply(tmp_path):
+    cfg = config_from_dict({"desktop": {"columns": 6, "panels": [
+        {"main": "calendar"}, {"main": "", "size": "small"}]}})
+    path = tmp_path / "config.toml"
+    save_config(cfg, path)
+    original = config_to_dict(load_config(path))
+    assert original["desktop"]["columns"] == 6
+    assert len(original["desktop"]["panels"]) == 2
+    assert not detect_config_loss(path.read_text(), path.read_text())["unknown_keys"]
+    edited = config_to_dict(cfg)
+    edited["desktop"]["columns"] = 2
+    assert config_to_dict(apply_config_changes(original, edited, path))["desktop"]["columns"] == 2
+    assert config_from_dict({}).desktop.panels == ()
+
+
+@pytest.mark.parametrize("value", [0, 7, True, 1.5, "3"])
+def test_invalid_columns(value):
+    with pytest.raises(ConfigError):
+        config_from_dict({"desktop": {"columns": value}})
+
+
+def test_desktop_cell_limit():
+    small = {"main": "", "size": "small"}
+    assert len(config_from_dict({"desktop": {"panels": [small] * 60}}).desktop.panels) == 60
+    with pytest.raises(ConfigError):
+        config_from_dict({"desktop": {"panels": [small] * 61}})
+
+
+def test_auto_layout_keeps_services_and_caps():
+    cards = [(ProviderUsage(f"test{i}", f"Service {i}", [], "error", NOW), None)
+             for i in range(35)]
+    specs = auto_desktop_layout(cards)
+    assert len(specs) == 30
+    assert all(p.size == "large" for p in specs)
+
+
+@pytest.mark.parametrize("columns", range(1, 7))
+def test_desktop_grid_dimensions(columns):
+    specs = [PanelSpec("calendar") for _ in range(12)]
+    image = render_desktop([], NOW, columns=columns, layout=specs, recommendation="Recommendation")
+    width = MARGIN * 2 + columns * DESKTOP_CELL_W + (columns - 1) * GAP
+    rows = (12 + columns - 1) // columns
+    height = AREA_TOP + rows * CELL_H + (rows - 1) * GAP + 8
+    scale = min(1, 3840 / width, 3840 / height)
+    assert image.size == (round(width * scale), round(height * scale))
+    assert max(image.size) <= 3840
+
+
+def test_mixed_cells_and_requested_width():
+    specs = [PanelSpec("calendar"), PanelSpec("calendar", size="small"),
+             PanelSpec("calendar", size="small")]
+    image = render_desktop([], NOW, columns=2, layout=specs, target_width=1000)
+    assert image.width == 1000
+    assert image.height < 3840
+
+
+def test_status_desktop_layout_and_columns():
+    cfg = config_from_dict({"desktop": {"columns": 5}})
+    specs = [PanelSpec("calendar")]
+    payload = build_status(cfg, [], [], NOW, desktop_layout=specs)
+    assert payload["desktop_columns"] == 5
+    assert payload["desktop_layout"][0]["main"] == "calendar"
+
+
+def test_cli_json_roundtrip_and_apply(tmp_path, monkeypatch, capsys):
+    import io
+    import json
+    from quotacanvas import cli
+    path = tmp_path / "config.toml"
+    args = ["--config", str(path), "config"]
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"desktop": {
+        "columns": 4, "panels": [{"main": "calendar"}]}})))
+    assert cli.main(args + ["--set-json"]) == 0
+    capsys.readouterr()
+    assert cli.main(args + ["--json"]) == 0
+    original = json.loads(capsys.readouterr().out)
+    assert original["desktop"]["columns"] == 4
+    edited = json.loads(json.dumps(original))
+    edited["desktop"]["columns"] = 2
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"original": original, "edited": edited})))
+    assert cli.main(args + ["--apply-json"]) == 0
+    assert config_to_dict(load_config(path))["desktop"]["columns"] == 2
+
+
+def test_empty_configured_cell_keeps_its_grid_position():
+    specs = [PanelSpec("missing"), PanelSpec("calendar")]
+    image = render_desktop([], NOW, columns=2, layout=specs)
+    assert image.width == 2 * MARGIN + 2 * DESKTOP_CELL_W + GAP
+
+
+def test_empty_large_cell_is_desktop_only():
+    from quotacanvas.cli import _render_layout
+    data = {"main": "", "size": "large"}
+    cfg = config_from_dict({"desktop": {"columns": 2, "panels": [data, {"main": "calendar"}]}})
+    specs = _render_layout(cfg, [], panels=cfg.desktop.panels)
+    payload = build_status(cfg, [], [], NOW, desktop_layout=specs)
+    assert payload["desktop_layout"][0] == {"main": "", "subs": [], "size": "large"}
+    assert render_desktop([], NOW, columns=2, layout=specs).width == 2 * MARGIN + 2 * DESKTOP_CELL_W + GAP
+    with pytest.raises(ConfigError):
+        config_from_dict({"layout": {"panels": [data]}})
+    with pytest.raises(ConfigError):
+        config_from_dict({"desktop": {"panels": [{"size": "large"}]}})

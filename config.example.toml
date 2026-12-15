@@ -72,6 +72,13 @@ brightness = 20
 # size = "small"
 # second_bar = true
 
+# デスクトップは外部画面の layout と独立して設定します。
+[desktop]
+columns = 3 # 1〜6 列、最大 30 セル
+# [[desktop.panels]]
+# main = "claude:weekly"
+# size = "large" # small を 2 枚続けると上下 2 段
+
 [poll]
 # 利用枠の取得間隔 (秒)。最小 60
 interval = 900

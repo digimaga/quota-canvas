@@ -357,7 +357,8 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
                  all_windows: Optional[Sequence[Tuple[ProviderUsage, Optional[Pace]]]] = None,
                  burn: Optional[Dict[str, Any]] = None,
                  previous: Optional[dict] = None, off: Optional[set] = None,
-                 service_status: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
+                 service_status: Optional[Sequence[Any]] = None,
+                 desktop_layout: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
     """status.json 1 件ぶんの dict を作る。cards は cli.build_cards の返り値。
 
     layout は render に渡した PanelSpec のリスト (None = 自動配置)。
@@ -411,6 +412,11 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
     layout_entries = _layout_payload(cfg, cards, layout)
     if layout_entries is not None:
         payload["layout"] = layout_entries
+    from .render import auto_desktop_layout
+    desktop_specs = auto_desktop_layout(cards) if desktop_layout is None else list(desktop_layout)
+    payload["desktop_layout"] = _with_main_windows(
+        [_spec_dict(sp) for sp in desktop_specs], desktop_specs, cards)
+    payload["desktop_columns"] = cfg.desktop.columns
     colors = _colors_payload(cfg)
     if colors is not None:
         payload["colors"] = colors

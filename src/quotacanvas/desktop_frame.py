@@ -39,10 +39,7 @@ def requested_width(path: Path):
 
 
 def update(render_scaled, directory: Path = FRAME_PATH.parent):
-    """Atomically write the requested frame, or remove an unnecessary one."""
+    """Atomically write the desktop frame at the requested or default width."""
     width = requested_width(directory / "desktop-request.json")
     destination = directory / "desktop.png"
-    if width is None or width <= CANVAS_W:
-        destination.unlink(missing_ok=True)
-        return
-    write_frame(render_scaled(width / CANVAS_W), destination)
+    write_frame(render_scaled(width), destination)

@@ -76,8 +76,8 @@ def test_request_expiry_and_removal(tmp_path, monkeypatch, age, active):
         calls.append(scale)
         return Image.new("RGB", (1, 1))
     desktop_frame.update(draw, tmp_path)
-    assert destination.exists() is active
-    assert calls == ([1.25] if active else [])
+    assert destination.exists()
+    assert calls == ([2400] if active else [None])
 
 
 @pytest.mark.parametrize("age, active", [(120, True), (121, False), (3600, False)])
@@ -95,8 +95,8 @@ def test_request_from_the_future_is_rejected(tmp_path, monkeypatch, age, active)
         calls.append(scale)
         return Image.new("RGB", (1, 1))
     desktop_frame.update(draw, tmp_path)
-    assert destination.exists() is active
-    assert calls == ([1.25] if active else [])
+    assert destination.exists()
+    assert calls == ([2400] if active else [None])
 
 
 def test_bitmap_font_without_variant_is_returned_unchanged():
@@ -116,34 +116,23 @@ def test_error_frame_passes_scale_to_renderer(monkeypatch):
     assert calls == [1.0, 2.0]
 
 
-def test_write_replace_and_remove(tmp_path):
+def test_write_replace_and_preserve_without_request(tmp_path):
     request = tmp_path / "desktop-request.json"
     destination = tmp_path / "desktop.png"
-    request.write_text('{"pixel_width": 5000}')
     calls = []
-    produced = []
-    def draw(scale):
-        calls.append(scale)
-        image = Image.new("RGB", (round(CANVAS_W * scale), round(CANVAS_H * scale)), "red")
-        produced.append(image)
-        return image
-    desktop_frame.update(draw, tmp_path)
-    assert calls == [2.0]
-    with Image.open(destination) as image:
-        assert image.size == (3840, 924)
-        # 書かれたのは draw が返した 2 倍スケールのフレームそのもの
-        assert ImageChops.difference(image.convert("RGB"), produced[0]).getbbox() is None
-    # 一時ファイルは実名 (.desktop.png.<hex>.tmp) で glob して残骸を見ない
+    def draw(width):
+        calls.append(width)
+        return Image.new("RGB", (10, 10), "red")
+    for width in (5000, 1920, None):
+        if width is None:
+            request.unlink()
+        else:
+            request.write_text(json.dumps({"pixel_width": width}))
+        desktop_frame.update(draw, tmp_path)
+        with Image.open(destination) as image:
+            assert image.size == (10, 10)
+    assert calls == [3840, 1920, None]
     assert list(tmp_path.glob(".*.tmp")) == []
-    request.write_text('{"pixel_width": 1920}')
-    desktop_frame.update(draw, tmp_path)
-    assert not destination.exists()
-    assert calls == [2.0]
-    destination.write_bytes(b"old")
-    request.unlink()
-    desktop_frame.update(draw, tmp_path)
-    assert not destination.exists()
-    assert list(tmp_path.iterdir()) == []   # 要求もフレームも一時ファイルも残らない
 
 
 def test_failed_write_keeps_previous_frame_and_removes_temporary_file(tmp_path):
@@ -170,21 +159,18 @@ def test_failed_write_keeps_previous_frame_and_removes_temporary_file(tmp_path):
     assert list(tmp_path.glob(".*.tmp")) == []
 
 
-def test_app_write_rerenders_with_same_arguments(tmp_path, monkeypatch):
-    (tmp_path / "desktop-request.json").write_text('{"pixel_width": 2400}')
+def test_app_write_renders_desktop_independently(tmp_path, monkeypatch):
+    from quotacanvas.render import render_desktop
+    (tmp_path / "desktop-request.json").write_text('{"pixel_width": 1000}')
     monkeypatch.setattr(cli, "write_status", lambda payload: None)
-    monkeypatch.setattr(cli, "write_frame", lambda image: desktop_frame.write_frame(image, tmp_path / "frame.png"))
+    monkeypatch.setattr(cli, "write_frame", lambda image: None)
     monkeypatch.setattr(cli.desktop_frame, "update", lambda draw: desktop_update(draw, tmp_path))
     cfg = Config()
-    layout = [PanelSpec("codex:weekly")]
     items = cards()
-    recommendation = SimpleNamespace(text="Example recommendation", payload=lambda: {})
-    original = cli._render_frame(items, NOW, cfg, layout, recommendation=recommendation.text, offset=(2, -2))
-    cli._write_app_files(cfg, items, [], NOW, original, layout=layout,
-                         recommendation=recommendation, offset=(2, -2))
+    cli._write_app_files(cfg, items, [], NOW, Image.new("RGB", (1, 1)))
     with Image.open(tmp_path / "desktop.png") as actual:
-        expected = cli._render_frame(items, NOW, cfg, layout, recommendation=recommendation.text,
-                                     offset=(2, -2), scale=1.25)
+        expected = render_desktop(items, NOW, target_width=1000,
+                                  separator=cli.default_separator())
         assert ImageChops.difference(actual.convert("RGB"), expected).getbbox() is None
 
 
@@ -222,7 +208,7 @@ def test_desktop_render_uses_burn_snapshot(monkeypatch):
     monkeypatch.setattr(cli, "write_frame", lambda img: None)
     monkeypatch.setattr(cli.gate, "load_off", lambda *a: set())
     monkeypatch.setattr(cli, "_read_status_json", lambda *a: None)
-    monkeypatch.setattr(cli, "_render_frame", lambda *a, **kw: received.append(kw["burn_mode"]))
+    monkeypatch.setattr("quotacanvas.render.render_desktop", lambda *a, **kw: received.append(kw["burn_mode"]))
     monkeypatch.setattr(cli.desktop_frame, "update", lambda draw: draw(2.0))
     cli._write_app_files(cfg, cards(), [], NOW, Image.new("RGB", (1, 1)), burn=snapshot)
     assert received == [frozenset({"codex"})]

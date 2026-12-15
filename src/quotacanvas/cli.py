@@ -884,8 +884,9 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
             if cfg.routing.enabled:
                 previous = loaded_status.get("routing")
         # 初回・読めない既存ファイル・通常ファイルでないパスは前回状態なし
+    desktop_layout = _render_layout(cfg, cards, panels=cfg.desktop.panels)
     try:
-        payload = build_status(cfg, cards, usages, now, layout=layout,
+        payload = build_status(cfg, cards, usages, now, layout=layout, desktop_layout=desktop_layout,
                                recommendation=recommendation, all_windows=all_windows,
                                burn=burn, previous=previous, off=off,
                                service_status=service_status)
@@ -909,10 +910,16 @@ def _write_app_files(cfg: Config, cards: List[Card], usages: List[ProviderUsage]
             log.warning("frame.png を書けません: %s", exc)
         else:
             try:
-                desktop_frame.update(lambda scale: _render_frame(
-                    cards, now, cfg, layout,
+                from .render import render_desktop
+                desktop_frame.update(lambda width: render_desktop(
+                    cards, now, columns=cfg.desktop.columns, target_width=width,
+                    gauge=cfg.display.gauge, colors=_brand_colors(cfg), layout=desktop_layout,
                     recommendation=recommendation.text if recommendation else None,
-                    offset=offset, scale=scale, service_status=service_status,
+                    percent_colors=cfg.display.percent_colors,
+                    separator=cfg.display.separator or default_separator(),
+                    week_start=cfg.display.week_start,
+                    monitor_only=_monitor_providers(cfg, {pu.provider for pu, _ in cards}),
+                    credit_in_use=_credit_in_use(cfg, cards), service_status=service_status,
                     burn_mode=_burn_providers(cfg, now, burn=burn or {},
                                               available={pu.provider for pu, _ in cards})))
             except Exception as exc:
@@ -980,7 +987,7 @@ def _render_frame(cards: List[Card], now: datetime, cfg: Config, layout,
                   service_status=service_status, burn_mode=burn_mode)
 
 
-def _render_layout(cfg: Config, cards: Optional[List[Card]] = None):
+def _render_layout(cfg: Config, cards: Optional[List[Card]] = None, panels=None):
     """config の layout.panels を render.PanelSpec のリストに変換して返す。
 
     パネル未指定 (既定) なら None = render 側の自動配置。render 側がまだ
@@ -994,7 +1001,8 @@ def _render_layout(cfg: Config, cards: Optional[List[Card]] = None):
     PanelSpec(main="", subs=[], size="small") になり、status.json でも同じ
     形で報告されて列構成を復元できる。
     """
-    if not cfg.layout.panels:
+    panels = cfg.layout.panels if panels is None else panels
+    if not panels:
         return None
     try:
         from .render import PanelSpec
@@ -1002,7 +1010,7 @@ def _render_layout(cfg: Config, cards: Optional[List[Card]] = None):
         log.warning("render に PanelSpec がないため、配置指定を無視して自動配置で描画します")
         return None
     used: Set[str] = set()  # main と明示 subs は自動サブの対象から外す
-    for p in cfg.layout.panels:
+    for p in panels:
         used.add(p.main)
         # カレンダーの subs は描画しない (下で捨てる) ので予約にも入れない:
         # 入れると他パネルの自動サブからその窓が消えてしまう。
@@ -1015,12 +1023,12 @@ def _render_layout(cfg: Config, cards: Optional[List[Card]] = None):
     except (ImportError, AttributeError):
         pass
     else:
-        for fb in fallback_mains(_lookups(cards or []), cfg.layout.panels):
+        for fb in fallback_mains(_lookups(cards or []), panels):
             if fb is not None:
                 used.add(fb[1].window.id)
     shown = [pace.window.id for _, pace in (cards or []) if pace is not None]
     specs = []
-    for p in cfg.layout.panels:
+    for p in panels:
         if not p.main:  # 空き枠 (small のみ可、config 検証済み)
             specs.append(PanelSpec(main="", subs=[], size=p.size))
             continue

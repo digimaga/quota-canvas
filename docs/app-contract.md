@@ -32,6 +32,8 @@ bundled engine, falling back to `~/dev/quota-canvas/.venv/bin/quota-canvas` if a
     { "main": "claude:weekly", "subs": ["claude:5h"], "size": "large" },
     { "main": "codex:weekly", "subs": [], "size": "small" }
   ],
+  "desktop_columns": 3,
+  "desktop_layout": [{ "main": "claude:weekly", "subs": ["claude:5h"], "size": "large" }],
   "colors": { "claude": "#D97757", "codex": "#10A37F", "glm": "#3B82F6" },
   "cards": [
     {
@@ -510,7 +512,7 @@ output is the envelope so callers can judge freshness:
 ```
 
 - `quota-canvas config --json` — effective config (defaults filled in), same shape as the
-  TOML: `{"display": {...}, "layout": {"panels": [...]}, "poll": {...}, "history": {"retention_days": 35}, "pacing": {...}, "providers": {"claude": {"enabled": true, "windows": []}, ...}}`.
+  TOML: `{"display": {...}, "layout": {"panels": [...]}, "desktop": {"columns": 3, "panels": [...]}, "poll": {...}, "history": {"retention_days": 35}, "pacing": {...}, "providers": {"claude": {"enabled": true, "windows": []}, ...}}`.
   `pacing` is always `{"early_tolerance", "end_tolerance"}` plus an optional `sleep` object
   (`{"start", "end", "skip", "advice"}`, absent when unset) — like `display.night`, unset
   sections are absent, so the app's copy-and-send-back round trip preserves keys it does
@@ -874,12 +876,19 @@ Strings the engine returns or draws — `advice`, `status_label`, `label`, `erro
 
 ## Desktop overlay frames
 
+The `[layout]` panels and `frame.png` remain dedicated to the 1920×462
+external display. `[desktop]` has `columns` (1–6, default 3) and optional
+`[[desktop.panels]]` using the same panel fields as `[[layout.panels]]`.
+It supports up to 30 cells; two consecutive small panels share one cell.
+Desktop panels may use `main = ""` with either `large` or `small` to reserve
+an empty cell or slot. On the external display only small panels can be empty.
+When no desktop panels are specified, each available service gets a large cell.
+`status.json` exposes the resolved `desktop_layout` and `desktop_columns` separately
+from the external display's `layout`.
+
 The app writes `desktop-request.json` atomically beside `frame.png` with
-`{"pixel_width": N}` for the overlay's actual width in display pixels, and removes
-it when the overlay is disabled. On each frame write the engine clamps the requested
-width to 3840; above 1920 it atomically writes a matching high-resolution
-`desktop.png`, otherwise it removes that file. Invalid or missing requests remove
-`desktop.png`. A request older than 24 hours is invalid; while enabled the app
-touches its request approximately hourly. The app uses `desktop.png` when it is
-no more than 15 seconds older than `frame.png`, and otherwise displays
-`frame.png`. Paused or sleeping frames remain unchanged until the next normal redraw.
+`{"pixel_width": N}` for the overlay's actual width in display pixels. The engine
+always writes `desktop.png` atomically on a normal frame update. A valid request
+sets its target width, bounded so that neither image dimension exceeds 3840 pixels;
+missing, invalid, or expired requests use the default grid size. Requests expire
+after 24 hours. Paused or sleeping frames remain unchanged until the next normal redraw.

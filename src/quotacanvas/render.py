@@ -999,6 +999,10 @@ AUTO_COLUMNS = 4        # auto_layout が使う列数 (手動配置の上限と�
 MAX_COLUMNS = 5         # 列の上限 (large 1 枚 / small 2 枚で 1 列、small だけなら最大 10 枚)
 #: second_bar が自動 (None) のとき、小パネルに 2 本目のバーを出すサービス。
 SECOND_BAR_AUTO = ("opencode", "opendesign", "gemini", "devin")
+DESKTOP_MAX_COLUMNS = 6
+DESKTOP_MAX_CELLS = 30
+DESKTOP_CELL_W = 540
+CELL_H = AREA_BOTTOM - AREA_TOP
 NARROW_W = 520          # below this a panel switches to the compact layout
 
 _STATUS_RANK = {
@@ -1120,6 +1124,20 @@ def auto_layout(cards):
         else:
             main_id, subs = g["provider"], []
         specs.append(PanelSpec(main=main_id, subs=subs, size=size))
+    return specs
+
+
+def auto_desktop_layout(cards):
+    """Place each service in its own full-size desktop cell."""
+    groups = _group_services(cards)[:DESKTOP_MAX_CELLS]
+    specs = []
+    for g in groups:
+        if g["best"] is None:
+            specs.append(PanelSpec(main=g["provider"], subs=[], size="large"))
+        else:
+            main = g["best"][1].window.id
+            subs = _select_subs([it[1].window.id for it in g["usable"] if it is not g["best"]])
+            specs.append(PanelSpec(main=main, subs=subs, size="large"))
     return specs
 
 
@@ -1304,7 +1322,7 @@ def _resolve_panel(lookups, spec, fallback=None):
             "second": _resolve_second(g, mi[1].window, spec)}
 
 
-def _layout_columns(cards, specs):
+def _layout_columns(cards, specs, limit=MAX_COLUMNS, preserve_empty=False):
     # type: (Sequence[Tuple[ProviderUsage, Optional[Pace]]], Sequence[PanelSpec]) -> List[Tuple[str, List[Optional[dict]]]]
     """Assemble specs into drawable columns via group_columns(), capped to
     MAX_COLUMNS. Each column is ("large", [panel]) or ("small", [top, bottom])
@@ -1316,15 +1334,18 @@ def _layout_columns(cards, specs):
     # (同じ PanelSpec を 2 回置いても位置ごとの割り当てになるよう id() では引かない)。
     fallbacks = iter(fallback_mains(lookups, specs))
     cols = []  # type: List[Tuple[str, List[Optional[dict]]]]
-    for column in group_columns(specs)[:MAX_COLUMNS]:
+    for column in group_columns(specs)[:limit]:
         if column[0].size == "large":
-            p = _resolve_panel(lookups, column[0], next(fallbacks))
+            fallback = next(fallbacks)
+            p = _resolve_panel(lookups, column[0], fallback) if column[0].main else None
             if p is not None:
                 cols.append(("large", [p]))
+            elif preserve_empty:
+                cols.append(("empty", []))
         else:
             slots = [_resolve_panel(lookups, sp, fb) if sp.main else None
                      for sp, fb in [(sp, next(fallbacks)) for sp in column]]
-            if any(slot is not None for slot in slots):
+            if any(slot is not None for slot in slots) or preserve_empty:
                 cols.append(("small", slots))
     return cols
 
@@ -1530,24 +1551,27 @@ def _draw_calendar(s, box, cards, colors, now, week_start="sunday", small=False)
 
 # -------------------------------------------------------------- card parts --
 
-def _draw_header(s, now, recommendation=None):
+def _draw_header(s, now, recommendation=None, width=CANVAS_W):
     # type: (_S, datetime, Optional[str]) -> None
     cy = HEADER_H / 2.0 + 2
     title = "QuotaCanvas"
     s.text((MARGIN, cy), title, font=F("w7", 24), fill=TEXT, anchor="lm")
     clock = _fmt_clock(now)
     clock_f = F("w4", 24)
-    s.text((CANVAS_W - MARGIN, cy), clock, font=clock_f, fill=TEXT_DIM,
+    s.text((width - MARGIN, cy), clock, font=clock_f, fill=TEXT_DIM,
            anchor="rm")
     if recommendation:
         # F1: 「今使う先」の 1 行。タイトルと時計のあいだに中央寄せで描く
         tw = s.textlength(title, font=F("w7", 24))
         cw2 = s.textlength(clock, font=clock_f)
-        max_w = CANVAS_W - 2 * MARGIN - tw - cw2 - 60
-        rf, shown = _fit_text(s, recommendation, "w6", 17, max_w, min_size=11)
-        s.text((CANVAS_W / 2.0, cy), shown, font=rf, fill=TEXT_DIM,
-               anchor="mm")
-    s.line((0, HEADER_H, CANVAS_W, HEADER_H), fill=DIVIDER, width=1)
+        max_w = width - 2 * MARGIN - tw - cw2 - 60
+        if max_w > 0:
+            rf, shown = _fit_text(s, recommendation, "w6", 17, max_w, min_size=11)
+            left = MARGIN + tw + 30
+            right = width - MARGIN - cw2 - 30
+            s.text(((left + right) / 2.0, cy), shown, font=rf, fill=TEXT_DIM,
+                   anchor="mm")
+    s.line((0, HEADER_H, width, HEADER_H), fill=DIVIDER, width=1)
 
 
 def _divisions(win):
@@ -2717,6 +2741,73 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
         sboxes = [(box[0], area[1], box[2], int(round(area[1] + small_h))),
                   (box[0], int(round(area[1] + small_h + GAP)), box[2],
                    area[3])]
+        for p, sbox in zip(slots, sboxes):
+            if p is None:
+                continue                # 空き段: 何も描かず位置だけ保つ
+            if p.get("calendar"):
+                _draw_calendar(s, sbox, cards, colors, now, week_start,
+                               small=True)
+                continue
+            theme = _brand_color(colors, p["g"]["provider"])
+            if p["main"] is None and not p["g"]["error"] and p["g"]["items"][0][0].balances:
+                _draw_balance_card(s, sbox, p["g"], theme)
+            elif p["main"] is None and not p["g"]["error"] \
+                    and p["g"]["items"][0][0].slots is not None:
+                _draw_local_card(s, sbox, p["g"], theme)
+            elif p["main"] is None:
+                _draw_small_error(s, sbox, p["g"]["name"], p["g"]["error"],
+                                  theme, provider=p["g"]["provider"])
+            else:
+                _draw_small_panel(s, sbox, p["g"]["name"], p["main"], now,
+                                  gauge, theme, stale=p["g"].get("stale"),
+                                  parts=p.get("parts") or [],
+                                  second=p.get("second"),
+                                  windows=[wp for _pu, wp in p["g"]["usable"]])
+    return img
+
+
+def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", colors=None,
+                   layout=None, recommendation=None, percent_colors=True, separator=None,
+                   week_start="sunday", monitor_only=None, service_status=None,
+                   credit_in_use=None, burn_mode=None):
+    """Render the desktop grid independently of the external display."""
+    if gauge not in ("remaining", "used") or week_start not in WEEK_STARTS:
+        raise ValueError("invalid gauge or week_start")
+    if isinstance(columns, bool) or not isinstance(columns, int) or not 1 <= columns <= DESKTOP_MAX_COLUMNS:
+        raise ValueError("invalid desktop columns")
+    specs = auto_desktop_layout(cards) if layout is None else layout
+    cols = _layout_columns(cards, specs, DESKTOP_MAX_CELLS, preserve_empty=True)
+    effective_cols = max(1, min(columns, len(cols)))
+    nrows = max(1, (len(cols) + effective_cols - 1) // effective_cols)
+    base_w = MARGIN * 2 + effective_cols * DESKTOP_CELL_W + (effective_cols - 1) * GAP
+    base_h = AREA_TOP + nrows * CELL_H + (nrows - 1) * GAP + 8
+    desired = max(0.5, target_width / base_w) if target_width is not None else 1.0
+    scale = min(desired, 3840 / base_w, 3840 / base_h)
+    img = Image.new("RGB", (max(1, round(base_w * scale)), max(1, round(base_h * scale))), BG)
+    s = _S(img, (0, 0), scale)
+    s.percent_colors, s.sep = percent_colors, separator
+    s.burn_mode = frozenset(burn_mode or ())
+    s.monitor_only = frozenset(monitor_only or ())
+    s.credit_in_use = frozenset(credit_in_use or ())
+    s.service_status, s.service_status_stale = _service_states(service_status)
+    _draw_header(s, now, recommendation, width=base_w)
+    small_h = (CELL_H - GAP) / 2.0
+    for i, (kind, slots) in enumerate(cols):
+        row, col = divmod(i, effective_cols)
+        x = MARGIN + col * (DESKTOP_CELL_W + GAP)
+        y = AREA_TOP + row * (CELL_H + GAP)
+        box = (x, y, x + DESKTOP_CELL_W, y + CELL_H)
+        if kind == "empty":
+            continue
+        if kind == "large":
+            if slots[0].get("calendar"):
+                _draw_calendar(s, box, cards, colors, now, week_start)
+            else:
+                _draw_large_column(s, box, slots[0], colors, gauge, now)
+            continue
+        sboxes = [(box[0], box[1], box[2], int(round(box[1] + small_h))),
+                  (box[0], int(round(box[1] + small_h + GAP)), box[2],
+                   box[3])]
         for p, sbox in zip(slots, sboxes):
             if p is None:
                 continue                # 空き段: 何も描かず位置だけ保つ

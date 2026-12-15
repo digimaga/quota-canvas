@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 # 列の組み立ては render と共通の規則 (1 列 = large 1 枚 or small 2 枚)。
-from .render import MAX_COLUMNS as MAX_PANEL_COLUMNS, group_columns
+from .render import MAX_COLUMNS as MAX_PANEL_COLUMNS, DESKTOP_MAX_COLUMNS, DESKTOP_MAX_CELLS, group_columns
 from .accounts import API_KEY_PROVIDERS, ApiAccount, account_identity
 from .i18n import LANGUAGE_CHOICES, t as _translate
 from .notifications import NOTIFICATION_KINDS
@@ -198,6 +198,12 @@ class Layout:
     """画面の配置。panels が空（既定）なら描画側の自動配置に任せる。"""
 
     panels: List[Panel] = field(default_factory=list)
+
+
+@dataclass
+class Desktop:
+    columns: int = 3
+    panels: tuple[Panel, ...] = ()
 
 
 @dataclass
@@ -399,6 +405,7 @@ class ServiceStatus:
 class Config:
     display: Display = field(default_factory=Display)
     layout: Layout = field(default_factory=Layout)
+    desktop: Desktop = field(default_factory=Desktop)
     poll: Poll = field(default_factory=Poll)
     pacing: Pacing = field(default_factory=Pacing)
     history: HistorySettings = field(default_factory=HistorySettings)
@@ -530,7 +537,7 @@ def _build(data: Dict[str, Any], path: Path,
            state: Optional[Tuple[int, int, int, int]] = None) -> Config:
     cfg = Config(path=path, _state=state, _empty=not data)
     for key in data:
-        if key not in ("display", "layout", "poll", "pacing", "history", "providers", "routing",
+        if key not in ("display", "layout", "desktop", "poll", "pacing", "history", "providers", "routing",
                        "service_status", "hooks", "notifications"):
             _unknown(path, key)
 
@@ -570,6 +577,17 @@ def _build(data: Dict[str, Any], path: Path,
                 cfg.layout.panels = _panels(value, "layout.panels", path)
             else:
                 _unknown(path, "layout." + key)
+
+    desktop = data.get("desktop")
+    if desktop is not None:
+        _need_table(desktop, "desktop", path)
+        for key, value in desktop.items():
+            if key == "columns":
+                cfg.desktop.columns = _int_in(value, "desktop.columns", path, 1, DESKTOP_MAX_COLUMNS)
+            elif key == "panels":
+                cfg.desktop.panels = tuple(_panels(value, "desktop.panels", path, DESKTOP_MAX_CELLS))
+            else:
+                _unknown(path, "desktop." + key)
 
     poll = data.get("poll")
     if poll is not None:
@@ -785,7 +803,7 @@ def _worker_order_list(order: Any, path: Path) -> Optional[List[str]]:
     return order
 
 
-def _panels(value: Any, key: str, path: Path) -> List[Panel]:
+def _panels(value: Any, key: str, path: Path, limit: int = MAX_PANEL_COLUMNS) -> List[Panel]:
     """[[layout.panels]] の配列を検証して Panel のリストにする。
 
     上限: 列は最大 MAX_PANEL_COLUMNS (large 1 枚 / 連続する small 2 枚で 1 列)。
@@ -794,15 +812,16 @@ def _panels(value: Any, key: str, path: Path) -> List[Panel]:
     """
     if not isinstance(value, list) or any(not isinstance(v, dict) for v in value):
         raise ConfigError(t("config.panels_not_array", path=path, name=key))
-    panels = [_panel(item, "%s[%d]" % (key, i), path) for i, item in enumerate(value)]
+    panels = [_panel(item, "%s[%d]" % (key, i), path, allow_empty_large=(key == "desktop.panels"))
+              for i, item in enumerate(value)]
     ncols = len(group_columns(panels))
-    if ncols > MAX_PANEL_COLUMNS:
+    if ncols > limit:
         raise ConfigError(t("config.too_many_columns", path=path, name=key,
-                            max=MAX_PANEL_COLUMNS, actual=ncols))
+                            max=limit, actual=ncols))
     return panels
 
 
-def _panel(table: Any, key: str, path: Path) -> Panel:
+def _panel(table: Any, key: str, path: Path, allow_empty_large: bool = False) -> Panel:
     """[[layout.panels]] の 1 要素を検証して Panel にする。main は必須
     (size = "small" の空き枠 main = "" を除く。size を読んでから判定する)。"""
     panel = Panel(main="", subs=None)
@@ -833,7 +852,7 @@ def _panel(table: Any, key: str, path: Path) -> Panel:
         else:
             _unknown(path, key + "." + sub)
     if not panel.main:
-        if panel.size == "small":
+        if panel.size == "small" or (allow_empty_large and "main" in table):
             return panel  # main = "" の small は空き枠: その段は空のまま位置を保つ
         raise ConfigError(t("config.panel_main_required", path=path, name=key))
     return panel
@@ -1348,6 +1367,17 @@ def format_toml(cfg: Config) -> str:
             '# subs = ["claude:5h"]',
             '# size = "large"',
         ]
+    lines += ["", "# デスクトップの配置。未指定ならサービスを自動配置します。",
+              "[desktop]", "columns = %d" % cfg.desktop.columns]
+    for p in cfg.desktop.panels:
+        lines += ["", "[[desktop.panels]]", "main = %s" % json.dumps(p.main, ensure_ascii=False),
+                  'size = "%s"' % p.size]
+        if p.subs is not None:
+            lines.append("subs = %s" % json.dumps(p.subs, ensure_ascii=False))
+        if p.second_bar is not None:
+            lines.append("second_bar = %s" % ("true" if p.second_bar else "false"))
+        if p.second_window is not None:
+            lines.append("second_window = %s" % json.dumps(p.second_window, ensure_ascii=False))
     lines += [
         "",
         "[poll]",
@@ -1608,6 +1638,16 @@ def config_to_dict(cfg: Config) -> Dict[str, Any]:
                  **({} if p.second_window is None
                     else {"second_window": p.second_window})}
                 for p in cfg.layout.panels
+            ],
+        },
+        "desktop": {
+            "columns": cfg.desktop.columns,
+            "panels": [
+                {"main": p.main, "subs": None if p.subs is None else list(p.subs),
+                 "size": p.size,
+                 **({} if p.second_bar is None else {"second_bar": p.second_bar}),
+                 **({} if p.second_window is None else {"second_window": p.second_window})}
+                for p in cfg.desktop.panels
             ],
         },
         "poll": {"interval": cfg.poll.interval, "redraw": cfg.poll.redraw},
