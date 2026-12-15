@@ -115,3 +115,19 @@ def test_empty_large_cell_is_desktop_only():
         config_from_dict({"layout": {"panels": [data]}})
     with pytest.raises(ConfigError):
         config_from_dict({"desktop": {"panels": [{"size": "large"}]}})
+
+
+def test_desktop_empty_cells_and_gaps_are_transparent():
+    specs = [PanelSpec("calendar") for _ in range(11)]
+    image = render_desktop([], NOW, columns=4, layout=specs)
+    assert image.mode == "RGBA"
+    # 右下の空きマス (row=2, col=3) は完全透明
+    empty_x = MARGIN + 3 * (DESKTOP_CELL_W + GAP) + DESKTOP_CELL_W // 2
+    empty_y = AREA_TOP + 2 * (CELL_H + GAP) + CELL_H // 2
+    assert image.getpixel((empty_x, empty_y))[3] == 0
+    # 左上のカード内部は不透明
+    card_x = MARGIN + DESKTOP_CELL_W // 2
+    card_y = AREA_TOP + CELL_H // 2
+    assert image.getpixel((card_x, card_y))[3] == 255
+    # ヘッダー帯は不透明
+    assert image.getpixel((image.width // 2, 20))[3] == 255

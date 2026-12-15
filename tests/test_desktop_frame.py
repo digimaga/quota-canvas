@@ -171,7 +171,7 @@ def test_app_write_renders_desktop_independently(tmp_path, monkeypatch):
     with Image.open(tmp_path / "desktop.png") as actual:
         expected = render_desktop(items, NOW, target_width=1000,
                                   separator=cli.default_separator())
-        assert ImageChops.difference(actual.convert("RGB"), expected).getbbox() is None
+        assert ImageChops.difference(actual.convert("RGBA"), expected.convert("RGBA")).getbbox(alpha_only=False) is None
 
 
 desktop_update = desktop_frame.update

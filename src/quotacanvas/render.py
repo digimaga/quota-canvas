@@ -1551,27 +1551,34 @@ def _draw_calendar(s, box, cards, colors, now, week_start="sunday", small=False)
 
 # -------------------------------------------------------------- card parts --
 
-def _draw_header(s, now, recommendation=None, width=CANVAS_W):
-    # type: (_S, datetime, Optional[str]) -> None
-    cy = HEADER_H / 2.0 + 2
+def _draw_header(s, now, recommendation=None, width=CANVAS_W, pill=False):
+    # type: (_S, datetime, Optional[str], int, bool) -> None
+    if pill:
+        s.rrect((MARGIN, 4, width - MARGIN, HEADER_H), radius=CARD_RADIUS, fill=BG)
+        pad = MARGIN + 14
+        cy = (4 + HEADER_H) / 2.0
+    else:
+        pad = MARGIN
+        cy = HEADER_H / 2.0 + 2
     title = "QuotaCanvas"
-    s.text((MARGIN, cy), title, font=F("w7", 24), fill=TEXT, anchor="lm")
+    s.text((pad, cy), title, font=F("w7", 24), fill=TEXT, anchor="lm")
     clock = _fmt_clock(now)
     clock_f = F("w4", 24)
-    s.text((width - MARGIN, cy), clock, font=clock_f, fill=TEXT_DIM,
+    s.text((width - pad, cy), clock, font=clock_f, fill=TEXT_DIM,
            anchor="rm")
     if recommendation:
         # F1: 「今使う先」の 1 行。タイトルと時計のあいだに中央寄せで描く
         tw = s.textlength(title, font=F("w7", 24))
         cw2 = s.textlength(clock, font=clock_f)
-        max_w = width - 2 * MARGIN - tw - cw2 - 60
+        max_w = width - 2 * pad - tw - cw2 - 60
         if max_w > 0:
             rf, shown = _fit_text(s, recommendation, "w6", 17, max_w, min_size=11)
-            left = MARGIN + tw + 30
-            right = width - MARGIN - cw2 - 30
+            left = pad + tw + 30
+            right = width - pad - cw2 - 30
             s.text(((left + right) / 2.0, cy), shown, font=rf, fill=TEXT_DIM,
                    anchor="mm")
-    s.line((0, HEADER_H, width, HEADER_H), fill=DIVIDER, width=1)
+    if not pill:
+        s.line((0, HEADER_H, width, HEADER_H), fill=DIVIDER, width=1)
 
 
 def _divisions(win):
@@ -2783,14 +2790,14 @@ def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", 
     base_h = AREA_TOP + nrows * CELL_H + (nrows - 1) * GAP + 8
     desired = max(0.5, target_width / base_w) if target_width is not None else 1.0
     scale = min(desired, 3840 / base_w, 3840 / base_h)
-    img = Image.new("RGB", (max(1, round(base_w * scale)), max(1, round(base_h * scale))), BG)
+    img = Image.new("RGBA", (max(1, round(base_w * scale)), max(1, round(base_h * scale))), (0, 0, 0, 0))
     s = _S(img, (0, 0), scale)
     s.percent_colors, s.sep = percent_colors, separator
     s.burn_mode = frozenset(burn_mode or ())
     s.monitor_only = frozenset(monitor_only or ())
     s.credit_in_use = frozenset(credit_in_use or ())
     s.service_status, s.service_status_stale = _service_states(service_status)
-    _draw_header(s, now, recommendation, width=base_w)
+    _draw_header(s, now, recommendation, width=base_w, pill=True)
     small_h = (CELL_H - GAP) / 2.0
     for i, (kind, slots) in enumerate(cols):
         row, col = divmod(i, effective_cols)
