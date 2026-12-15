@@ -1,4 +1,7 @@
-const deepseek = 'deepseek-v4.1-flash';
+const deepseekByProfile = {
+  'opencode-go': 'deepseek-v4.1-flash',
+  opendesign: 'deepseek-v4.1-flash-1214',
+};
 const glm = 'glm-5.3-flash';
 const peakLabel = '（平日ピーク時のみ）';
 
@@ -9,9 +12,9 @@ export function isDeepSeekPeak(date) {
 }
 
 function selectable(profile, model) {
-  return (profile === 'opencode-go' || profile === 'opendesign') &&
-    model?.providerID === profile &&
-    (model.id === deepseek || (profile === 'opencode-go' && model.id === glm));
+  const deepseek = deepseekByProfile[profile];
+  if (!deepseek || model?.providerID !== profile) return false;
+  return model.id === deepseek || (profile === 'opencode-go' && model.id === glm);
 }
 
 export default {

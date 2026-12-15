@@ -36,7 +36,7 @@ Command が環境変数を展開しない場合もあるため、**`$HOME` を�
 
 `worker` は判定・同時本数の単位、`cli` は実行可能ファイルの絶対パス、`cap` はその worker の 1 以上の同時本数です。省略時は cap なし。複数 agent が worker を共有する場合は、設定された最小の cap と `board_keys` の和集合を使います。agent ID は英小文字・数字・ハイフンのみです。`off` は JSON の `true` のときだけ有効で、真偽値以外は警告して無効として扱います。`off: true` または `worker: null` は残量・同時本数の判定を無効にします。既定 worker は `claude → claude`、`codex → codex`、`opencode` と `opencode2 → opencode`、`command-code → commandcode`、`grok → grok`、`devin → swe2`、`pi` と未知の ID は判定なしです。
 
-OpenDesign Go を使う場合は、opencode 側で provider `opendesign` とモデル `opendesign/deepseek-v4.1-flash` を設定し、必要な agent にキー取得を指定できます（既定では何もしません）。
+OpenDesign Go を使う場合は、opencode 側で provider `opendesign` とモデル `opendesign/deepseek-v4.1-flash-1214` を設定し、必要な agent にキー取得を指定できます（既定では何もしません）。
 
 ```json
 {"agents": {"opencode": {"standalone": true, "opendesign_key": {"worker": "opendesign", "command": ["/path/to/print-key"]}}}}
