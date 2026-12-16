@@ -308,6 +308,7 @@ class Routing:
     stale_minutes: int = 20      # fetched_at がこれより古い窓を含むワーカーは stale
     workers: Dict[str, List[str]] = field(default_factory=dict)
     models: Dict[str, RoutingModel] = field(default_factory=dict)
+    prefer: Dict[str, List[str]] = field(default_factory=dict)
     short_over_margin_minutes: Optional[float] = None
     floor_hours: float = 24.0   # 長い窓でリセットまでこれ以上なら floor を適用
     long_over_margin_minutes: float = 120.0
@@ -715,6 +716,8 @@ def _build(data: Dict[str, Any], path: Path,
                 # config --json が併せて返す表示順 (JSON のオブジェクトはキー順を
                 # 保てないため、アプリ向けに順番だけ別キーで運ぶ)
                 order_value = value
+            elif key == "prefer":
+                cfg.routing.prefer = _prefer_map(value, path)
             elif key == "models":
                 models_value = value
             elif key == "model_order":
@@ -1073,6 +1076,20 @@ def _http_url(value: str) -> bool:
     return (parts.scheme in ("http", "https") and bool(parts.hostname)
             and not parts.username and not parts.password
             and not parts.query and not parts.fragment)
+
+def _prefer_map(value: Any, path: Path) -> Dict[str, List[str]]:
+    from .gate import safe_worker_name
+    if not isinstance(value, dict):
+        raise ConfigError(f"{path}: routing.prefer must be a table")
+    out = {}
+    for name, models in value.items():
+        if (not safe_worker_name(name) or not isinstance(models, list)
+                or any(not safe_worker_name(model) for model in models)
+                or len(set(models)) != len(models)):
+            raise ConfigError(f"{path}: invalid routing.prefer group or model list")
+        out[name] = list(models)
+    return out
+
 
 def _model_map(value: Any, path: Path, order: Any = None) -> Dict[str, RoutingModel]:
     from .gate import safe_worker_name
@@ -1489,6 +1506,10 @@ def format_toml(cfg: Config) -> str:
             '# glm = ["glm:5h", "glm:weekly"]',
             '# argon = ["gemini:argon"]',
         ]
+    if cfg.routing.prefer:
+        lines += ["", "[routing.prefer]"]
+        for name, models in cfg.routing.prefer.items():
+            lines.append("%s = %s" % (json.dumps(name), json.dumps(models)))
     for name, model in cfg.routing.models.items():
         lines += ["", "[routing.models.%s]" % json.dumps(name),
                   "workers = %s" % json.dumps(model.workers, ensure_ascii=False),
@@ -1681,6 +1702,8 @@ def config_to_dict(cfg: Config) -> Dict[str, Any]:
             # 並べ替える) ため、line の表示順は worker_order でも運ぶ
             "workers": {name: list(ids) for name, ids in cfg.routing.workers.items()},
             "worker_order": list(cfg.routing.workers),
+            **({"prefer": {name: list(models) for name, models in cfg.routing.prefer.items()}}
+               if cfg.routing.prefer else {}),
             **({"models": {name: {"workers": list(model.workers), "roles": list(model.roles),
                               "invoke": model.invoke, "edit": model.edit, "note": model.note,
                               "enabled": model.enabled}

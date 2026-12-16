@@ -438,8 +438,9 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
         try:
             result = evaluate(payload, cfg.routing, burn or {}, now, previous=previous, off=off)
             payload["routing"] = dict(result.to_dict(), line=format_line(result, now))
-            if cfg.routing.models:
-                payload["routing"]["model_lines"] = format_model_lines(cfg.routing.models, result)
+            if cfg.routing.models or cfg.routing.prefer:
+                payload["routing"]["model_lines"] = format_model_lines(
+                    cfg.routing.models, result, prefer=cfg.routing.prefer)
         except Exception as exc:  # routing の失敗で常駐 run は落とさない (キーを省くだけ)
             logging.getLogger(__name__).warning("routing: %s", exc)
     return payload

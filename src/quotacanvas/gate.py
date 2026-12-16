@@ -1586,13 +1586,52 @@ def model_verdict(name: str, model: Any, result: RoutingResult) -> WorkerResult:
     return replace(picked, name=name)
 
 
+def preferred_models(names: List[str], models: Dict[str, Any],
+                     result: RoutingResult) -> List[WorkerResult]:
+    """Return usable models ordered by verdict, minimum worker slack, then reset."""
+    candidates = []
+    for name in names:
+        model = models.get(name)
+        if model is None or not getattr(model, "enabled", True):
+            continue
+        verdict = model_verdict(name, model, result)
+        if verdict.verdict not in ("boost", "go", "reserve"):
+            continue
+        workers = [result.worker(worker) for worker in model.workers]
+        slacks = [worker.slack for worker in workers if worker.slack is not None]
+        resets = [parse_dt(worker.resets_at) for worker in workers]
+        resets = [reset for reset in resets if reset is not None]
+        slack = min(slacks) if slacks else None
+        reset = min(resets) if resets else None
+        candidates.append((replace(verdict, slack=slack), reset))
+    candidates.sort(key=lambda item: (-VERDICT_RANK[item[0].verdict],
+                                      item[0].slack is None,
+                                      -(item[0].slack or 0),
+                                      item[1] is None,
+                                      item[1].timestamp() if item[1] else 0))
+    return [item[0] for item in candidates]
+
+
+def format_prefer_line(prefer: Dict[str, List[str]], models: Dict[str, Any],
+                       result: RoutingResult) -> str:
+    groups = []
+    for group, names in prefer.items():
+        choices = preferred_models(names, models, result)
+        labels = ["%s(%s%s)" % (item.name, item.verdict,
+                  ",余り%+d" % item.slack if item.slack is not None else "")
+                  for item in choices]
+        groups.append(group + "=" + (" > ".join(labels) if labels else "なし"))
+    return "prefer: " + " ".join(groups)
+
+
 def format_model_lines(models: Dict[str, Any], result: RoutingResult,
-                       lang: Optional[str] = None) -> List[str]:
+                       lang: Optional[str] = None,
+                       prefer: Optional[Dict[str, List[str]]] = None) -> List[str]:
     # enabled = false のモデルは行にも review 候補にも出さない (設定としては残る)
     models = {name: model for name, model in models.items()
               if getattr(model, "enabled", True)}
     if not models:
-        return []
+        return [format_prefer_line(prefer, models, result)] if prefer else []
     _set_lang(lang)
     lines = [t("routing.models.header")]
     available = []
@@ -1620,6 +1659,8 @@ def format_model_lines(models: Dict[str, Any], result: RoutingResult,
                                                  reverse=True)]
         key = "routing.models.review_one" if len(names) == 1 else "routing.models.review_many"
         lines.append(t(key, n=len(names), names=", ".join(names)))
+    if prefer:
+        lines.append(format_prefer_line(prefer, models, result))
     return lines
 
 def _set_lang(lang: Optional[str]) -> None:

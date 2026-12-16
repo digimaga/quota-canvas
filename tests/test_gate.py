@@ -3111,3 +3111,69 @@ def test_parse_until_falls_back_when_regional_zone_unavailable(monkeypatch, fail
 def test_parse_until_posix_tz_does_not_raise(monkeypatch):
     monkeypatch.setenv('TZ', 'JST-9')
     assert gate.parse_until('18:00', datetime(2026, 6, 1, 12, tzinfo=timezone.utc)) is not None
+
+
+def test_preferred_models_order_and_filters():
+    from quotacanvas.config import RoutingModel
+
+    names = ["tie2", "tie1", "later", "no_reset", "less", "no_slack", "reserve", "boost",
+             "stopped", "unknown", "disabled", "missing", "combined"]
+    models = {name: RoutingModel([name], ["impl"]) for name in names if name != "missing"}
+    models["disabled"].enabled = False
+    models["combined"].workers = ["tie1", "less"]
+    result = RoutingResult(workers=[
+        WorkerResult("tie1", "go", "", slack=10, resets_at="2026-01-01T01:00:00Z"),
+        WorkerResult("tie2", "go", "", slack=10, resets_at="2026-01-01T01:00:00Z"),
+        WorkerResult("later", "go", "", slack=10, resets_at="2026-01-01T02:00:00Z"),
+        WorkerResult("no_reset", "go", "", slack=10),
+        WorkerResult("less", "go", "", slack=3),
+        WorkerResult("no_slack", "go", ""),
+        WorkerResult("reserve", "reserve", "", slack=99),
+        WorkerResult("boost", "boost", "", slack=-5),
+        WorkerResult("stopped", "stop", ""),
+        WorkerResult("unknown", "unknown", ""),
+        WorkerResult("disabled", "boost", ""),
+    ])
+    choices = gate.preferred_models(names, models, result)
+    assert [item.name for item in choices] == ["boost", "tie2", "tie1", "later", "no_reset", "combined", "less", "no_slack", "reserve"]
+    assert choices[5].slack == 3
+    line = gate.format_prefer_line({"group": names, "empty": ["stopped"]}, models, result)
+    assert line.startswith("prefer: group=boost(boost,余り-5) > tie2(go,余り+10)")
+    assert "no_slack(go)" in line and line.endswith("empty=なし")
+
+
+def test_prefer_config_roundtrip_and_validation():
+    settings = config_from_dict({"routing": {"prefer": {"group": ["one", "two"]}}})
+    assert load_config_from_text(format_toml(settings)).routing.prefer == {"group": ["one", "two"]}
+    assert config_from_dict(config_to_dict(settings)).routing.prefer == settings.routing.prefer
+    assert config_from_dict({}).routing.prefer == {}
+    assert "prefer" not in config_to_dict(config_from_dict({}))["routing"]
+    for invalid in ([], {"group": "one"}, {"group": ["one", "one"]}, {"bad group": []}):
+        with pytest.raises(ConfigError):
+            config_from_dict({"routing": {"prefer": invalid}})
+
+
+def test_prefer_line_and_pick_cli(monkeypatch, capsys):
+    from quotacanvas import cli
+    settings = config_from_dict({"routing": {"enabled": True,
+        "models": {"first": {"workers": ["w"], "roles": ["review"]}},
+        "prefer": {"group": ["first"], "empty": ["absent"]}}})
+    result = RoutingResult(workers=[WorkerResult("w", "boost", "", slack=15)])
+    monkeypatch.setattr(cli, "_load_gate_status", lambda args, cfg: ("ok", {}, "", Path("status")))
+    monkeypatch.setattr(gate, "evaluate", lambda *args, **kwargs: result)
+    monkeypatch.setattr(gate, "load_burn", lambda *args: {})
+    monkeypatch.setattr(gate, "load_off", lambda *args: set())
+    args = SimpleNamespace(json=False)
+    assert cli._cmd_routing_line(args, settings) == 0
+    output = capsys.readouterr().out
+    assert "review:" in output and "prefer: group=first(boost,余り+15) empty=なし" in output
+    assert output.index("review:") < output.index("prefer:")
+    assert cli._cmd_routing_pick(SimpleNamespace(group="group"), settings) == 0
+    assert capsys.readouterr().out == "first\n"
+    assert cli._cmd_routing_pick(SimpleNamespace(group="empty"), settings) == 3
+    assert capsys.readouterr().out == ""
+    assert cli._cmd_routing_pick(SimpleNamespace(group="missing"), settings) == 2
+    assert capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["routing", "pick"])
+    assert exc.value.code == 2

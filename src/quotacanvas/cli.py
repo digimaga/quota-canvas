@@ -1752,19 +1752,42 @@ def _cmd_routing_line(args, cfg: Config) -> int:
             if line:
                 print(line)
                 model_result = gate.RoutingResult(workers=_stale_stop_workers(data, cfg, now))
-                for model_line in gate.format_model_lines(cfg.routing.models, model_result, lang):
+                for model_line in gate.format_model_lines(cfg.routing.models, model_result, lang, cfg.routing.prefer):
                     print(model_line)
             return 0
         result = gate.evaluate(data, cfg.routing, gate.load_burn(gate.BURN_PATH, now), now,
                                previous=data.get("routing"), off=gate.load_off(gate.OFF_PATH))
         line = gate.format_line(result, now, lang)
-        if line:  # 対象ワーカーが 1 つでもあれば出る (no_agent の stop を含む)
+        if line:
             print(line)
-            for model_line in gate.format_model_lines(cfg.routing.models, result, lang):
+        if line or cfg.routing.prefer:
+            for model_line in gate.format_model_lines(cfg.routing.models, result, lang, cfg.routing.prefer):
                 print(model_line)
     except Exception as exc:  # 判定できないときも起動は止めない (fail-open)
         print("routing: %s" % str(exc).replace("\n", " ").replace("\r", " "), file=sys.stderr)
     return 0
+
+
+def _cmd_routing_pick(args, cfg: Config) -> int:
+    if args.group not in cfg.routing.prefer:
+        print("routing pick: 未定義のグループ: %s" % args.group, file=sys.stderr)
+        return 2
+    if not cfg.routing.enabled:
+        return 3
+    try:
+        state, data, _detail, _path = _load_gate_status(args, cfg)
+        if state != "ok":
+            return 3
+        now = gate.now_local()
+        result = gate.evaluate(data, cfg.routing, gate.load_burn(gate.BURN_PATH, now), now,
+                               previous=data.get("routing"), off=gate.load_off(gate.OFF_PATH))
+        choices = gate.preferred_models(cfg.routing.prefer[args.group], cfg.routing.models, result)
+        for choice in choices:
+            print(choice.name)
+        return 0 if choices else 3
+    except Exception as exc:
+        print("routing pick: %s" % str(exc).replace("\n", " ").replace("\r", " "), file=sys.stderr)
+        return 3
 
 
 def _cmd_routing_check(args, cfg: Config) -> int:
@@ -1881,14 +1904,14 @@ def _cmd_routing_hook(args, cfg: Config) -> int:
             line = _stale_line_with_disabled(detail, path, data, cfg, now, lang)
             if line:
                 result = gate.RoutingResult(workers=_stale_stop_workers(data, cfg, now))
-                lines = [line] + gate.format_model_lines(cfg.routing.models, result, lang)
+                lines = [line] + gate.format_model_lines(cfg.routing.models, result, lang, cfg.routing.prefer)
                 _print_hook_context(args.event, "\n".join(lines))
             return 0
         result = gate.evaluate(data, cfg.routing, gate.load_burn(gate.BURN_PATH, now), now,
                                previous=data.get("routing"), off=gate.load_off(gate.OFF_PATH))
         line = gate.format_line(result, now, lang)
         if line:
-            lines = [line] + gate.format_model_lines(cfg.routing.models, result, lang)
+            lines = [line] + gate.format_model_lines(cfg.routing.models, result, lang, cfg.routing.prefer)
             _print_hook_context(args.event, "\n".join(lines) + "\n\n" + t("routing.hook.rules"))
     except Exception:
         pass  # 判定できないときもセッション開始は止めない (fail-open、無出力)
@@ -2146,6 +2169,8 @@ def _cmd_routing(args, cfg: Config) -> int:
         return _cmd_routing_local_check(args, cfg)
     if args.routing_cmd == "line":
         return _cmd_routing_line(args, cfg)
+    if args.routing_cmd == "pick":
+        return _cmd_routing_pick(args, cfg)
     if args.routing_cmd == "check":
         return _cmd_routing_check(args, cfg)
     if args.routing_cmd == "mode":
@@ -2412,6 +2437,9 @@ def main(argv=None) -> int:
     p_line = routing_subs.add_parser("line", parents=[routing_common],
                                      help=t("cli.help.routing_line"))
     p_line.add_argument("--json", action="store_true", help="print the result as JSON")
+    p_pick = routing_subs.add_parser("pick", parents=[routing_common],
+                                     help="list available models in preference order")
+    p_pick.add_argument("group", metavar="GROUP")
     p_check = routing_subs.add_parser("check", parents=[routing_common],
                                       help=t("cli.help.routing_check"))
     p_check.add_argument("name", metavar="NAME", help="worker name, e.g. glm")

@@ -318,6 +318,8 @@ models: (roles impl=implementation review=review consult=consultation; verdict i
 review: 1 available (reviewer). No reviewer is available for changes implemented by this model
 ```
 
+Configure equivalent model groups with `[routing.prefer]`, for example `group = ["model-a", "model-b"]`. The `routing line` output adds a `prefer:` line after the review candidates. Models that are disabled, stopped, unknown or absent from the ledger are excluded. Remaining models are ordered by verdict, minimum worker slack, earliest worker reset, then configuration order. `quota-canvas routing pick group` prints the ordered model names, exits 3 when none are available, and exits 2 for an unknown group. Stale status is treated as unavailable.
+
 Each model uses its worst worker verdict; an unavailable worker is `?` and counts as available for review. A known `stop` takes precedence over unknown workers. `routing check` accepts model names as well as worker names, with workers taking precedence on a name collision. The daemon stores the extra lines in `routing.model_lines`, leaving `routing.line` unchanged.
 
 #### Verdicts
