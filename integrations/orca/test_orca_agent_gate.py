@@ -135,28 +135,19 @@ class GateTests(unittest.TestCase):
         self.assertIn("強制起動", result.stderr)
         self.assertIsNone(self.called()["force"])
 
-    def test_command_code_model_schedule_and_force(self):
+    def test_command_code_model_default_and_force(self):
         self.config["agents"]["command-code"] = {"cli": str(self.cli)}
         self.save_config()
-        glm = "z-ai/glm-5.3-flash"
         deepseek = "deepseek/deepseek-v4.1-flash"
-        cases = [("2026-11-16T00:59", deepseek), ("2026-11-16T01:00", glm),
-                 ("2026-11-16T03:59", glm), ("2026-11-16T04:00", deepseek),
-                 ("2026-11-16T05:59", deepseek), ("2026-11-16T06:00", glm),
-                 ("2026-11-16T09:59", glm), ("2026-11-16T10:00", deepseek),
-                 ("2026-11-20T08:00", glm), ("2026-11-21T02:00", deepseek),
-                 ("2026-11-22T08:00", deepseek)]
-        for now, model in cases:
-            with self.subTest(now=now):
-                result = self.run_gate("command-code", ["--resume", "session"], ORCA_GATE_NOW=now,
-                                       ORCA_GATE_FORCE="1", CHECK_EXIT="3")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.called()["argv"], ["-m", model, "--resume", "session"])
-                self.assertIn("model=" + model, (self.home / ".local/state/orca-agent-gate/launch.log")
-                              .read_text().splitlines()[-1])
-        result = self.run_gate("command-code", ORCA_GATE_NOW="2026-11-16T02:00")
+        result = self.run_gate("command-code", ["--resume", "session"],
+                               ORCA_GATE_FORCE="1", CHECK_EXIT="3")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.called()["argv"], ["-m", glm])
+        self.assertEqual(self.called()["argv"], ["-m", deepseek, "--resume", "session"])
+        self.assertIn("model=" + deepseek, (self.home / ".local/state/orca-agent-gate/launch.log")
+                      .read_text().splitlines()[-1])
+        result = self.run_gate("command-code")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.called()["argv"], ["-m", deepseek])
 
     def test_command_code_respects_explicit_model_and_config(self):
         self.config["agents"]["command-code"] = {"cli": str(self.cli)}
@@ -164,17 +155,17 @@ class GateTests(unittest.TestCase):
         log = self.home / ".local/state/orca-agent-gate/launch.log"
         for args in (["-m", "chosen"], ["-mchosen"], ["--model", "chosen"], ["--model=chosen"]):
             with self.subTest(args=args):
-                result = self.run_gate("command-code", args, ORCA_GATE_NOW="2026-11-16T02:00")
+                result = self.run_gate("command-code", args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.called()["argv"], args)
                 self.assertNotIn(" model=", log.read_text().splitlines()[-1])
         self.config["agents"]["command-code"]["auto_model"] = False
         self.save_config()
-        result = self.run_gate("command-code", ["hello"], ORCA_GATE_NOW="2026-11-16T02:00")
+        result = self.run_gate("command-code", ["hello"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.called()["argv"], ["hello"])
         self.assertNotIn(" model=", log.read_text().splitlines()[-1])
-        result = self.run_gate("codex", ["hello"], ORCA_GATE_NOW="2026-11-16T02:00")
+        result = self.run_gate("codex", ["hello"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.called()["argv"], ["hello"])
         self.assertNotIn(" model=", log.read_text().splitlines()[-1])
@@ -189,7 +180,7 @@ class GateTests(unittest.TestCase):
         for command in commands:
             with self.subTest(command=command):
                 args = [command, "example"]
-                result = self.run_gate("command-code", args, ORCA_GATE_NOW="2026-11-16T02:00")
+                result = self.run_gate("command-code", args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.called()["argv"], args)
                 self.assertNotIn(" model=", log.read_text().splitlines()[-1])
@@ -200,7 +191,7 @@ class GateTests(unittest.TestCase):
                      ["--", "acp"], ["--no-auto-update", "--", "acp"],
                      ["--name", "acp", "--", "config", "--model=ignored"]):
             with self.subTest(args=args):
-                result = self.run_gate("command-code", args, ORCA_GATE_NOW="2026-11-16T02:00")
+                result = self.run_gate("command-code", args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.called()["argv"], args)
                 self.assertNotIn(" model=", log.read_text().splitlines()[-1])
@@ -208,17 +199,17 @@ class GateTests(unittest.TestCase):
                      ["hello", "--", "acp"], ["--", "hello", "acp"],
                      ["--", "--model", "acp"]):
             with self.subTest(args=args):
-                result = self.run_gate("command-code", args, ORCA_GATE_NOW="2026-11-16T02:00")
+                result = self.run_gate("command-code", args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.called()["argv"], ["-m", "z-ai/glm-5.3-flash", *args])
-                self.assertIn(" model=z-ai/glm-5.3-flash", log.read_text().splitlines()[-1])
+                self.assertEqual(self.called()["argv"], ["-m", "deepseek/deepseek-v4.1-flash", *args])
+                self.assertIn(" model=deepseek/deepseek-v4.1-flash", log.read_text().splitlines()[-1])
         for arg in ("-mchosen", "-m", "--model", "--model=chosen"):
             with self.subTest(after_separator=arg):
                 args = ["--", arg]
-                result = self.run_gate("command-code", args, ORCA_GATE_NOW="2026-11-16T02:00")
+                result = self.run_gate("command-code", args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.called()["argv"], ["-m", "z-ai/glm-5.3-flash", *args])
-                self.assertIn(" model=z-ai/glm-5.3-flash", log.read_text().splitlines()[-1])
+                self.assertEqual(self.called()["argv"], ["-m", "deepseek/deepseek-v4.1-flash", *args])
+                self.assertIn(" model=deepseek/deepseek-v4.1-flash", log.read_text().splitlines()[-1])
 
     def test_command_code_option_values_are_not_model_flags(self):
         self.config["agents"]["command-code"] = {"cli": str(self.cli)}
@@ -227,36 +218,26 @@ class GateTests(unittest.TestCase):
                     "--tools-enable", "--effort", "--theme", "--config", "--permission-mode",
                     "--add-dir", "--base", "--mod", "--mod-option", "--skill")
         optional = ("-r", "--resume", "--sessions", "-p", "--print", "-w", "--worktree", "--cloud")
-        model = ["-m", "z-ai/glm-5.3-flash"]
+        model = ["-m", "deepseek/deepseek-v4.1-flash"]
         for option in required:
             for value in ("-models", "--"):
                 with self.subTest(option=option, value=value):
                     args = [option, value, "hello"]
-                    result = self.run_gate("command-code", args, ORCA_GATE_NOW="2026-11-16T02:00")
+                    result = self.run_gate("command-code", args)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(self.called()["argv"], model + args)
             with self.subTest(option=option, followed_by_model=True):
                 args = [option, "-models", "-m", "chosen"]
-                result = self.run_gate("command-code", args, ORCA_GATE_NOW="2026-11-16T02:00")
+                result = self.run_gate("command-code", args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.called()["argv"], args)
         for option in optional:
             for args, expected in (([option, "-models"], [option, "-models"]),
                                    ([option, "session", "hello"], model + [option, "session", "hello"])):
                 with self.subTest(option=option, args=args):
-                    result = self.run_gate("command-code", args, ORCA_GATE_NOW="2026-11-16T02:00")
+                    result = self.run_gate("command-code", args)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(self.called()["argv"], expected)
-
-    def test_command_code_invalid_now_uses_actual_utc(self):
-        module = runpy.run_path(str(GATE))
-        model = module["command_code_model"]
-        with patch.dict(model.__globals__, {"datetime": unittest.mock.Mock(wraps=datetime)}) as scope:
-            scope["datetime"].now.return_value = datetime(2026, 11, 16, 2, tzinfo=timezone.utc)
-            for value in ("invalid", "2026-11-16T2:00", "2026-11-16T02:00Z", "2026-02-30T02:00"):
-                with self.subTest(value=value), patch.dict(os.environ, {"ORCA_GATE_NOW": value}):
-                    self.assertEqual(model(), "z-ai/glm-5.3-flash")
-            scope["datetime"].now.assert_called_with(timezone.utc)
 
     def test_cap_and_dead_pid_cleanup(self):
         self.config["agents"]["codex"]["cap"] = 1

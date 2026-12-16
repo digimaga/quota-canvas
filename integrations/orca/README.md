@@ -56,8 +56,8 @@ cap を設定すると `~/.local/state/orca-agent-gate/<worker>/<pid>` に起動
 
 Devin は `--model` がないとき `devin_model`（既定 `swe-2-high`）を追加します。指定済みモデルは `devin_allowed_models`（上記の6種類が既定）で照合し、許可外なら停止します。`acp` サブコマンドの場合は追加する `--model` を `acp` の直後に置きます。値のない `--model` は強制起動時も拒否します。`--model=value` 形式にも対応し、`--` 以降はプロンプトとして保持します。`off` はモデルの検査を無効化しません。
 
-Command Code はモデル指定がない場合、UTC 平日の 01:00〜04:00 と 06:00〜10:00（終了時刻を除く）に `z-ai/glm-5.3-flash`、それ以外は `deepseek/deepseek-v4.1-flash`（DeepSeek V4.1 Flash の 1214 版も同一モデル ID）を追加します。強制起動時も同じです。`-m MODEL`、`-mMODEL`、`--model MODEL`、`--model=MODEL` を指定済みとみなし、`--` 以降は判定しません。先頭引数が `acp`、`mcp` などのサブコマンドなら自動追加しません。
-`agents.command-code.auto_model` を `false` にすると無効になります。試験時は `ORCA_GATE_NOW=YYYY-MM-DDTHH:MM` で UTC の時刻を指定できます。不正な値は無視します。
+Command Code はモデル指定がない場合、終日 `deepseek/deepseek-v4.1-flash`（DeepSeek V4.1 Flash の 1214 版も同一モデル ID）を追加します。強制起動時も同じです。`-m MODEL`、`-mMODEL`、`--model MODEL`、`--model=MODEL` を指定済みとみなし、`--` 以降は判定しません。先頭引数が `acp`、`mcp` などのサブコマンドなら自動追加しません。
+`agents.command-code.auto_model` を `false` にすると無効になります。
 自動追加したモデルは `launch.log` に記録します。起動後にユーザーが `/model` で切り替えた分は見ません。
 
 ## 一時的な回避と限界
