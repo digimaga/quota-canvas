@@ -194,6 +194,12 @@ argv = []
 # note = "差分は commit 前にレビューする"
 # enabled = false
 
+# 振り分けの優先順（グループ名 → モデル名の配列）。同じグループ内のモデルを、
+# 判定ランク → 余り → リセット早 → リスト順で先行させます（quota-canvas routing pick 等）。
+# [routing.prefer]
+# deepseek = ["model-a", "model-b"]
+# review_mid = ["reviewer-a", "reviewer-b"]
+
 # 取得するプロバイダ。false にしたものは取得しません。
 # color でそのサービスのテーマ色（バーとサービス名の横のドット）を変えられます。
 # 省略したときは既定のブランド色（claude=#D97757 など）が使われます。
