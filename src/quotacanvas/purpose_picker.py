@@ -22,6 +22,10 @@ REVIEW = (
     "統合差分・テスト結果・要件と確認点を使い、差分と直接の呼び出し元 5 ファイルまでを読み取る。"
     "テストは再実行せず、40 行まで。指摘は必須（再現条件と実害）／任意／既存に分類する。"
 )
+CONSULT = (
+    "相談では、渡された問い・選択肢・根拠の場所を自分で読み、親の案に合わせず、"
+    "推奨と理由、親が見落としている点、反対の立場からの懸念を 30 行以内で返す。"
+)
 
 
 @dataclass(frozen=True)
@@ -108,7 +112,8 @@ class Purpose:
 
 DEEPSEEK = (("ccds", "dsgo"), ("odds",))
 PURPOSES = {
-    "investigate": Purpose("調査", (("glm",), ("luna",), ("swe2f", "hy4f")), volume=True,
+    # DeepSeek first: it answers in about a third of GLM's time (measured 2026-12-21).
+    "investigate": Purpose("調査", (("ccds", "dsgo"), ("glm",), ("luna",), ("swe2f", "hy4f")), volume=True,
                            scope="短い確認・ログ要点・読解"),
     "impl_light": Purpose("軽実装", DEEPSEEK, write=True, volume=True, scope="局所的な軽実装"),
     "impl_fixed": Purpose("中実装・仕様固定", DEEPSEEK, write=True, volume=True,
@@ -296,6 +301,8 @@ def choose(key, args, state, now):
         prompt += "読み取り専用で作業する。"
     if purpose.review:
         prompt += REVIEW
+    if key == "consult":
+        prompt += CONSULT
     if name == "helium":
         prompt += "単一機能の差分に範囲を限定する。"
     if why:

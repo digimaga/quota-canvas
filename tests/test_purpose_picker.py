@@ -67,13 +67,43 @@ def test_full_catalog_and_unknown_purpose_bypass_status_load(monkeypatch, capsys
 def test_investigation_burn_and_stop():
     state = snapshot(glm=slot("boost", slack=95),
                      luna=slot("boost", slack=-19, burn_until="until_reset"))
-    # GLM stays first for investigation: a burn on the weaker Luna does not
-    # outrank the row above it.
+    # GLM stays ahead of Luna for investigation: a burn on the weaker Luna
+    # does not outrank the row above it.
     assert choose("investigate", state)[0]["name"] == "glm"
     state["models"]["glm"]["verdict"] = "stop"
     result, _ = choose("investigate", state)
     assert result["name"] == "luna"
     assert "使い切り指定" in result["reason"]
+
+
+def test_investigation_prefers_deepseek_then_glm():
+    # DeepSeek reports faster than GLM, so it leads while it has quota.
+    state = snapshot(dsgo=slot(slack=1), glm=slot("boost", slack=95))
+    picked, _ = choose("investigate", state)
+    assert picked["name"] == "dsgo"
+    assert "--write" not in picked["cli"]
+    assert "読み取り専用で作業する。" in picked["prompt"]
+    assert choose("investigate", state, skip="dsgo")[0]["name"] == "glm"
+    state["models"]["dsgo"]["verdict"] = "reserve"
+    assert choose("investigate", state)[0]["name"] == "glm"
+    for verdict in ("stop", "unknown"):
+        state = snapshot(ccds=slot(verdict), glm=slot())
+        assert choose("investigate", state)[0]["name"] == "glm"
+    assert choose("investigate", snapshot(ccds=slot(), glm=slot()))[0]["name"] == "ccds"
+    # The DeepSeek row leaves the free row's slack-first order untouched.
+    state = snapshot(swe2f=slot(slack=10), hy4f=slot("boost", slack=0))
+    assert choose("investigate", state)[0]["name"] == "swe2f"
+
+
+def test_only_consultation_asks_for_an_independent_opinion():
+    state = snapshot(astra=slot(), glm=slot())
+    consult, _ = choose("consult", state)
+    assert purpose_picker.CONSULT in consult["prompt"]
+    assert purpose_picker.CONSULT not in choose("investigate", state)[0]["prompt"]
+    # The adviser comes from another family than the parent while one is available.
+    state = snapshot(opus=slot(slack=50), astra=slot(slack=1))
+    assert choose("consult", state, parent="claude")[0]["name"] == "astra"
+    assert choose("consult", state, parent="codex")[0]["name"] == "opus"
 
 
 def test_expired_burn_and_unknown_never_win():
