@@ -1081,6 +1081,47 @@ def test_use_credits_does_not_lift_below_floor_with_quota_left():
     assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "below_floor")
 
 
+def test_active_burn_uses_credits_below_floor_and_shows_paid_credits():
+    data = status(win("codex:weekly", "codex", "over", 1.0),
+                  win("codex:5h", "codex", "over", 54.0), balances=balance())
+    result = evaluate(data, cfg(workers={"codex": ["codex:*"]}, use_credits=["codex"]),
+                      {"codex": NOW + timedelta(hours=1)}, NOW)
+    worker = result.worker("codex")
+    assert (worker.verdict, worker.reason) == ("go", "credits")
+    assert worker.burn_until is not None
+    line = format_line(result, NOW, "ja")
+    assert "codex=go(1%" in line
+    assert "クレジット使用" in line and "使い切り" in line
+
+
+@pytest.mark.parametrize("use_credits, balances, until", [
+    ([], balance(), NOW + timedelta(hours=1)),
+    (["codex"], [], NOW + timedelta(hours=1)),
+    (["codex"], balance(amount=0), NOW + timedelta(hours=1)),
+    (["codex"], balance(amount=-1), NOW + timedelta(hours=1)),
+    (["codex"], balance(stale_error="offline"), NOW + timedelta(hours=1)),
+    (["codex"], [balance()[0] | {"label": "プラン利用枠"}], NOW + timedelta(hours=1)),
+    (["codex"], balance(), NOW - timedelta(minutes=1)),
+    (["codex"], balance(), gate.BurnTarget(NOW + timedelta(hours=1), "codex:weekly")),
+])
+def test_below_floor_credit_rescue_requires_active_burn_and_valid_balance(use_credits, balances, until):
+    # 長い窓のリセットが先に移動した BurnTarget は、期限内でも使い切りを終了する。
+    data = status(win("codex:weekly", "codex", "over", 1.0), balances=balances)
+    result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]}, use_credits=use_credits),
+                      {"codex": until}, NOW)
+    worker = result.worker("codex")
+    assert (worker.verdict, worker.reason) == ("stop", "below_floor")
+
+
+def test_below_floor_credit_rescue_keeps_another_provider_stopped():
+    data = status(win("codex:weekly", "codex", "over", 1.0),
+                  win("glm:weekly", "glm", "exhausted", 0), balances=balance())
+    result = evaluate(data, cfg(workers={"mix": ["codex:weekly", "glm:weekly"]},
+                                use_credits=["codex", "glm"]),
+                      {"mix": gate.BURN_UNTIL_RESET}, NOW)
+    assert (result.worker("mix").verdict, result.worker("mix").reason) == ("stop", "exhausted")
+
+
 def test_use_credits_line_shows_paid_credits():
     data = status(win("codex:weekly", "codex", "exhausted", 0.0), balances=balance())
     result = evaluate(data, cfg(workers={"codex": ["codex:weekly"]},

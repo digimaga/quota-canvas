@@ -1449,30 +1449,37 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
                                         windows=[w["id"] for w in matched],
                                         provider=_one_provider(providers)))
             continue
+        until = burn.get(name)
+        # ローカル枠の待ち・満杯は実測なので使い切りで変更しない。
+        deadline = _burn_deadline(until)
+        active = ((until == BURN_UNTIL_RESET or
+                   (deadline is not None and deadline > to_local(now)))
+                  and not local_only_worker(patterns)
+                  and name not in reset_expired_burns(status, routing_cfg, {name: until}, now))
+        floor_credits = []
         use_credits = set(getattr(routing_cfg, "use_credits", None) or ())
         if use_credits and providers and all(p in use_credits for p in providers):
             adjusted = []
             for candidate, candidate_verdict, candidate_reason in judged:
                 remaining = norm_remaining(candidate.get("remaining"))
                 provider = candidate.get("provider")
+                below_floor = active and candidate_reason == "below_floor"
                 if (candidate_verdict == "stop"
-                        and (candidate_reason == "exhausted" or (remaining is not None and remaining <= 0))
+                        and (below_floor or candidate_reason == "exhausted"
+                             or (remaining is not None and remaining <= 0))
                         and provider in providers and _credit_balance(status, provider) is not None):
                     candidate_verdict, candidate_reason = "go", "credits"
+                    if below_floor:
+                        floor_credits.append((candidate, candidate_verdict, candidate_reason))
                 adjusted.append((candidate, candidate_verdict, candidate_reason))
             judged = adjusted
         picked, (slack, slack_window) = _pick_worker(judged, matched, now)
         assert picked is not None
         entry, verdict, reason = picked
-        until = burn.get(name)
-        # local 枠だけのワーカーは「使い切りモードで reserve/stop を boost に格上げ」
-        # の対象外 (ローカルサーバーに残量の概念が無く、待ち・満杯は実測なので)。
-        deadline = _burn_deadline(until)
-        active = ((until == BURN_UNTIL_RESET or
-                   (deadline is not None and deadline > to_local(now)))
-                  and not local_only_worker(patterns)
-                  and name not in reset_expired_burns(status, routing_cfg, {name: until}, now))
-        if active and verdict in ("reserve", "go", "boost"):
+        if floor_credits and verdict != "stop":
+            # 継続をクレジットに頼る窓を代表にして、下限にかかった残量を表示する。
+            entry, verdict, reason = min(floor_credits, key=lambda item: item[0]["remaining"])
+        elif active and verdict in ("reserve", "go", "boost"):
             if verdict != "boost":
                 reason = "burn"
             verdict = "boost"
