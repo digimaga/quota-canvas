@@ -561,6 +561,38 @@ def test_advice_text_exhausted_keeps_reset_wording():
     assert "寝るまで" not in text
 
 
+# --- 週間の序盤: 睡眠ありでも 1/7 未満は SPARE にしない -----------------------
+
+
+def test_weekly_early_spare_suppressed_with_sleep():
+    """睡眠帯 (00:00, 08:00) の週間枠、リセットから起きている 6h (6h / 112h)
+    ・used 3% は ON_TRACK に留め、余り・許容幅を省略して「余る」を出さない。"""
+    from quotacanvas.render import advice_text
+
+    reset = datetime(2026, 10, 27, 8, 0, 0, tzinfo=UTC)  # 起床時刻 (08:00) にリセット
+    start = reset - timedelta(days=7)
+    win = grok_weekly(3.0, reset)
+    now = start + timedelta(hours=6)                     # 起きている 6h (< 1/7)
+    pace = compute_pace(win, [], now, tz=UTC, sleep=SLEEP)
+    assert pace.elapsed_fraction == pytest.approx(6 / 112)
+    assert pace.status is PaceStatus.ON_TRACK
+    assert pace.projected_leftover is None
+    assert pace.leftover_tolerance is None
+    text = advice_text(pace, now=now)
+    assert "余る" not in text
+    assert "1日14%ペースで最後まで使える" in text
+    compact = advice_text(pace, compact=True, now=now)
+    assert "余る" not in compact
+    assert "1日 約14%まで" in compact
+
+    # 起きている 16h (ちょうど 1/7 = 16h / 112h) からは SPARE に切り替わる
+    edge = compute_pace(win, [], start + timedelta(hours=16), tz=UTC, sleep=SLEEP)
+    assert edge.elapsed_fraction == pytest.approx(16 / 112)
+    assert edge.status is PaceStatus.SPARE
+    assert edge.projected_leftover is not None
+    assert edge.leftover_tolerance is not None
+
+
 # --- 1日あたりの許容量の表示 (暦の 1 日あたり) ---------------------------------
 
 _ALLOW_NOW = datetime(2026, 10, 26, 14, 4, 0, tzinfo=UTC)

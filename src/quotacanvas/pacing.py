@@ -12,6 +12,10 @@ from .models import Pace, PaceStatus, Sample, Window
 
 _DAY = timedelta(days=1)
 _LONG_WINDOW = timedelta(days=7)     # この長さ以上の窓はペース線 (ideal) 基準で補正する
+# 長い窓の序盤は経過 1/7 未満なら SPARE にしない (週間なら 1 日分・30 日枠なら
+# 約 4.3 日分で、_recent_rate の lookback 比率と同じ)。わずかな使用率差が残り
+# 期間全体へ増幅されて大きな余剰見込みや早すぎる spare / boost になるのを防ぐ。
+_LONG_SPARE_MIN_FRACTION = 1.0 / 7.0
 _BURST_WINDOW = timedelta(hours=2)   # F2: 直近の加速を見る区間
 _PACE_EPS = 1e-9                     # ペース線 (ideal) 比較で許す浮動小数点誤差
 
@@ -411,6 +415,8 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
     allowance = (100.0 - used) / wall_days if wall_days > 0 else None
 
     leftover = 100.0 - projected
+    early_long = (length >= _LONG_WINDOW
+                  and fraction < _LONG_SPARE_MIN_FRACTION - _PACE_EPS)
 
     # 使用率は多くの provider が整数で返すので、実際は最大 1% 多く使っている。週の序盤は
     # 経過が短く 1% の差で速度が大きく変わり、10% → 11% の 1 段で「収まる」から「超過」へ
@@ -437,7 +443,7 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
         status = PaceStatus.EXHAUSTED
     elif exhausts_at is not None:
         status = PaceStatus.OVER
-    elif leftover > tolerance:
+    elif leftover > tolerance and not early_long:
         status = PaceStatus.SPARE
     elif leftover <= tolerance / 2:
         status = PaceStatus.TIGHT
@@ -448,7 +454,8 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
         window=window, status=status, elapsed_fraction=fraction,
         ideal_used_percent=ideal, rate_per_day=rate,
         projected_end_percent=projected, exhausts_at=exhausts_at,
-        projected_leftover=leftover, leftover_tolerance=tolerance,
+        projected_leftover=None if early_long else leftover,
+        leftover_tolerance=None if early_long else tolerance,
         sustainable_per_day=sustainable, adjust_percent=adjust,
         daily_used=_daily_used(window, same_period, start, now, used),
         burst_rate_per_day=burst_rate, burst_exhausts_at=burst_exhausts_at,

@@ -2134,6 +2134,30 @@ def test_spare_hysteresis_and_reset():
     assert evaluate(status(entry), cfg(), {}, NOW, previous=held.to_dict()).workers[0].verdict == "stop"
 
 
+def test_early_long_on_track_without_leftover_is_not_boosted_by_spare_hold(tmp_path):
+    """週間序盤の compute_pace → build_status では status=on_track になり、
+    projected_leftover / leftover_tolerance が省略される。同じ resets_at の
+    spare_holds が残っていても boost に戻さず go にして hold を解除する。"""
+    from quotacanvas.models import ProviderUsage, Window
+    from quotacanvas.pacing import compute_pace
+    from quotacanvas.status import build_status
+
+    reset = NOW + timedelta(days=7) - timedelta(hours=6)  # 経過 6h (< 1/7)
+    w = Window("claude", "weekly", "週間", 2.0, reset, timedelta(days=7))
+    usage = ProviderUsage("claude", "Claude", [w], None, NOW)
+    pace = compute_pace(w, [], NOW)
+    payload = build_status(_engine_cfg(tmp_path), [(usage, pace)], [usage], NOW)
+    item = payload["windows"][0]
+    assert item["status"] == "on_track"
+    assert "projected_leftover" not in item
+    assert "leftover_tolerance" not in item
+
+    previous = {"spare_holds": {item["id"]: item["resets_at"]}}
+    held = evaluate(payload, cfg(), {}, NOW, previous=previous)
+    assert (held.workers[0].verdict, held.workers[0].reason) == ("go", "on_track")
+    assert held.spare_holds == {}
+
+
 @pytest.mark.parametrize("minutes, verdict", [(119, "go"), (120, "go"), (121, "reserve")])
 def test_long_over_near_reset(minutes, verdict):
     reset = NOW + timedelta(days=3)

@@ -329,9 +329,19 @@ def test_missing_rate_uses_used_as_projection():
     pace = compute_pace(win, [], START)
     assert pace.rate_per_day is None
     assert pace.projected_end_percent == 20
-    assert pace.projected_leftover == 80
-    assert pace.leftover_tolerance == 10
-    assert pace.status is PaceStatus.SPARE
+    # 長い窓の序盤 (経過 1/7 未満) は SPARE にせず ON_TRACK、余り・許容幅も省略
+    assert pace.status is PaceStatus.ON_TRACK
+    assert pace.projected_leftover is None
+    assert pace.leftover_tolerance is None
+    # 7 日未満の窓では rate が無いフォールバックは従来どおり SPARE のまま
+    daily = Window("claude", "daily", "daily", 20, START + timedelta(days=1),
+                   timedelta(days=1))
+    fallback = compute_pace(daily, [], START)
+    assert fallback.rate_per_day is None
+    assert fallback.projected_end_percent == 20
+    assert fallback.projected_leftover == 80
+    assert fallback.leftover_tolerance == 10
+    assert fallback.status is PaceStatus.SPARE
 
 
 # --- 使用率の端数を見込んだ枯渇見込み --------------------------------------
@@ -368,6 +378,63 @@ def test_no_cautious_exhausts_for_short_window():
 
 
 # --- 長い利用枠 (7日以上) のペース線補正 -------------------------------------
+
+
+def test_long_window_early_leftover_is_not_spare_until_one_seventh():
+    # 週間: 経過 23h59m (< 1/7 = 24h) は SPARE にせず ON_TRACK、余りは省略
+    early = compute_pace(weekly(2.0), [], START + timedelta(hours=23, minutes=59))
+    assert early.status is PaceStatus.ON_TRACK
+    assert early.projected_leftover is None
+    assert early.leftover_tolerance is None
+    # ちょうど 24h = 1/7 から従来どおり SPARE
+    edge = compute_pace(weekly(2.0), [], START + timedelta(hours=24))
+    assert edge.status is PaceStatus.SPARE
+    assert edge.projected_leftover is not None
+    assert edge.leftover_tolerance is not None
+
+    # 30 日枠: 経過 4 日 (< 30/7) は ON_TRACK、5 日 (>= 30/7) は SPARE
+    reset = START + timedelta(days=30)
+    win = Window("codex", "monthly", "月間", 2.0, reset, timedelta(days=30))
+    monthly_early = compute_pace(win, [], START + timedelta(days=4))
+    assert monthly_early.status is PaceStatus.ON_TRACK
+    assert monthly_early.projected_leftover is None
+    assert monthly_early.leftover_tolerance is None
+    monthly_edge = compute_pace(win, [], START + timedelta(days=5))
+    assert monthly_edge.status is PaceStatus.SPARE
+    assert monthly_edge.projected_leftover is not None
+    assert monthly_edge.leftover_tolerance is not None
+
+    # 7 日未満 (6 日枠) は序盤でも従来どおり SPARE
+    shorter = Window("claude", "weekly", "週間", 1.0,
+                     START + timedelta(days=6), timedelta(days=6))
+    short_early = compute_pace(shorter, [], START + timedelta(hours=12))
+    assert short_early.status is PaceStatus.SPARE
+    assert short_early.projected_leftover is not None
+    assert short_early.leftover_tolerance is not None
+
+
+def test_early_long_keeps_over_tight_exhausted_and_cautious():
+    """週間の序盤 (経過 6h < 1/7) でも OVER / TIGHT / EXHAUSTED と
+    cautious_exhausts_at は従来どおり効く。"""
+    now = START + timedelta(hours=6)
+    # OVER: ペース線 + margin 超え (early_tolerance=4 で margin 約 1.96)
+    over = compute_pace(weekly(6.0), [], now,
+                        early_tolerance=4.0, end_tolerance=2.0)
+    assert over.status is PaceStatus.OVER
+    assert over.exhausts_at is not None
+    # TIGHT: 残り予測 (leftover 2%) が tolerance/2 以下
+    tight = compute_pace(weekly(3.5), [], now)
+    assert tight.status is PaceStatus.TIGHT
+    assert tight.exhausts_at is None
+    # EXHAUSTED: 使用率 100%
+    exhausted = compute_pace(weekly(100.0), [], now)
+    assert exhausted.status is PaceStatus.EXHAUSTED
+    # cautious_exhausts_at: 端数 +1% 込みで尽きる予測は残す
+    cautious = compute_pace(weekly(3.0), [], now)
+    assert cautious.status is PaceStatus.ON_TRACK
+    assert cautious.projected_leftover is None
+    assert cautious.cautious_exhausts_at is not None
+    assert now < cautious.cautious_exhausts_at < RESET
 
 
 def test_weekly_above_pace_line_with_recent_rest_is_over():
