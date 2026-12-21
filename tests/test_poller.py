@@ -14,7 +14,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from quotacanvas import providers, status
-from quotacanvas.cli import RESET_FETCH_DELAY, Poller, ResetFetches
+from quotacanvas.cli import (RESET_FETCH_DELAY, TRANSIENT_RETRY_DELAYS,
+                             Poller, ResetFetches, _mark_retried_resets,
+                             _poll_wait)
 from quotacanvas.config import Config
 from quotacanvas.history import History
 from quotacanvas.i18n import t
@@ -967,3 +969,209 @@ def test_fetch_logs_500_after_429_and_recovery_after_429(
         infos = [r.getMessage() for r in caplog.records
                  if r.levelno == logging.INFO]
         assert infos == ["claude: recovered"]
+
+
+# -------------------------------------------- (D) 429 以外の一時障害リトライ
+
+def _transient_error(pid, now, message="network error"):
+    return replace(_usage(pid, error=message, fetched_at=now), error_kind="transient")
+
+
+def test_transient_error_retries_only_failed_provider_and_recovers(tmp_path, monkeypatch):
+    """network error 時は失敗した provider だけ 30 秒後に取り直し、成功で回復する。"""
+    good_codex = _usage("codex", [_win("codex", "weekly", 100.0)], fetched_at=NOW - timedelta(minutes=10))
+    LastGood(tmp_path / LAST_GOOD).set(good_codex)
+    state = {"codex_ok": False}
+
+    def behavior(pid, now):
+        if pid == "claude":
+            return _usage("claude", [_win("claude", "weekly", 20.0)], fetched_at=now)
+        if state["codex_ok"]:
+            return _usage("codex", [_win("codex", "weekly", 100.0)], fetched_at=now)
+        return _transient_error("codex", now)
+
+    fake = FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path, enabled={"claude", "codex"})
+    usages = poller.fetch(NOW)
+    assert poller.next_transient_retry() == NOW + TRANSIENT_RETRY_DELAYS[0]
+    assert poller.due_transient_retries(NOW + TRANSIENT_RETRY_DELAYS[0] - timedelta(seconds=1)) == set()
+    retry_at = NOW + TRANSIENT_RETRY_DELAYS[0]
+    assert poller.due_transient_retries(retry_at) == {"codex"}
+
+    fake.calls.clear()
+    state["codex_ok"] = True
+    updated = poller.retry_transient(retry_at, usages)
+    assert [c[0] for c in fake.calls] == ["codex"]  # 成功済みの claude は叩かない
+    by_pid = {u.provider: u for u in updated}
+    assert by_pid["codex"].stale_error is None
+    assert by_pid["codex"].fetched_at == retry_at
+    assert by_pid["claude"].fetched_at == NOW
+    assert poller.next_transient_retry() is None
+    assert poller.last_good["codex"].fetched_at == retry_at
+    assert poller.history.samples("codex:weekly") != []
+
+
+def test_transient_retry_backs_off_and_stops_after_limit(tmp_path, monkeypatch):
+    """連続一時障害は 30s -> 60s -> 120s の上限回数で打ち切り、成功でリセットする。"""
+    state = {"ok": False}
+
+    def behavior(pid, now):
+        if state["ok"]:
+            return _usage(pid, [_win(pid, "weekly", 10.0)], fetched_at=now)
+        return _transient_error(pid, now)
+
+    FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path, enabled={"codex"})
+    t0 = NOW
+    usages = poller.fetch(t0)
+    assert poller.next_transient_retry() == t0 + TRANSIENT_RETRY_DELAYS[0]
+
+    t1 = t0 + TRANSIENT_RETRY_DELAYS[0]
+    usages = poller.retry_transient(t1, usages)
+    assert poller.next_transient_retry() == t1 + TRANSIENT_RETRY_DELAYS[1]
+
+    t2 = t1 + TRANSIENT_RETRY_DELAYS[1]
+    usages = poller.retry_transient(t2, usages)
+    assert poller.next_transient_retry() == t2 + TRANSIENT_RETRY_DELAYS[2]
+
+    t3 = t2 + TRANSIENT_RETRY_DELAYS[2]
+    usages = poller.retry_transient(t3, usages)
+    # 上限回数に達したら短期リトライを止め、通常の定期取得でも復活させない
+    assert poller.next_transient_retry() is None
+    poller.fetch(t3 + timedelta(minutes=15))
+    assert poller.next_transient_retry() is None
+
+    # 1 回成功すればリセットされ、再び失敗したときに短期リトライが効く
+    state["ok"] = True
+    t4 = t3 + timedelta(minutes=30)
+    poller.fetch(t4)
+    state["ok"] = False
+    t5 = t4 + timedelta(minutes=15)
+    poller.fetch(t5)
+    assert poller.next_transient_retry() == t5 + TRANSIENT_RETRY_DELAYS[0]
+
+
+@pytest.mark.parametrize("error,error_kind", [
+    ("HTTP 429", "transient"),
+    ("HTTP 401", "relogin"),
+    ("not configured", "unconfigured"),
+    (t("providers.token_expired_refreshing"), "transient"),
+])
+def test_transient_retry_skips_429_relogin_and_auto_refresh(
+        tmp_path, monkeypatch, error, error_kind):
+    def behavior(pid, now):
+        return replace(_usage(pid, error=error, fetched_at=now), error_kind=error_kind)
+
+    FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path, enabled={"codex"})
+    poller.fetch(NOW)
+    assert poller.next_transient_retry() is None
+
+
+def test_transient_retry_respects_disabled_provider_and_poll_wait(tmp_path, monkeypatch):
+    FakeFetch(monkeypatch, lambda pid, now: _transient_error(pid, now))
+    poller = _poller(tmp_path, enabled={"codex"})
+    poller.fetch(NOW)
+    retry_at = poller.next_transient_retry()
+    assert retry_at == NOW + TRANSIENT_RETRY_DELAYS[0]
+    # _poll_wait は sleeping=False のとき retry_at まで待ち時間を縮める
+    assert _poll_wait(60, False, 100.0, 100.0, NOW, 160.0, None, None, None, 1000.0,
+                      retry_at=retry_at) == 30.0
+    assert _poll_wait(60, True, 100.0, 100.0, NOW, 160.0, None, None, None, 1000.0,
+                      retry_at=retry_at) == 60
+    # 設定変更で無効になったらリトライ予定にも対象にも出ない
+    poller.enabled = {"claude"}
+    assert poller.next_transient_retry() is None
+    assert poller.due_transient_retries(retry_at) == set()
+
+
+def test_regular_fetch_does_not_overwrite_pending_transient_retry(tmp_path, monkeypatch):
+    """短い poll.interval の通常取得が失敗しても、進行中の短期再試行予定と回数を消費しない。"""
+    FakeFetch(monkeypatch, lambda pid, now: _transient_error(pid, now))
+    poller = _poller(tmp_path, enabled={"codex"})
+    t0 = NOW
+    usages = poller.fetch(t0)
+    t1 = t0 + TRANSIENT_RETRY_DELAYS[0]
+    assert poller.next_transient_retry() == t1
+
+    usages = poller.retry_transient(t1, usages)
+    t2 = t1 + TRANSIENT_RETRY_DELAYS[1]
+    assert poller.next_transient_retry() == t2
+
+    # t2 より前に通常取得が走って失敗しても、t2 の予定も残り回数もそのまま保つ
+    poller.fetch(t0 + timedelta(seconds=60))
+    assert poller.next_transient_retry() == t2
+
+    usages = poller.retry_transient(t2, usages)
+    t3 = t2 + TRANSIENT_RETRY_DELAYS[2]
+    assert poller.next_transient_retry() == t3
+
+    usages = poller.retry_transient(t3, usages)
+    assert poller.next_transient_retry() is None
+
+
+def test_transient_retry_tracks_only_retried_provider_for_reset_fetches(tmp_path, monkeypatch):
+    """他 provider のリセット境界通過後に codex だけ再試行しても、他 provider を完了扱いにしない。"""
+    boundary = NOW + timedelta(seconds=20)
+    claude_usage = _reset_usage("claude", boundary)
+    state = {"codex_ok": False}
+
+    def behavior(pid, now):
+        if pid == "claude":
+            return replace(claude_usage, fetched_at=now)
+        if state["codex_ok"]:
+            return _usage("codex", [_win("codex", "weekly", 100.0)], fetched_at=now)
+        return _transient_error("codex", now)
+
+    FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path, enabled={"claude", "codex"})
+    fetches = ResetFetches()
+    usages = poller.fetch(NOW)
+    before = list(poller.boundary_usages)
+
+    # claude のリセット境界 (NOW+20s) の直後・境界取得予定 (NOW+50s) より前の NOW+30s に
+    # codex だけ短期再試行が走る
+    retry_at = NOW + TRANSIENT_RETRY_DELAYS[0]
+    state["codex_ok"] = True
+    poller.retry_transient(retry_at, usages)
+    _mark_retried_resets(fetches, before, poller.last_retried_boundary, retry_at)
+    # claude の境界追加取得 (boundary + 30s) は消えずに残る
+    assert fetches.done_pairs() == []
+    assert fetches.next_at(poller.boundary_usages) == boundary + RESET_FETCH_DELAY
+
+
+def test_failed_transient_retry_does_not_cancel_reset_boundary_fetch(tmp_path, monkeypatch):
+    """失敗した短期再試行は、その provider のリセット後 30 秒の追加取得予定を消さない。"""
+    boundary = NOW + timedelta(seconds=20)
+    good = _reset_usage("codex", boundary)
+    LastGood(tmp_path / LAST_GOOD).set(good)
+    FakeFetch(monkeypatch, lambda pid, now: _transient_error(pid, now))
+    poller = _poller(tmp_path, enabled={"codex"})
+    fetches = ResetFetches()
+    usages = poller.fetch(NOW)
+    before = list(poller.boundary_usages)
+
+    # リセット通過後 (NOW+20s) かつ追加取得予定 (NOW+50s) より前の NOW+30s に短期再試行が失敗
+    retry_at = NOW + TRANSIENT_RETRY_DELAYS[0]
+    poller.retry_transient(retry_at, usages)
+    _mark_retried_resets(fetches, before, poller.last_retried_boundary, retry_at)
+    assert fetches.tried_pairs() == []
+    assert fetches.next_at(poller.boundary_usages) == boundary + RESET_FETCH_DELAY
+
+
+def test_transient_retry_appends_usage_when_missing_from_current_list(tmp_path, monkeypatch):
+    """通常一覧に欠けていた provider でも、短期再試行で成功すれば結果へ補完される。"""
+    state = {"ok": False}
+
+    def behavior(pid, now):
+        if state["ok"]:
+            return _usage(pid, [_win(pid, "weekly", 10.0)], fetched_at=now)
+        return _transient_error(pid, now)
+
+    FakeFetch(monkeypatch, behavior)
+    poller = _poller(tmp_path, enabled={"codex"})
+    poller.fetch(NOW)
+    state["ok"] = True
+    merged = poller.retry_transient(NOW + TRANSIENT_RETRY_DELAYS[0], [])
+    assert [u.provider for u in merged] == ["codex"]
+    assert merged[0].stale_error is None

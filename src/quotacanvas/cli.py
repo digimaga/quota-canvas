@@ -57,6 +57,14 @@ log = logging.getLogger("quotacanvas")
 BACKOFF_MIN = timedelta(minutes=2)
 BACKOFF_MAX = timedelta(hours=1)
 BACKOFF_BASE = timedelta(minutes=5)
+# 429 以外の一時障害 (network error / timeout 等) に対する短期再試行の間隔。
+# スリープ復帰やネットワーク切替直後の失敗を poll.interval (15 分) 放置せず
+# 該当 provider だけ取り直す。上限回数に達したら通常の poll.interval へ委ねる。
+TRANSIENT_RETRY_DELAYS = (
+    timedelta(seconds=30),
+    timedelta(seconds=60),
+    timedelta(seconds=120),
+)
 # Burn-in protection: shift the whole picture by a few pixels every few minutes.
 SHIFT_EVERY = timedelta(minutes=3)
 SHIFTS = [(0, 0), (4, 0), (4, 4), (0, 4), (-4, 4), (-4, 0), (-4, -4), (0, -4), (4, -4)]
@@ -89,9 +97,26 @@ def _boundary_usages(cfg: Config, usages: List[ProviderUsage]) -> List[ProviderU
             if u.provider in enabled or u.provider.startswith("local:")]
 
 
+def _mark_retried_resets(reset_fetches: "ResetFetches",
+                         before: List[ProviderUsage],
+                         retried: List[ProviderUsage],
+                         now: datetime) -> None:
+    """短期再試行で実際に成功した provider だけ、過ぎたリセット境界を完了にする。
+
+    取得していない他 provider の前回値を成功扱いせず、また失敗した短期再試行で
+    リセット後 30 秒の追加取得予定を消さない。
+    """
+    succeeded = [u for u in retried if u.error is None and u.stale_error is None]
+    if not succeeded:
+        return
+    pids = {u.provider for u in succeeded}
+    reset_fetches.mark_result([u for u in before if u.provider in pids], succeeded, now)
+
+
 def _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
-               deferred_fetch, local_deadline, reset_at, next_fetch):
-    """次の描画・延期取得・ローカル取得・境界までの待ち時間を返す。"""
+               deferred_fetch, local_deadline, reset_at, next_fetch,
+               retry_at=None):
+    """次の描画・延期取得・ローカル取得・境界・一時障害再試行までの待ち時間を返す。"""
     if sleeping:
         return redraw
     waits = [redraw, max(0.0, next_draw - now_mono),
@@ -102,6 +127,8 @@ def _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
         waits.append(max(0.0, local_deadline - now_mono))
     if reset_at is not None:
         waits.append(max(0.0, (reset_at - now).total_seconds() - (now_mono - mono)))
+    if retry_at is not None:
+        waits.append(max(0.0, (retry_at - now).total_seconds() - (now_mono - mono)))
     return min(waits)
 
 
@@ -420,6 +447,10 @@ class Poller:
         self._failure_since: Dict[str, datetime] = {}
         self._last_failure_attempt: Dict[str, datetime] = {}
         self._auto_refresh_since: Dict[str, datetime] = {}
+        # 429 以外の一時障害 (network error 等) の短期再試行予定と試行回数。
+        self._transient_retry_at: Dict[str, datetime] = {}
+        self._transient_attempts: Dict[str, int] = {}
+        self.last_retried_boundary: List[ProviderUsage] = []
         # 最後にログ出力した失敗理由の公開文言 (provider ごと)。同じ失敗が
         # 続く間の毎周回の log.warning を抑え、変わったときだけ出す。
         self._last_logged_error: Dict[str, str] = {}
@@ -634,18 +665,124 @@ class Poller:
 
     # -------------------------------------------------------------- fetch
 
+    def _active_order(self) -> List[str]:
+        """現在有効な provider ID を REGISTRY + 追加アカウント順で返す。"""
+        enabled = set(self.enabled) if self.enabled is not None else None
+        return [pid for pid in (*providers.REGISTRY,
+                                *(a.id for a in self.accounts.values() if a.enabled))
+                if enabled is None or pid in enabled]
+
+    @staticmethod
+    def _is_transient_retryable(error: Optional[str], error_kind: Optional[str]) -> bool:
+        """429 以外かつ自動更新中ではない一時障害なら True。"""
+        return (bool(error) and error != "HTTP 429"
+                and error_kind == "transient"
+                and not is_auto_refresh_message(error))
+
+    def _record_transient_retry(self, pid: str, error: Optional[str],
+                                error_kind: Optional[str], now: datetime,
+                                *, from_retry: bool) -> None:
+        """一時障害の短期再試行予定を更新する (成功・非一時障害でリセット)。
+
+        通常取得 (from_retry=False) の失敗は初回だけ短期再試行を開始し、進行中や
+        上限到達済みの予定・回数を上書きしない。短期再試行 (from_retry=True) の
+        失敗で段階的に間隔を延ばし、上限回数に達したら予定を外す。
+        """
+        if self._is_transient_retryable(error, error_kind):
+            attempt = self._transient_attempts.get(pid, 0)
+            if not from_retry:
+                if attempt == 0:
+                    self._transient_attempts[pid] = 1
+                    self._transient_retry_at[pid] = now + TRANSIENT_RETRY_DELAYS[0]
+            elif attempt < len(TRANSIENT_RETRY_DELAYS):
+                self._transient_attempts[pid] = attempt + 1
+                self._transient_retry_at[pid] = now + TRANSIENT_RETRY_DELAYS[attempt]
+            else:
+                self._transient_retry_at.pop(pid, None)
+        else:
+            self._transient_retry_at.pop(pid, None)
+            self._transient_attempts.pop(pid, None)
+
+    def next_transient_retry(self) -> Optional[datetime]:
+        """現在有効な provider のうち最も早い短期再試行の予定時刻。無ければ None。"""
+        active = set(self._active_order())
+        times = [at for pid, at in self._transient_retry_at.items() if pid in active]
+        return min(times) if times else None
+
+    def due_transient_retries(self, now: datetime) -> Set[str]:
+        """期限が来た短期再試行対象の provider ID 集合。"""
+        active = set(self._active_order())
+        return {pid for pid, at in self._transient_retry_at.items()
+                if pid in active and at <= now}
+
+    def _apply_fetched(self, pid: str, u: ProviderUsage, now: datetime,
+                       history_windows: list, *, from_retry: bool) -> Tuple[ProviderUsage, bool]:
+        """取得 1 件の結果にエラー処理・last-good・履歴収集・再試行判定を適用する。"""
+        u = self._track_failure(u, now)
+        raw_error, raw_kind = u.error, u.error_kind
+        record_history = False
+        if u.error:
+            if u.error == "HTTP 429":
+                self._start_backoff(u, now)  # 警告は 1 回だけこちらで出す
+                self._last_logged_error[pid] = "HTTP 429"
+            else:
+                self._clear_backoff(pid, now)
+                public_msg = public_error(u.error, u.error_kind)[0]
+                if self._last_logged_error.get(pid) != public_msg:
+                    log.warning("%s: %s", u.provider, public_msg)
+                    self._last_logged_error[pid] = public_msg
+            prev = self.last_good.get(u.provider)
+            if (prev is not None
+                    and u.error_kind in ("relogin", "unconfigured")
+                    and _last_good_expired(prev, now)):
+                # 古い前回値はすべて前の期間のもので、今の残量の根拠にならない。
+                # 0% に繰り越して見せる代わりに、失敗 (要ログイン等) のカードにする。
+                prev = None
+            if prev is not None:
+                # 失敗中も最後の成功データを表示し続ける (経過時間は問わない)。
+                # この周回の失敗情報を添える。保存済みの last_good 本体は成功値のまま。
+                u = replace(prev, stale_error=u.error, error_kind=u.error_kind,
+                            retry_after=u.retry_after, failed_at=u.failed_at,
+                            last_attempt_at=u.last_attempt_at,
+                            auto_refresh_started_at=u.auto_refresh_started_at)
+        else:
+            self._clear_backoff(pid, now)
+            if self._last_logged_error.pop(pid, None) is not None:
+                log.info("%s: recovered", u.provider)
+            self.last_good[u.provider] = u
+            if self.record:
+                self.store.set(u)
+                self.last_good.update(self.store.data)
+                record_history = True
+                # 内訳窓 (part_of 付き) は親窓の表示の一部なので履歴は取らない。
+                # 判定専用の窓 (devin:free / opencode:free) もペースの材料ではないので取らない
+                history_windows.extend(w for w in u.windows if w.part_of is None
+                                       and w.id not in ROUTING_ONLY_WINDOWS)
+        self._record_transient_retry(pid, raw_error, raw_kind, now, from_retry=from_retry)
+        return u, record_history
+
+    @staticmethod
+    def _merge_usages(current: List[ProviderUsage],
+                      updated: Dict[str, ProviderUsage]) -> List[ProviderUsage]:
+        merged = [updated.get(u.provider, u) for u in current]
+        existing = {u.provider for u in current}
+        for pid, usage in updated.items():
+            if pid not in existing:
+                merged.append(usage)
+        return merged
+
     def fetch(self, now: datetime) -> List[ProviderUsage]:
         fetch_enabled: Optional[Set[str]] = \
             set(self.enabled) if self.enabled is not None else None
         # fetch_all と同じ順序 (REGISTRY 順) を保つため、枠を先に計算する。
-        order = [pid for pid in (*providers.REGISTRY,
-                                 *(a.id for a in self.accounts.values() if a.enabled))
-                 if fetch_enabled is None or pid in fetch_enabled]
+        order = self._active_order()
         deferred: Dict[str, ProviderUsage] = {}
         active: Set[str] = set()
         for pid in order:
             if self._backing_off(pid, now):
                 deferred[pid] = self._deferred_usage(pid)
+                self._transient_retry_at.pop(pid, None)
+                self._transient_attempts.pop(pid, None)
                 log.debug("%s: HTTP 429 のバックオフ中のため取得をスキップ", pid)
             else:
                 active.add(pid)
@@ -665,44 +802,8 @@ class Poller:
             u = by_pid.get(pid)
             if u is None:
                 continue
-            u = self._track_failure(u, now)
-            if u.error:
-                if u.error == "HTTP 429":
-                    self._start_backoff(u, now)  # 警告は 1 回だけこちらで出す
-                    self._last_logged_error[pid] = "HTTP 429"
-                else:
-                    self._clear_backoff(pid, now)
-                    public_msg = public_error(u.error, u.error_kind)[0]
-                    if self._last_logged_error.get(pid) != public_msg:
-                        log.warning("%s: %s", u.provider, public_msg)
-                        self._last_logged_error[pid] = public_msg
-                prev = self.last_good.get(u.provider)
-                if (prev is not None
-                        and u.error_kind in ("relogin", "unconfigured")
-                        and _last_good_expired(prev, now)):
-                    # 古い前回値はすべて前の期間のもので、今の残量の根拠にならない。
-                    # 0% に繰り越して見せる代わりに、失敗 (要ログイン等) のカードにする。
-                    prev = None
-                if prev is not None:
-                    # 失敗中も最後の成功データを表示し続ける (経過時間は問わない)。
-                    # この周回の失敗情報を添える。保存済みの last_good 本体は成功値のまま。
-                    u = replace(prev, stale_error=u.error, error_kind=u.error_kind,
-                                retry_after=u.retry_after, failed_at=u.failed_at,
-                                last_attempt_at=u.last_attempt_at,
-                                auto_refresh_started_at=u.auto_refresh_started_at)
-            else:
-                self._clear_backoff(pid, now)
-                if self._last_logged_error.pop(pid, None) is not None:
-                    log.info("%s: recovered", u.provider)
-                self.last_good[u.provider] = u
-                if self.record:
-                    self.store.set(u)
-                    self.last_good.update(self.store.data)
-                    record_history = True
-                    # 内訳窓 (part_of 付き) は親窓の表示の一部なので履歴は取らない。
-                    # 判定専用の窓 (devin:free / opencode:free) もペースの材料ではないので取らない
-                    history_windows.extend(w for w in u.windows if w.part_of is None
-                                           and w.id not in ROUTING_ONLY_WINDOWS)
+            u, recorded = self._apply_fetched(pid, u, now, history_windows, from_retry=False)
+            record_history = record_history or recorded
             result.append(u)
         if record_history:
             self.history.record(history_windows, now)
@@ -722,6 +823,46 @@ class Poller:
             self.boundary_usages.extend(local)
             result.extend(local)
         return result
+
+    def retry_transient(self, now: datetime,
+                        usages: List[ProviderUsage]) -> List[ProviderUsage]:
+        """期限が来た一時障害 provider だけを取り直し、usages と boundary_usages を更新する。"""
+        self.last_retried_boundary = []
+        due = self.due_transient_retries(now)
+        targets: Set[str] = set()
+        for pid in due:
+            if self._backing_off(pid, now):
+                self._transient_retry_at.pop(pid, None)
+                self._transient_attempts.pop(pid, None)
+            else:
+                targets.add(pid)
+        if not targets:
+            return list(usages)
+        account_options = {"accounts": self.accounts} if self.accounts else {}
+        fetched = providers.fetch_all(now, enabled=targets, **account_options)
+        by_pid = {u.provider: u for u in fetched}
+        history_windows = []
+        record_history = False
+        updated_boundary: Dict[str, ProviderUsage] = {}
+        updated_rolled: Dict[str, ProviderUsage] = {}
+        for pid in targets:
+            u = by_pid.get(pid)
+            if u is None:
+                self._transient_retry_at.pop(pid, None)
+                continue
+            u, recorded = self._apply_fetched(pid, u, now, history_windows, from_retry=True)
+            record_history = record_history or recorded
+            u = providers.opencode.with_free_limit(u, now)
+            u = providers.devin.with_free_limit(u, now)
+            updated_boundary[pid] = u
+            updated_rolled[pid] = _rolled_usage(u, now)
+        if record_history:
+            self.history.record(history_windows, now)
+        if not updated_boundary:
+            return list(usages)
+        self.last_retried_boundary = list(updated_boundary.values())
+        self.boundary_usages = self._merge_usages(self.boundary_usages, updated_boundary)
+        return self._merge_usages(usages, updated_rolled)
 
     def fetch_local(self, now: datetime) -> List[ProviderUsage]:
         """ローカル LLM サーバーの並列枠だけを取得する ([providers.local] が
@@ -2743,6 +2884,17 @@ def main(argv=None) -> int:
                 deferred_fetch = None
                 fetched = True
                 _update_detect_cache(usages, now)  # この周回の usages だけで更新 (追加取得なし)
+            elif not sleeping and poller.due_transient_retries(now):
+                # 一時的な通信失敗 (network error 等) の provider だけ短期再試行する。
+                # 境界完了の記録は今回実際に成功した provider に限る。
+                reset_before = _boundary_usages(cfg, boundary_usages)
+                usages = poller.retry_transient(now, usages)
+                boundary_usages = poller.boundary_usages
+                if poller.last_retried_boundary:
+                    _mark_retried_resets(reset_fetches, reset_before,
+                                         poller.last_retried_boundary, now)
+                    fetched = True
+                    _update_detect_cache(usages, now)
             # ローカル LLM サーバーの並列枠だけは LOCAL_REFRESH 秒ごとに取り直す。
             # 他のサービスは poll.interval のまま。眠っている間は取りに行かない。
             local_changed = False
@@ -2883,8 +3035,10 @@ def main(argv=None) -> int:
             local_deadline = (last_local_fetch + LOCAL_REFRESH
                               if poller.local and last_local_fetch is not None else None)
             at = reset_fetches.next_at(_boundary_usages(cfg, boundary_usages)) if not sleeping else None
+            retry_at = poller.next_transient_retry() if not sleeping else None
             wait = _poll_wait(redraw, sleeping, now_mono, mono, now, next_draw,
-                              deferred_fetch, local_deadline, at, next_fetch)
+                              deferred_fetch, local_deadline, at, next_fetch,
+                              retry_at=retry_at)
             wake = wait_for_wakeup(cfg, wait, _sleep_mismatch)
     finally:
         try:
