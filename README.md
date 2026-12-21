@@ -320,6 +320,34 @@ review: 1 available (reviewer). No reviewer is available for changes implemented
 
 Configure equivalent model groups with `[routing.prefer]`, for example `group = ["model-a", "model-b"]`. The `routing line` output adds a `prefer:` line after the review candidates. Models that are disabled, stopped, unknown or absent from the ledger are excluded. Remaining models are ordered by verdict, minimum worker slack, earliest worker reset, then configuration order. `quota-canvas routing pick group` prints the ordered model names, exits 3 when none are available, and exits 2 for an unknown group. Stale status is treated as unavailable.
 
+`quota-canvas routing pick <purpose> [--parent <family>] [--impl <family,...>] [--skip <name,...>] [--json]`
+selects one model and prints its selection reason, CLI command, T3 target and prompt constraints.
+The parent supplies all implementation families for independent reviews, for example
+`routing pick レビュー中 --parent claude --impl ccds,codex`. Use `human` for human-only changes.
+Use `--skip` to exclude candidates whose launch failed. Exit 3 includes the reason
+when no candidate qualifies. The purpose rules live in `src/quotacanvas/purpose_picker.py`.
+Run `quota-canvas routing pick --list` to discover the purposes. An unknown purpose
+prints the same list and exits 2.
+
+| Purpose | English alias |
+| --- | --- |
+| 調査 | `investigate` |
+| 軽実装 | `impl_light` |
+| 中実装・仕様固定 | `impl_fixed` |
+| 中実装・設計あり | `impl_design` |
+| 難実装 | `impl_hard` |
+| レビュー文書 | `review_doc` |
+| レビュー軽 | `review_light` |
+| レビュー中 | `review_medium` |
+| レビュー本番 | `review_prod` |
+| 相談 | `consult` |
+
+The purpose alone cannot establish input size, background availability, or specialised
+eligibility such as a cross-module design review. Use the source orchestration rules
+for those cases. A status-only `quota-gate` wrapper can use the same policy by installing
+`purpose_picker.py` in its adjacent `lib/` directory. The current engine publishes
+`routing.purpose_pick` with the model verdicts and preference order in `status.json`.
+
 Each model uses its worst worker verdict; an unavailable worker is `?` and counts as available for review. A known `stop` takes precedence over unknown workers. `routing check` accepts model names as well as worker names, with workers taking precedence on a name collision. The daemon stores the extra lines in `routing.model_lines`, leaving `routing.line` unchanged.
 
 #### Verdicts

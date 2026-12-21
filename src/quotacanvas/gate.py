@@ -1593,6 +1593,13 @@ def model_verdict(name: str, model: Any, result: RoutingResult) -> WorkerResult:
     return replace(picked, name=name)
 
 
+def _preference_metrics(workers):
+    slacks = [worker.slack for worker in workers if worker.slack is not None]
+    resets = [parse_dt(worker.resets_at) for worker in workers]
+    resets = [reset for reset in resets if reset is not None]
+    return min(slacks, default=None), min(resets, default=None)
+
+
 def preferred_models(names: List[str], models: Dict[str, Any],
                      result: RoutingResult) -> List[WorkerResult]:
     """Return usable models ordered by verdict, minimum worker slack, then reset."""
@@ -1605,11 +1612,7 @@ def preferred_models(names: List[str], models: Dict[str, Any],
         if verdict.verdict not in ("boost", "go", "reserve"):
             continue
         workers = [result.worker(worker) for worker in model.workers]
-        slacks = [worker.slack for worker in workers if worker.slack is not None]
-        resets = [parse_dt(worker.resets_at) for worker in workers]
-        resets = [reset for reset in resets if reset is not None]
-        slack = min(slacks) if slacks else None
-        reset = min(resets) if resets else None
+        slack, reset = _preference_metrics(workers)
         candidates.append((replace(verdict, slack=slack), reset))
     candidates.sort(key=lambda item: (-VERDICT_RANK[item[0].verdict],
                                       item[0].slack is None,
@@ -1617,6 +1620,28 @@ def preferred_models(names: List[str], models: Dict[str, Any],
                                       item[1] is None,
                                       item[1].timestamp() if item[1] else 0))
     return [item[0] for item in candidates]
+
+
+def purpose_snapshot(routing_cfg, result: RoutingResult) -> dict:
+    """Machine-readable model verdicts for full and status-only purpose picks."""
+    from .purpose_picker import MODELS
+
+    models = {}
+    for name in (*MODELS, "deepseek"):
+        model = routing_cfg.models.get(name)
+        if model is None or not model.enabled or not model.workers:
+            continue
+        verdict = model_verdict(name, model, result)
+        workers = [result.worker(worker) for worker in model.workers]
+        present = [worker for worker in workers if worker is not None]
+        slack, reset = _preference_metrics(present)
+        models[name] = {
+            "verdict": verdict.verdict, "reason": verdict.reason, "edit": model.edit,
+            "slack": slack, "resets_at": reset.isoformat() if reset else None,
+            "burn_until": verdict.burn_until,
+            "reset_credit_expires": result.reset_credit_expires.get(verdict.provider),
+        }
+    return {"version": 1, "models": models, "prefer": routing_cfg.prefer}
 
 
 def format_prefer_line(prefer: Dict[str, List[str]], models: Dict[str, Any],

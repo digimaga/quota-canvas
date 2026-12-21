@@ -21,7 +21,7 @@ from typing import AbstractSet, Any, Dict, List, Optional, Set, Tuple
 from PIL import Image
 
 from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, history_export, keychain, macpower, providers
-from . import service_status
+from . import purpose_picker, service_status
 from .accounts import ApiAccount, account_identity
 from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
 from .providers._base import public_error
@@ -1769,8 +1769,14 @@ def _cmd_routing_line(args, cfg: Config) -> int:
 
 
 def _cmd_routing_pick(args, cfg: Config) -> int:
+    if getattr(args, "list", False):
+        return purpose_picker.emit(args)
     if args.group not in cfg.routing.prefer:
-        print("routing pick: 未定義のグループ: %s" % args.group, file=sys.stderr)
+        if args.group in purpose_picker.ALIASES:
+            return _cmd_purpose_pick(args, cfg)
+        return purpose_picker.emit(args)
+    if any(getattr(args, option, None) for option in ("parent", "impl", "skip", "json")):
+        print("routing pick: 用途のオプションはグループ名に指定できません", file=sys.stderr)
         return 2
     if not cfg.routing.enabled:
         return 3
@@ -1788,6 +1794,18 @@ def _cmd_routing_pick(args, cfg: Config) -> int:
     except Exception as exc:
         print("routing pick: %s" % str(exc).replace("\n", " ").replace("\r", " "), file=sys.stderr)
         return 3
+
+
+def _cmd_purpose_pick(args, cfg: Config) -> int:
+    if not cfg.routing.enabled:
+        return purpose_picker.emit(args, reason="残量による振り分けが無効です")
+    state, data, detail, _path = _load_gate_status(args, cfg)
+    if state != "ok":
+        return purpose_picker.emit(args, reason="status.json から残量を確認できません（%s）" % detail)
+    now = gate.now_local()
+    result = gate.evaluate(data, cfg.routing, gate.load_burn(gate.BURN_PATH, now), now,
+                           previous=data.get("routing"), off=gate.load_off(gate.OFF_PATH))
+    return purpose_picker.emit(args, gate.purpose_snapshot(cfg.routing, result), now=now)
 
 
 def _cmd_routing_check(args, cfg: Config) -> int:
@@ -2438,8 +2456,8 @@ def main(argv=None) -> int:
                                      help=t("cli.help.routing_line"))
     p_line.add_argument("--json", action="store_true", help="print the result as JSON")
     p_pick = routing_subs.add_parser("pick", parents=[routing_common],
-                                     help="list available models in preference order")
-    p_pick.add_argument("group", metavar="GROUP")
+                                     help="pick a model by purpose or list an existing group")
+    purpose_picker.add_arguments(p_pick)
     p_check = routing_subs.add_parser("check", parents=[routing_common],
                                       help=t("cli.help.routing_check"))
     p_check.add_argument("name", metavar="NAME", help="worker name, e.g. glm")

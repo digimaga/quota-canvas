@@ -17,7 +17,7 @@ from .atomic import atomic_write as _atomic_write, private_mode
 from .platform_support.paths import data_dir
 from .config import Config
 from .gate import (burn_providers, credit_providers, evaluate, format_line, format_model_lines,
-                   off_providers)
+                   off_providers, purpose_snapshot)
 from .i18n import t
 from .models import Pace, PaceStatus, ProviderUsage
 from .providers import local as local_provider
@@ -441,6 +441,8 @@ def build_status(cfg: Config, cards: Sequence[Tuple[ProviderUsage, Optional[Pace
             if cfg.routing.models or cfg.routing.prefer:
                 payload["routing"]["model_lines"] = format_model_lines(
                     cfg.routing.models, result, prefer=cfg.routing.prefer)
+            if cfg.routing.models:
+                payload["routing"]["purpose_pick"] = purpose_snapshot(cfg.routing, result)
         except Exception as exc:  # routing の失敗で常駐 run は落とさない (キーを省くだけ)
             logging.getLogger(__name__).warning("routing: %s", exc)
     return payload
