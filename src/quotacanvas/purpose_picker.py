@@ -14,6 +14,10 @@ COMMON = (
     "作業メモ .worker-memo/<部品名>.md を区切りごとに 20 行程度で更新する。"
     "Git リポジトリでは親が起動前にこのメモを .git/info/exclude に追加する。"
 )
+CHECKS = (
+    "テスト・lint・build・構文チェックは ~/.claude/bin/check-run [--cd フォルダ] -- <コマンド> で実行し、"
+    "pytest などを直接実行しない。失敗の中身が要るときだけ、1 行目の log= のファイルから必要な範囲を読む。"
+)
 REVIEW = (
     "統合差分・テスト結果・要件と確認点を使い、差分と直接の呼び出し元 5 ファイルまでを読み取る。"
     "テストは再実行せず、40 行まで。指摘は必須（再現条件と実害）／任意／既存に分類する。"
@@ -286,7 +290,9 @@ def choose(key, args, state, now):
     if why and model.family in ("claude", "codex"):
         cli += " --why " + why
     prompt = COMMON
-    if not purpose.write:
+    if purpose.write:
+        prompt += CHECKS
+    else:
         prompt += "読み取り専用で作業する。"
     if purpose.review:
         prompt += REVIEW

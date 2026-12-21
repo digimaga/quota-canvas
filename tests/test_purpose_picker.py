@@ -168,6 +168,21 @@ def test_medium_and_production_cli_reasons():
     assert choose("review_prod", state, impl="anthropic,openai")[0] is None
 
 
+def test_only_writing_purposes_are_told_to_run_checks_through_check_run():
+    state = snapshot(dsgo=slot(), glm=slot(), sonnet=slot(), solr=slot())
+    for key in ("impl_light", "impl_fixed", "impl_design", "impl_hard"):
+        picked, _ = choose(key, state)
+        assert picked is not None, key
+        assert "check-run" in picked["prompt"], key
+        assert "読み取り専用" not in picked["prompt"], key
+    research, _ = choose("investigate", state)
+    review, _ = choose("review_medium", state, impl="claude")
+    for picked in (research, review):
+        assert picked is not None
+        assert "check-run" not in picked["prompt"]
+        assert "読み取り専用で作業する。" in picked["prompt"]
+
+
 def test_snapshot_in_status_and_lite_match_full(monkeypatch, capsys):
     cfg = Config()
     cfg.routing = Routing(enabled=True, models={"glm": RoutingModel(workers=["glm"], roles=[])})
