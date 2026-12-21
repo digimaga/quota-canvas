@@ -594,7 +594,6 @@ def test_build_status_marks_credit_in_use_card(tmp_path):
     ('[routing]\nuse_credits = ["codex"]\n', Balance("credits", 0), None),
     ('[routing]\nuse_credits = ["codex"]\n',
      Balance("credits", 500, label="残り枠"), None),
-    ('[routing]\nuse_credits = ["codex"]\n', Balance("credits", 500), "HTTP 429"),
 ])
 def test_build_status_keeps_limit_hit_without_credit_in_use(tmp_path, text, balance, stale):
     cfg = _cfg(tmp_path, text)
@@ -605,6 +604,25 @@ def test_build_status_keeps_limit_hit_without_credit_in_use(tmp_path, text, bala
     assert card["status"] == "exhausted"
     assert card["status_label"] == "上限到達"
     assert "credit_in_use" not in card
+
+
+def test_build_status_keeps_credit_in_use_during_stale_error(tmp_path):
+    # 取得失敗中の last-good 表示でも、前回取得時の購入クレジット残高があるなら
+    # カードは「クレジット使用」を保ち、stale_error の警告だけを添える。
+    # 振り分け判定 (routing) は従来どおり stale (unknown) を維持する。
+    cfg = _cfg(tmp_path, '[routing]\nenabled = true\nuse_credits = ["codex"]\n')
+    win = _win("codex", "weekly", 100.0)
+    pu = ProviderUsage("codex", "Codex Pro", [win], None, NOW,
+                       stale_error="network error",
+                       balances=[Balance("credits", 500)])
+    payload = build_status(cfg, [(pu, _exhausted_pace(win))], [pu], NOW)
+    card = payload["cards"][0]
+    assert card["status"] == "exhausted"
+    assert card["status_label"] == "クレジット使用"
+    assert card["credit_in_use"] is True
+    assert card["stale_error"] == "network error"
+    worker = payload["routing"]["workers"][0]
+    assert (worker["verdict"], worker["reason"]) == ("unknown", "stale")
 
 
 def test_build_status_ignores_off_when_routing_disabled(tmp_path):

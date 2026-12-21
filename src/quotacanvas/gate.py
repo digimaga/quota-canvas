@@ -921,11 +921,13 @@ def _one_provider(providers: Set[str]) -> str:
     return next(iter(providers)) if len(providers) == 1 else ""
 
 
-def _is_credit_balance(balance: Any, provider: str) -> bool:
+def _is_credit_balance(balance: Any, provider: str, *, allow_stale: bool = False) -> bool:
     """balances の 1 要素が、その provider の有効なクレジット残高か。
 
     currency == "credits"・label なし (プランの利用枠の残り分ではなく、本物の
-    クレジット残高)・有限数・amount > 0・stale_error が空のものだけ。
+    クレジット残高)・有限数・amount > 0 を条件とする。allow_stale=False
+    (既定・振り分け判定) では stale_error 付きを除外し、allow_stale=True
+    (last-good カード表示) では前回取得時の残高をそのまま使う。
     判定条件はここ 1 か所に置き、_credit_balance と credit_providers から使う。
     """
     if not isinstance(balance, dict) or balance.get("provider") != provider:
@@ -933,7 +935,7 @@ def _is_credit_balance(balance: Any, provider: str) -> bool:
     # codex は利用枠の残り分 (individual limit) も currency="credits" で載せるが、
     # そちらは label 付き。クレジット残高 (credits.balance) は label なし。
     if (balance.get("currency") != "credits" or balance.get("label")
-            or balance.get("stale_error")):
+            or (not allow_stale and balance.get("stale_error"))):
         return False
     amount = norm_remaining(balance.get("amount"))
     return amount is not None and amount > 0
@@ -956,9 +958,10 @@ def credit_providers(use_credits: Any, balances: Any) -> frozenset:
 
     balances は status.json の balances と同じ形の dict のリスト
     ([{provider, currency, amount, label, stale_error, ...}])。
-    条件は _is_credit_balance と同じ (currency == "credits"・label なし・
-    amount > 0・stale_error が空)。表示側で「上限到達」を「クレジット使用」に
-    置き換えてよい provider を求めるのに使う。
+    条件は _is_credit_balance(allow_stale=True) と同じ (currency == "credits"・
+    label なし・amount > 0)。表示側で「上限到達」を「クレジット使用」に
+    置き換えてよい provider を求めるのに使う (取得失敗中の last-good 表示でも
+    前回取得時の残高からクレジット使用表示を保つ)。
     """
     targets = {p for p in (use_credits or ()) if isinstance(p, str)}
     if not targets or not isinstance(balances, list):
@@ -968,7 +971,7 @@ def credit_providers(use_credits: Any, balances: Any) -> frozenset:
         if isinstance(balance, dict)
         and isinstance(balance.get("provider"), str)
         and balance["provider"] in targets
-        and _is_credit_balance(balance, balance["provider"]))
+        and _is_credit_balance(balance, balance["provider"], allow_stale=True))
 
 
 def _glob_providers(token: str, available: Optional[Iterable[str]] = None) -> Set[str]:

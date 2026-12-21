@@ -1172,11 +1172,24 @@ def test_credit_providers_requires_provider_in_use_credits():
     _bal("codex", 0),
     _bal("codex", 500, label="残り枠"),
     _bal("codex", 500, currency="USD"),
-    _bal("codex", 500, stale_error="HTTP 429"),
     _bal("codex", float("nan")),
 ])
 def test_credit_providers_rejects_unusable_balances(balance):
     assert gate.credit_providers(["codex"], [balance]) == frozenset()
+
+
+def test_credit_providers_keeps_stale_last_good_balance():
+    # 表示用 credit_providers は last-good (stale_error 付き) でも前回取得時の
+    # 購入クレジット残高を保つ (0 や label 付きは依然除外する)。
+    assert gate.credit_providers(
+        ["codex"], [_bal("codex", 500, stale_error="network error")]
+    ) == frozenset({"codex"})
+    assert gate.credit_providers(
+        ["codex"], [_bal("codex", 0, stale_error="network error")]
+    ) == frozenset()
+    assert gate.credit_providers(
+        ["codex"], [_bal("codex", 500, label="残り枠", stale_error="network error")]
+    ) == frozenset()
 
 
 def test_credit_providers_tolerates_broken_input():
