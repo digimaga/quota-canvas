@@ -193,8 +193,16 @@ def test_medium_and_production_cli_reasons():
     assert medium["prompt"].startswith("レビュー理由: 中\n")
     final, _ = choose("review_prod", state, impl="deepseek")
     assert final["name"] == "opus" and final["cli"].endswith("--why 本番")
+    assert final["t3"]["model"] == "claude-opus-5-6"
+    assert final["t3"]["options"] == {}
     final, _ = choose("review_prod", state, impl="opusimpl")
     assert final["name"] == "astra" and final["cli"].endswith("--why opus実装")
+    final_id, _ = choose("review_prod", state, impl="claude-opus-5-6")
+    assert final_id["name"] == "astra" and final_id["cli"].endswith("--why opus実装")
+    final_legacy, _ = choose("review_prod", state, impl="claude-opus-5-5")
+    assert final_legacy["name"] == "astra" and final_legacy["cli"].endswith("--why opus実装")
+    medium_legacy, _ = choose("review_medium", state, impl="claude-sonnet-5-5")
+    assert medium_legacy["name"] == "solr"
     assert choose("review_prod", state, impl="anthropic,openai")[0] is None
 
 

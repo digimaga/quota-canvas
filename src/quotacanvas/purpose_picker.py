@@ -57,13 +57,13 @@ MODELS = {
     "odds": Model("deepseek", "deepseek", 2, "opencode-run --od",
                   "opendesign-go", "opendesign/deepseek-v4.1-flash-1214", {"variant": "high"}),
     "sonnet": Model("claude", "anthropic", 3, "claude-run --sonnet --effort high",
-                    "claudeAgent", "claude-sonnet-5-5", {"effort": "high"}),
+                    "claudeAgent", "claude-sonnet-5-6", {"effort": "high"}),
     "sol": Model("codex", "openai", 3, "codex-run --model gpt-6.2-sol --effort high",
                  "codex", "gpt-6.2-sol", {"reasoningEffort": "high"}),
     "helium": Model("gemini", "google", 3, "gemini-run --helium --effort high",
                     "antigravity", "gemini-helium", {"thought_level": "high"}),
     "opus": Model("claude", "anthropic", 4, "claude-run --opus",
-                  "claudeAgent", "claude-opus-5-5", {"fastMode": False}),
+                  "claudeAgent", "claude-opus-5-6", {}),
     "astra": Model("codex", "openai", 4, "codex-run --model gpt-6.3-astra --effort high",
                    "codex", "gpt-6.3-astra", {"reasoningEffort": "high"}),
 }
@@ -74,6 +74,7 @@ for alias, original in {"ccdsr": "ccds", "dsgor": "dsgo", "solr": "sol"}.items()
 IDENTITIES = {
     "claudeagent": "claude", "haiku": "claude", "fable": "claude", "opusimpl": "claude",
     "anthropic": "claude", "agclaude": "claude",
+    "claude-opus-5-5": "claude", "claude-sonnet-5-5": "claude",
     "openai": "codex", "solr": "codex",
     "google": "gemini", "antigravity": "gemini", "neon": "gemini", "carbon": "gemini",
     "gemini-4-neon": "gemini", "gemini-4-carbon": "gemini",
@@ -287,7 +288,7 @@ def choose(key, args, state, now):
     slot, model = slots[name], MODELS[name]
     why = purpose.why if model.tier >= 3 else ""
     if name == "astra" and key == "review_prod" and impl_names & {
-            "opus", "opusimpl", "claude-opus-5-5"}:
+            "opus", "opusimpl", "claude-opus-5-5", "claude-opus-5-6"}:
         why = "opus実装"
     cli = "~/.claude/bin/" + model.cli
     if purpose.write:
