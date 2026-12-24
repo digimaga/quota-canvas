@@ -44,6 +44,7 @@ def test_catalog_and_unknown_purpose_match_without_quota_status(capsys):
     catalog = capsys.readouterr().out
     assert len(catalog.splitlines()) == 10
     assert "レビュー中\treview_medium\t中規模の非本番コードの独立レビュー" in catalog
+    assert "レビュー本番\treview_prod\t本番・認証・決済・データ削除・設計の難所の独立レビュー" in catalog
     assert run("未知の用途") == 2
     assert capsys.readouterr().err.split("\n", 1)[1] == catalog
     assert run("--list", "--json") == 0
@@ -104,6 +105,18 @@ def test_only_consultation_asks_for_an_independent_opinion():
     state = snapshot(opus=slot(slack=50), astra=slot(slack=1))
     assert choose("consult", state, parent="claude")[0]["name"] == "astra"
     assert choose("consult", state, parent="codex")[0]["name"] == "opus"
+
+
+def test_consultation_never_returns_the_parents_company():
+    state = snapshot(opus=slot(slack=50), astra=slot(slack=1))
+    assert choose("consult", state, parent="gemini")[0]["name"] == "opus"
+    for parent, own in (("claude", "opus"), ("codex", "astra")):
+        picked, reason = choose("consult", snapshot(**{own: slot("boost", slack=90)}), parent=parent)
+        assert picked is None
+        assert reason.startswith("候補なし") and own + "=親と同じ会社" in reason
+    picked, reason = choose("consult", state, parent=None)
+    assert picked is None
+    assert "--parent" in reason and not reason.startswith("候補なし")
 
 
 def test_expired_burn_and_unknown_never_win():
@@ -186,15 +199,45 @@ def test_helium_is_disallowed_when_only_burn_raises_it_to_boost():
     assert choose("review_light", state, impl="codex")[0] is None
 
 
+def test_helium_is_the_second_choice_for_medium_reviews():
+    state = snapshot(solr=slot("stop"), sonnet=slot(), helium=slot("boost"))
+    assert choose("review_medium", state, impl="deepseek")[0]["name"] == "sonnet"
+    picked, _ = choose("review_medium", state, impl="claude,codex")
+    assert picked["name"] == "helium"
+    assert "範囲を狭めずに" in picked["prompt"]
+    assert "--skip helium" in picked["parent_note"] and "rej=" in picked["parent_note"]
+    assert choose("review_medium", state, impl="claude,codex,google")[0] is None
+    assert choose("review_medium", state, impl="claude,codex", skip="helium")[0] is None
+    # A Gemini parent keeps its own quota for the conversation.
+    for key in ("review_light", "review_medium"):
+        picked, reason = choose(key, state, impl="claude,codex", parent="gemini")
+        assert picked is None and "helium=親の Gemini 枠を温存" in reason
+    for fields in ({"verdict": "go"}, {"verdict": "boost", "reason": "burn"}):
+        state["models"]["helium"].update(fields)
+        assert choose("review_medium", state, impl="claude,codex")[0] is None
+
+
+@pytest.mark.parametrize("name, family", [
+    ("hydrogen", "gemini"), ("gemini-4-hydrogen", "gemini"),
+    ("claude-fable-5-2", "claude"), ("claude-haiku-5-5", "claude"),
+])
+def test_models_outside_the_ledger_still_have_a_family(name, family):
+    assert purpose_picker._identities({name})[0] == {family}
+
+
 def test_medium_and_production_cli_reasons():
     state = snapshot(sonnet=slot(), solr=slot(), opus=slot(), astra=slot())
     medium, _ = choose("review_medium", state, impl="claude")
     assert medium["name"] == "solr" and medium["cli"].endswith("--why 中")
     assert medium["prompt"].startswith("レビュー理由: 中\n")
     final, _ = choose("review_prod", state, impl="deepseek")
-    assert final["name"] == "opus" and final["cli"].endswith("--why 本番")
+    assert final["name"] == "opus" and final["cli"].endswith("--opus --effort high --why 本番")
     assert final["t3"]["model"] == "claude-opus-5-6"
-    assert final["t3"]["options"] == {}
+    # T3 would otherwise run Opus at its medium default.
+    assert final["t3"]["options"] == {"effort": "high"}
+    advice, _ = choose("consult", state, parent="codex")
+    assert advice["name"] == "opus" and advice["cli"].endswith("--opus --effort high --why 相談")
+    assert advice["t3"]["options"] == {"effort": "high"}
     final, _ = choose("review_prod", state, impl="opusimpl")
     assert final["name"] == "astra" and final["cli"].endswith("--why opus実装")
     final_id, _ = choose("review_prod", state, impl="claude-opus-5-6")
@@ -219,6 +262,73 @@ def test_only_writing_purposes_are_told_to_run_checks_through_check_run():
         assert picked is not None
         assert "check-run" not in picked["prompt"]
         assert "読み取り専用で作業する。" in picked["prompt"]
+
+
+def test_each_prompt_carries_the_limits_its_role_needs():
+    state = snapshot(dsgo=slot(), glm=slot(), sonnet=slot(), solr=slot(), dsgor=slot(),
+                     opus=slot(), astra=slot())
+    for key, purpose in purpose_picker.PURPOSES.items():
+        picked, reason = choose(key, state, impl="human" if purpose.review else None)
+        assert picked is not None, (key, reason)
+        prompt, note = picked["prompt"], picked["parent_note"]
+        for text in ("commit・push、", "本番 DB・公開・定期タスク・.env の操作", "パッケージの追加はしない"):
+            assert text in prompt, (key, text)
+        assert (".worker-memo" in prompt) is purpose.write, key
+        assert (purpose_picker.RESEARCH in prompt) is (key == "investigate"), key
+        assert "part-log" not in prompt, key
+        assert ("part-log add" in note) is (purpose.write or purpose.review), key
+        assert (purpose_picker.NOTE_FINAL_REVIEWER in note) is purpose.write, key
+        assert (purpose_picker.NOTE_HARD_DESIGN in note) is (key == "review_prod"), key
+        assert "--skip helium" not in note, key
+
+
+def test_light_model_note_follows_the_selected_model_not_the_purpose():
+    state = snapshot(sonnet=slot(), terra=slot("boost"), ccds=slot())
+    note = purpose_picker.NOTE_LIGHT_MODEL
+    assert note not in choose("impl_design", state)[0]["parent_note"]
+    fallback, _ = choose("impl_design", state, skip="sonnet")
+    assert fallback["name"] == "terra" and note in fallback["parent_note"]
+    assert note in choose("impl_light", state)[0]["parent_note"]
+
+
+def emit(state, capsys, *, reason="", **kwargs):
+    args = argparse.Namespace(**({"group": "軽実装", "parent": "claude", "impl": None,
+                                  "skip": None, "json": False} | kwargs))
+    code = purpose_picker.emit(args, state, reason=reason, now=NOW)
+    return (code, *capsys.readouterr())
+
+
+def test_parent_note_is_printed_apart_from_the_worker_prompt(capsys):
+    state = snapshot(ccds=slot())
+    code, out, err = emit(state, capsys)
+    lines = out.splitlines()
+    assert (code, err, len(lines)) == (0, "", 5)
+    assert lines[2].startswith("T3  ")
+    assert lines[3].startswith("親へ（依頼文には貼らない）: ")
+    assert lines[4].startswith("他の AI ワーカー")
+    # Purposes without a note keep the four-line layout.
+    assert len(emit(state, capsys, group="調査")[1].splitlines()) == 4
+    payload = json.loads(emit(state, capsys, json=True)[1])
+    assert set(payload) == {"name", "purpose", "reason", "cli", "t3", "prompt", "parent_note"}
+
+
+def test_only_a_missing_candidate_points_the_parent_to_the_rules(capsys):
+    empty = snapshot()
+    code, out, err = emit(empty, capsys)
+    assert (code, out) == (3, "")
+    assert "候補なし" in err and "\n親へ: ~/.agent-rules/orchestration.md" in err
+    code, out, err = emit(empty, capsys, json=True)
+    assert (code, err) == (3, "") and set(json.loads(out)) == {"name", "reason"}
+    for expected, state, kwargs in (
+        (3, empty, {"group": "レビュー中"}),
+        (3, empty, {"group": "相談", "parent": None}),
+        (3, None, {"group": "調査", "reason": "status.json が古い"}),
+        (2, empty, {"group": "調査", "parent": "unknown-ai"}),
+        (2, empty, {"group": "未知の用途"}),
+    ):
+        code, out, err = emit(state, capsys, **kwargs)
+        assert (code, out) == (expected, "") and err, kwargs
+        assert "親へ" not in err, kwargs
 
 
 def test_snapshot_in_status_and_lite_match_full(monkeypatch, capsys):

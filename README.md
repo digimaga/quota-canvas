@@ -328,6 +328,10 @@ Use `--skip` to exclude candidates whose launch failed. Exit 3 includes the reas
 when no candidate qualifies. The purpose rules live in `src/quotacanvas/purpose_picker.py`.
 Run `quota-canvas routing pick --list` to discover the purposes. An unknown purpose
 prints the same list and exits 2.
+When the calling agent has something to do itself, a line starting with `親へ` comes before
+the prompt constraints (`parent_note` in `--json`). It is for the calling agent only; do not
+paste it into the worker prompt. `consult` requires `--parent` and never returns a model
+from the parent's own company.
 
 | Purpose | English alias |
 | --- | --- |
