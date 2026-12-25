@@ -149,12 +149,27 @@ def test_deepseek_prefer_ties_and_skips():
     assert result["t3"]["providerInstanceId"] == "command-code-go"
 
 
-def test_deepseek_reserve_and_opendesign_last_resort():
+@pytest.mark.parametrize("key", ["investigate", "impl_light", "impl_fixed"])
+def test_opendesign_follows_the_go_plans_even_when_gx10_is_free(key):
     state = snapshot(ccds=slot("reserve"), dsgo=slot("stop"), deepseek=slot("boost"),
-                     odds=slot("boost"))
-    assert choose("impl_fixed", state)[0] is None
-    state["models"]["deepseek"]["verdict"] = "stop"
-    assert choose("impl_fixed", state)[0]["name"] == "odds"
+                     odds=slot("boost"), glm=slot("boost", slack=95))
+    assert choose(key, state)[0]["name"] == "odds"
+    # Either Go plan comes first, and an unreadable one is not treated as used up.
+    state["models"]["ccds"]["verdict"] = "go"
+    assert choose(key, state)[0]["name"] == "ccds"
+    assert choose(key, state, skip="ccds")[0]["name"] == "odds"
+    state["models"]["ccds"]["verdict"] = "unknown"
+    assert "odds=" in choose("impl_fixed", state)[1]
+    # OpenDesign is shared with production CLIs, so only a surplus is usable.
+    state["models"]["ccds"]["verdict"] = "reserve"
+    for fields in ({"verdict": "go"}, {"verdict": "reserve"}, {"verdict": "boost", "reason": "burn"}):
+        state["models"]["odds"].update(fields)
+        picked, _ = choose(key, state)
+        assert picked is None or picked["name"] == "glm"
+
+
+def test_opendesign_must_be_editable_for_implementation():
+    state = snapshot(ccds=slot("reserve"), dsgo=slot("stop"), odds=slot("boost"))
     state["models"]["odds"]["edit"] = False
     assert choose("impl_fixed", state)[0] is None
 

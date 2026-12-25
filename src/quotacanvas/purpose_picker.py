@@ -146,7 +146,7 @@ class Purpose:
 DEEPSEEK = (("ccds", "dsgo"), ("odds",))
 PURPOSES = {
     # DeepSeek first: it answers in about a third of GLM's time (measured 2026-12-21).
-    "investigate": Purpose("調査", (("ccds", "dsgo"), ("glm",), ("luna",), ("swe2f", "hy4f")), volume=True,
+    "investigate": Purpose("調査", (*DEEPSEEK, ("glm",), ("luna",), ("swe2f", "hy4f")), volume=True,
                            scope="短い確認・ログ要点・読解・原因調査"),
     "impl_light": Purpose("軽実装", DEEPSEEK, write=True, volume=True, scope="局所的な軽実装"),
     "impl_fixed": Purpose("中実装・仕様固定", DEEPSEEK, write=True, volume=True,
@@ -259,12 +259,13 @@ def _exclude(name, state, skip, key, parent_companies, implemented, now):
                                 or (slot.get("slack") or 0) > 0):
         return "Codex の余りなし"
     if name == "odds":
-        for other in ("ccds", "dsgo", "deepseek"):
+        # A free GX10 slot must not hold OpenDesign back: pick never returns GX10.
+        for other in ("ccds", "dsgo"):
             if other in skip:
                 continue
             other_slot = slots.get(other, {})
             if other_slot.get("verdict") not in ("reserve", "stop"):
-                return "Command Code Go・OpenCode Go・GX10 の全枠停止／保留を確認できない"
+                return "Command Code Go・OpenCode Go の停止／保留を確認できない"
     return ""
 
 
