@@ -458,6 +458,8 @@ bash app/scripts/test.sh
 
 .venv に pip モジュールがない場合は、代わりに `uv pip install --python .venv/bin/python pytest` を使う。
 
+必要なツールを用意したら、リポジトリ直下から `./scripts/test.sh` を実行すると、すべての検査を並列で実行できる。
+
 Swift の検査には macOS と Swift Command Line Tools が必要で、アプリ全体のビルドではない。配布ビルドの前提と手順は [app/README.md](app/README.md) を参照。
 
 ## ライセンス

@@ -496,6 +496,8 @@ bash app/scripts/test.sh
 
 If `.venv` has no pip module, install pytest with `uv pip install --python .venv/bin/python pytest` instead.
 
+Once the prerequisites are installed, run `./scripts/test.sh` from the repository root to run all checks in parallel.
+
 The Swift checks require macOS and Swift Command Line Tools; they do not build the full app. See [app/README.md](app/README.md) for release build prerequisites and commands.
 
 ## License
