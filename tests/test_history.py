@@ -10,6 +10,7 @@ import pytest
 
 from quotacanvas.history import History, decode_line, encode_sample
 from quotacanvas.models import Sample, Window
+from quotacanvas.stored_datetime import _parse_iso, _parse_iso_cached
 
 UTC = timezone.utc
 T0 = datetime(2026, 10, 24, 9, 0, 0, tzinfo=UTC)
@@ -272,3 +273,31 @@ def test_invalid_utf8_history_is_ignored(tmp_path):
         handle.write(b"\xff\n")
     assert len(history.samples("claude:5h")) == 1
     assert "claude:5h" in history.latest_by_window()
+
+
+def test_stored_datetime_cache_preserves_parsing_and_bounds():
+    class UnhashableString(str):
+        __hash__ = None
+
+    _parse_iso_cached.cache_clear()
+    stamp = "2026-10-24T18:00:00+09:00"
+    assert _parse_iso(stamp) == T0
+    assert _parse_iso(stamp) == T0
+    assert _parse_iso_cached.cache_info().hits == 1
+    assert _parse_iso(UnhashableString(stamp)) == T0
+    assert _parse_iso(" " * 1000 + stamp) == T0
+    assert _parse_iso([]) is None
+    assert _parse_iso("") is None
+    assert _parse_iso("invalid") is None
+    assert _parse_iso("2026-10-24T09:00:00z") == T0
+    assert _parse_iso_cached.cache_info().currsize == 4
+    for i in range(150):
+        _parse_iso(f"invalid-{i}")
+    assert _parse_iso_cached.cache_info().currsize == 128
+
+
+def test_decode_line_rejects_invalid_datetime_values():
+    for field, value in (("t", []), ("t", ""), ("r", {}), ("r", "broken")):
+        row = {"w": "example:5h", "t": T0.isoformat(), "u": 10, "r": None}
+        row[field] = value
+        assert decode_line(json.dumps(row)) is None

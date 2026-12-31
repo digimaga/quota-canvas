@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import AbstractSet, Any, Dict, List, Optional, Sequence
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence
 
 from .accounts import account_identity
 from .i18n import t
@@ -137,17 +137,26 @@ def _reason(window: Window, now: datetime,
 def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
               early_tolerance: float = 10.0, end_tolerance: float = 2.0,
               sleep=None, exclude: Optional[AbstractSet[str]] = None,
-              burn: Optional[AbstractSet[str]] = None) -> Optional[Recommendation]:
+              burn: Optional[AbstractSet[str]] = None, *,
+              pace_for: Optional[Callable[[Window, ProviderUsage], Pace]] = None) -> Optional[Recommendation]:
     """一番「使わないと消える」量の多い使えるサービスを 1 つ返す (無ければ None)。
 
-    usages の各サービスについて独立窓 (part_of が None) だけを見る。pace は
-    history のサンプルからここで計算し直す。`sleep` (config pacing.sleep)
+    usages の各サービスについて独立窓 (part_of が None) だけを見る。
+    `pace_for` があれば表示補正前の pace を使い、無ければ history のサンプルから
+    計算する。`sleep` (config pacing.sleep)
     があれば、skip に入っていないサービスのペース判定を「起きている時間」で
     行う (compute_pace に (start, end) のローカル時刻を渡す)。advice =
     "bedtime" なら Pace.bedtime_at も載せる (recommend 自体は使わない)。
     `exclude` は候補から外す provider 名 (監視のみのサービス)、`burn` は
     使い切りモードの provider 名。
     """
+    if pace_for is None:
+        def pace_for(window: Window, usage: ProviderUsage) -> Pace:
+            return compute_pace(window, history.samples(window.id), now,
+                                early_tolerance=early_tolerance, end_tolerance=end_tolerance,
+                                sleep=sleep_for(sleep, usage.provider),
+                                bedtime=wants_bedtime(sleep, usage.provider))
+
     candidates: List[Dict[str, Any]] = []
     for usage in usages:
         if usage.error or account_identity(usage.provider):
@@ -164,11 +173,7 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
                    and w.id not in DISPLAY_ONLY_WINDOWS]
         if not windows:
             continue
-        paces = {w.id: compute_pace(w, history.samples(w.id), now,
-                                    early_tolerance=early_tolerance, end_tolerance=end_tolerance,
-                                    sleep=sleep_for(sleep, usage.provider),
-                                    bedtime=wants_bedtime(sleep, usage.provider))
-                 for w in windows}
+        paces = {w.id: pace_for(w, usage) for w in windows}
         # 代表窓: 最もリセットが遠い独立窓 (週間など)
         rep = max(windows, key=lambda w: (w.resets_at or _EPOCH))
         score = _waste(paces[rep.id]) * _hours(rep.length) / _hours_until(rep, now)

@@ -1064,6 +1064,49 @@ def test_build_cards_short_window_follows_spare_30d(tmp_path):
     assert raw["weekly"].status is PaceStatus.OVER
 
 
+def test_run_shares_unadjusted_paces_between_cards_status_and_recommendation(tmp_path, monkeypatch):
+    from quotacanvas.config import Sleep
+    from quotacanvas.history import History
+    from quotacanvas.models import PaceStatus
+
+    usages = []
+    short = timedelta(hours=5)
+    for index in range(8):
+        provider = "commandcode" if index < 2 else f"example-{index}"
+        usage = _base_quota_usage(provider, 61.9)
+        usage.windows.append(Window(provider, "5h", "5時間", 0.0, NOW + short, short))
+        usages.append(usage)
+    usages[1].windows[0].used_percent = 0.0  # 同じ ID で使用率だけが異なる窓
+    history = History(tmp_path / "history.jsonl")
+    monkeypatch.setattr(history.periods, "previous_used", lambda _window_id: 42.0)
+    sleep = Sleep(skip=["commandcode"], advice="bedtime")
+    expected = (cli.build_cards(usages, history, NOW, sleep=sleep),
+                cli.all_window_paces(usages, history, NOW, sleep=sleep),
+                cli.recommend(usages, history, NOW, sleep=sleep))
+
+    calls = []
+    compute = cli.compute_pace
+
+    def count(window, *args, **kwargs):
+        calls.append(id(window))
+        return compute(window, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "compute_pace", count)
+    monkeypatch.setattr("quotacanvas.recommend.compute_pace", count)
+    pace_for = cli._window_pace_lookup(history, NOW, 10.0, 2.0, sleep)
+    cards = cli.build_cards(usages, history, NOW, pace_for=pace_for)
+    raw = cli.all_window_paces(usages, history, NOW, pace_for=pace_for)
+    rec = cli.recommend(usages, history, NOW, pace_for=pace_for)
+
+    assert sorted(calls) == sorted(id(w) for usage in usages for w in usage.windows)
+    assert (cards, raw, rec) == expected
+    assert _card_of(cards, "weekly").status is PaceStatus.SPARE
+    assert raw[0][1].status is PaceStatus.OVER
+    assert raw[0][1].previous_used == 42.0
+    assert rec is not None
+    assert [entry["usable"] for entry in rec.ranking if entry["provider"] == "commandcode"] == [True, False]
+
+
 def test_build_cards_short_window_stays_over_when_30d_over(tmp_path):
     from quotacanvas.history import History
     from quotacanvas.models import PaceStatus

@@ -1,6 +1,7 @@
 """Shared conversions for persisted timestamps."""
 
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Optional
 
 
@@ -15,6 +16,18 @@ def _to_iso(value: Optional[datetime]) -> Optional[str]:
 
 
 def _parse_iso(value: Any) -> Optional[datetime]:
+    # Avoid retaining large strings or hashing arbitrary str subclasses.
+    if type(value) is str and len(value) <= 128:
+        return _parse_iso_cached(value)
+    return _parse_iso_uncached(value)
+
+
+@lru_cache(maxsize=128)
+def _parse_iso_cached(value: str) -> Optional[datetime]:
+    return _parse_iso_uncached(value)
+
+
+def _parse_iso_uncached(value: Any) -> Optional[datetime]:
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()

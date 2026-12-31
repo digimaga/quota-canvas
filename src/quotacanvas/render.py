@@ -313,6 +313,7 @@ class _S(object):
         self.oy = int(offset[1])
         self.scale = scale
         self.scaled_fonts = {}
+        self.text_widths = {}
 
     def _font(self, font):
         if self.scale == 1.0 or not hasattr(font, "font_variant"):
@@ -351,7 +352,15 @@ class _S(object):
                     anchor=anchor)
 
     def textlength(self, txt, font):
-        return self.d.textlength(self._t(txt), font=self._font(font)) / self.scale
+        txt = self._t(txt)
+        font = self._font(font)
+        # _fit_text は1文字ずつ省略する。長文の途中経過をすべて保持しない。
+        if len(txt) > 128:
+            return self.d.textlength(txt, font=font) / self.scale
+        key = (txt, font)
+        if key not in self.text_widths:
+            self.text_widths[key] = self.d.textlength(txt, font=font) / self.scale
+        return self.text_widths[key]
 
     def line(self, box, fill, width=1):
         self.d.line(self._p(box), fill=fill, width=max(1, round(width * self.scale)))
