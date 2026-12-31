@@ -10,7 +10,7 @@ import pytest
 import test_devin
 import test_opencode
 
-from quotacanvas.models import ProviderUsage
+from quotacanvas.models import ProviderUsage, Window
 from quotacanvas.providers import devin, opencode
 
 
@@ -84,4 +84,6 @@ def test_with_free_limit_leaves_error_card_alone(free_limit, monkeypatch, tmp_pa
                         "HTTP 500", free_limit.now)
     assert free_limit.provider.with_free_limit(err, free_limit.now) is err
     other = ProviderUsage("glm", "GLM", [], None, free_limit.now)
+    assert free_limit.provider.with_free_limit(other, free_limit.now) is other
+    other.windows.append(Window("glm", "5h", "5h", 10.0, None, timedelta(hours=5)))
     assert free_limit.provider.with_free_limit(other, free_limit.now) is other
