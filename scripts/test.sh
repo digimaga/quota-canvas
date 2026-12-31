@@ -31,8 +31,10 @@ start() {
     suites+=("$suite")
 }
 
-start Python .venv/bin/python -m pytest -q -p no:cacheprovider --ignore=integrations/orca --ignore=tests/test_claude_status_touch.py
-start PythonPty .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_claude_status_touch.py
+# Keep the slow CLI process tests on one lane, with a single list for both invocations.
+cli_tests=(tests/test_claude_status_touch.py tests/test_claude_fallback.py tests/test_grok_usage_fallback.py)
+start Python .venv/bin/python -m pytest -q -p no:cacheprovider --ignore=integrations/orca "${cli_tests[@]/#/--ignore=}"
+start PythonPty .venv/bin/python -m pytest -q -p no:cacheprovider "${cli_tests[@]}"
 start Orca .venv/bin/python -m pytest -q -p no:cacheprovider integrations/orca
 start Node node --test --test-reporter=tap integrations/pi/*.test.ts integrations/opencode/*.test.js
 start Swift bash app/scripts/test.sh
