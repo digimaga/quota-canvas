@@ -56,8 +56,12 @@ test('CLI 失敗は unknown で続行し、同じ状態は再通知しない', a
 
 test('CLI が応答しなければ 5 秒で unknown として続行する', async (t) => {
   const f = await fixture(t); await f.response({ worker: 'opencode', verdict: 'go', delay: 10000 });
+  const realSetTimeout = globalThis.setTimeout;
+  const timer = t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) =>
+    realSetTimeout(callback, delay === 5000 ? 700 : delay, ...args));
   const started = Date.now(); await f.call();
-  assert.ok(Date.now() - started >= 4800 && Date.now() - started < 8000);
+  assert.ok(timer.mock.calls.some((call) => call.arguments[1] === 5000));
+  assert.ok(Date.now() - started >= 600 && Date.now() - started < 8000);
   assert.match(f.messages[0], /unknown.*タイムアウト/);
 });
 

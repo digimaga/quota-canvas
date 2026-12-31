@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,58 @@ from unittest.mock import patch
 
 GATE = Path(__file__).with_name("orca-agent-gate").resolve()
 
+# Run the real gate with short, real waits in the timeout scenarios only.
+SHORT_TIMEOUT_GATE = """\
+import os, runpy, select, selectors, subprocess, sys
+
+wait = subprocess.Popen.wait
+selector_select = selectors.DefaultSelector.select
+execve = os.execve
+expected = int(sys.argv.pop(1))
+seen = []
+
+def verify_timeout():
+    assert seen and (expected - 2 <= seen[0] <= expected if expected == 15
+                     else seen[0] == expected), (expected, seen)
+
+def checked_execve(*args):
+    # A successful exec replaces this interpreter without running finally.
+    verify_timeout()
+    execve(*args)
+
+def short_wait(process, timeout=None):
+    if timeout is None:
+        return wait(process)
+    if expected != 15 and not seen:
+        seen.append(timeout)
+    if ready_fifo := os.environ.get('TEST_READY_FIFO'):
+        with os.fdopen(os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK), 'rb', buffering=0) as pipe:
+            if not select.select([pipe], [], [], 10)[0] or pipe.read(1) != b'r':
+                raise RuntimeError('The check descendant did not reach the FIFO')
+    return wait(process, timeout=min(timeout, 1))
+
+def short_select(selector, timeout=None):
+    if expected == 15 and timeout is not None and not seen:
+        seen.append(timeout)
+    return selector_select(selector, None if timeout is None else min(timeout, 1))
+
+subprocess.Popen.wait = short_wait
+selectors.DefaultSelector.select = short_select
+os.execve = checked_execve
+del sys.argv[0]
+try:
+    runpy.run_path(sys.argv[0], run_name='__main__')
+finally:
+    verify_timeout()
+"""
+
+
+def gate_command(agent, args, short_timeout):
+    command = [str(GATE), agent, *args]
+    if short_timeout:
+        return [sys.executable, "-c", SHORT_TIMEOUT_GATE, str(short_timeout), *command]
+    return command
+
 
 class GateTests(unittest.TestCase):
     def setUp(self):
@@ -21,9 +74,13 @@ class GateTests(unittest.TestCase):
         self.home = Path(self.temp.name)
         self.bin = self.home / "bin"
         self.bin.mkdir()
+        (self.bin / "python3").symlink_to(sys.executable)
         self.output = self.home / "called.json"
         self.cli = self.bin / "fake-cli"
-        self.cli.write_text("#!/usr/bin/python3\nimport json, os, sys, time\nwith open(os.environ['TEST_OUTPUT'], 'w') as f:\n json.dump({'argv': sys.argv[1:], 'force': os.environ.get('ORCA_GATE_FORCE'), 'hook': os.environ.get('ORCA_GATE_HOOK')}, f)\ntime.sleep(float(os.environ.get('TEST_HOLD', '0')))\n")
+        self.cli.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                            "with open(os.environ['TEST_OUTPUT'], 'w') as f:\n"
+                            " json.dump({'argv': sys.argv[1:], 'force': os.environ.get('ORCA_GATE_FORCE'), "
+                            "'hook': os.environ.get('ORCA_GATE_HOOK')}, f)\n")
         self.cli.chmod(0o755)
         self.check = self.bin / "check"
         self.check.write_text("#!/bin/sh\nprintf '%s\\n' \"$CHECK_MESSAGE\"\nexit \"$CHECK_EXIT\"\n")
@@ -44,8 +101,8 @@ class GateTests(unittest.TestCase):
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps(self.config))
 
-    def run_gate(self, agent="codex", args=(), **env):
-        result = subprocess.run([str(GATE), agent, *args], env=dict(self.env, **env),
+    def run_gate(self, agent="codex", args=(), *, short_timeout=False, **env):
+        result = subprocess.run(gate_command(agent, args, short_timeout), env=dict(self.env, **env),
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return result
 
@@ -275,10 +332,19 @@ class GateTests(unittest.TestCase):
     def test_concurrent_cap_is_atomic(self):
         self.config["agents"]["codex"]["cap"] = 1
         self.save_config()
-        env = dict(self.env, TEST_HOLD="2")
-        first = subprocess.Popen([str(GATE), "codex"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        second = subprocess.Popen([str(GATE), "codex"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        results = [first.communicate(timeout=15), second.communicate(timeout=15)]
+        self.cli.write_text("#!/bin/sh\nread -r ignored || :\n")
+        command = [str(GATE), "codex"]
+        pipes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with subprocess.Popen(command, env=self.env, **pipes) as first, \
+             subprocess.Popen(command, env=self.env, **pipes) as second:
+            try:
+                # The admitted CLI waits for stdin to close. The rejected gate closes stdout first.
+                ready, _, _ = select.select([first.stdout, second.stdout], [], [], 15)
+                self.assertTrue(ready, "Neither launch finished while the CLIs were held open")
+                results = [first.communicate(timeout=15), second.communicate(timeout=15)]
+            finally:
+                first.kill()
+                second.kill()
         self.assertEqual(sorted([first.returncode, second.returncode]), [0, 3], results)
 
     def test_devin_auto_model_and_prompt(self):
@@ -377,14 +443,17 @@ class GateTests(unittest.TestCase):
         self.assertTrue(self.output.exists())
 
     def test_timeout_kills_check_process_group(self):
-        marker = self.home / "descendant-finished"
-        self.check.write_text('#!/bin/sh\n(sleep 12; touch "$TEST_MARKER") &\nwait\n')
-        result = self.run_gate(TEST_MARKER=str(marker))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("判定できない", result.stderr)
-        self.assertTrue(self.output.exists())
-        time.sleep(3)
-        self.assertFalse(marker.exists())
+        fifo = self.home / "check-descendant"
+        os.mkfifo(fifo)
+        self.check.write_text("#!/bin/sh\n(printf r; /bin/sleep 12; printf x) > \"$TEST_READY_FIFO\" &\nwait\n")
+        with os.fdopen(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as pipe:
+            result = self.run_gate(short_timeout=10, TEST_READY_FIFO=str(fifo))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("判定できない", result.stderr)
+            self.assertTrue(self.output.exists())
+            # EOF proves all writers in the check process group closed before the normal exit marker.
+            self.assertTrue(select.select([pipe], [], [], 5)[0], "Check descendant kept the FIFO open")
+            self.assertEqual(pipe.read(1), b"")
 
     def test_corrupt_pid_entries_are_removed_individually(self):
         self.config["agents"]["codex"]["cap"] = 2
@@ -508,12 +577,14 @@ class RuntimeGateTests(unittest.TestCase):
 
     def test_bad_check_response_and_timeout_use_saved_value(self):
         self.write_status("stop")
-        for script in ("printf '%s\\n' '{bad'", "sleep 5"):
+        delayed_go = ("/bin/sleep 5\n"
+                      "printf '%s\\n' '{\"name\":\"claude\",\"verdict\":\"go\",\"stale\":false}'")
+        for script, short_timeout in (("printf '%s\\n' '{bad'", False), (delayed_go, 2)):
             with self.subTest(script=script):
                 self.check.write_text("#!/bin/sh\n" + script + "\n")
-                data = json.loads(self.run_gate("verdict", ["claude"]).stdout)
+                data = json.loads(self.run_gate("verdict", ["claude"], short_timeout=short_timeout).stdout)
                 self.assertEqual((data["verdict"], data["source"]), ("stop", "local"))
-                self.assertEqual(self.hook_call().returncode, 2)
+                self.assertEqual(self.hook_call(short_timeout=short_timeout).returncode, 2)
 
     def test_missing_check_preserves_unknown_strict_and_allow(self):
         self.env["ORCA_GATE_CHECK_CMD"] = str(self.bin / "missing")
@@ -735,11 +806,11 @@ class RuntimeGateTests(unittest.TestCase):
                              ("import time; time.sleep(30)", "timeout")):
             with self.subTest(reason=reason):
                 self.configure_opendesign(code + " # dummy-command-marker")
-                result = self.run_gate("opencode")
+                result = self.run_gate("opencode", short_timeout=15 if reason == "timeout" else False)
                 self.assert_opendesign_result(result, "off(" + reason + ")")
 
-    def hook_call(self, agent="claude", pane="pane-1", payload=None, **env):
-        return subprocess.run([str(GATE), "hook", agent], env=dict(self.env, ORCA_PANE_KEY=pane, **env),
+    def hook_call(self, agent="claude", pane="pane-1", payload=None, *, short_timeout=False, **env):
+        return subprocess.run(gate_command("hook", [agent], short_timeout), env=dict(self.env, ORCA_PANE_KEY=pane, **env),
                               input=json.dumps(payload or {"session_id": "session-1"}),
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 

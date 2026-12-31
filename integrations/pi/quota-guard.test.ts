@@ -155,11 +155,16 @@ test("synchronous process creation errors become unknown", async () => withFixtu
   assert.match(f.warnings[0], /unknown/);
 }));
 
-test("timeout kills a process that ignores SIGTERM", async () => withFixture(async (f) => {
+test("timeout kills a process that ignores SIGTERM", async (t) => withFixture(async (f) => {
   const pidFile = join(f.dir, "pid");
-  writeFileSync(f.bin, `#!/bin/sh\ntrap '' TERM\necho $$ > '${pidFile}'\nwhile :; do :; done\n`);
+  writeFileSync(f.bin, `#!/bin/sh\ntrap '' TERM\necho $$ > '${pidFile}'\nexec sleep 15\n`);
+  const realSetTimeout = globalThis.setTimeout;
+  const timer = t.mock.method(globalThis, "setTimeout", ((callback: () => void, delay: number) =>
+    realSetTimeout(callback, delay === 5000 ? 700 : delay)) as typeof setTimeout);
   await f.run();
+  assert.ok(timer.mock.calls.some((call) => call.arguments[1] === 5000));
   const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(pid > 0);
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
   assert.match(f.warnings[0], /unknown/);
 }));
