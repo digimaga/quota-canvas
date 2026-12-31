@@ -31,11 +31,25 @@ start() {
     suites+=("$suite")
 }
 
-# Keep the slow CLI process tests on one lane, with a single list for both invocations.
-cli_tests=(tests/test_claude_status_touch.py tests/test_claude_fallback.py tests/test_grok_usage_fallback.py)
-start Python .venv/bin/python -m pytest -q -p no:cacheprovider --ignore=integrations/orca "${cli_tests[@]/#/--ignore=}"
-start PythonPty .venv/bin/python -m pytest -q -p no:cacheprovider "${cli_tests[@]}"
-start Orca .venv/bin/python -m pytest -q -p no:cacheprovider integrations/orca
+# Single lists keep explicit targets and exclusions in sync for each split.
+pytest_cmd=(.venv/bin/python -m pytest -q -p no:cacheprovider)
+python_split_tests=(
+    tests/test_gemini.py
+    tests/test_codex_app_server.py
+    tests/test_local.py
+    tests/test_platform_support.py
+    tests/test_refresh.py
+    scripts/tests/test_scripts.py
+)
+pty_tests=(tests/test_claude_status_touch.py)
+pty_rest_tests=(tests/test_claude_fallback.py tests/test_grok_usage_fallback.py)
+orca_gate_tests=integrations/orca/test_orca_agent_gate.py::RuntimeGateTests
+start Python "${pytest_cmd[@]}" --ignore=integrations/orca "${python_split_tests[@]/#/--ignore=}" "${pty_tests[@]/#/--ignore=}" "${pty_rest_tests[@]/#/--ignore=}"
+start PythonSplit "${pytest_cmd[@]}" "${python_split_tests[@]}"
+start PythonPty "${pytest_cmd[@]}" "${pty_tests[@]}"
+start PythonPtyRest "${pytest_cmd[@]}" "${pty_rest_tests[@]}"
+start Orca "${pytest_cmd[@]}" integrations/orca --deselect="${orca_gate_tests}::"
+start OrcaGate "${pytest_cmd[@]}" "${orca_gate_tests}"
 start Node node --test --test-reporter=tap integrations/pi/*.test.ts integrations/opencode/*.test.js
 start Swift bash app/scripts/test.sh
 
@@ -46,7 +60,7 @@ for i in "${!pids[@]}"; do
     if wait "${pids[$i]}"; then
         printf '[%s] passed\n' "$suite"
         case $suite in
-            Python|PythonPty|Orca) tail -n 1 "$log" ;;
+            Python*|Orca*) tail -n 1 "$log" ;;
             Node) sed -nE '/^# (tests|pass|skipped) [0-9]+$/p' "$log" ;;
             Swift) sed -nE '/^(Localization keys match|View wiring checks|Regression checks):/p' "$log" ;;
         esac
