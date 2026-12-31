@@ -27,14 +27,15 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import AbstractSet, Collection, Dict, Iterable, List, Optional, Sequence, Tuple, Union
-
-from PIL import Image, ImageDraw, ImageFont
+from typing import TYPE_CHECKING, AbstractSet, Collection, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from .accounts import account_identity, base_provider
 from .platform_support import appearance
 from .i18n import t
 from .models import Balance, Pace, PaceStatus, ProviderUsage, Window
+
+if TYPE_CHECKING:
+    from PIL import Image, ImageFont
 
 __all__ = ["render", "render_error", "advice_text", "auto_layout", "group_columns",
            "PanelSpec", "BRAND_COLORS", "CANVAS_W", "CANVAS_H",
@@ -271,6 +272,8 @@ def F(weight, size):
     font = _font_cache.get(key)
     if font is not None:
         return font
+    from PIL import ImageFont
+
     font = None
     for path in appearance.font_paths(weight):
         try:
@@ -301,6 +304,8 @@ class _S(object):
 
     def __init__(self, img, offset, scale=1.0):
         # type: (Image.Image, Tuple[int, int], float) -> None
+        from PIL import ImageDraw
+
         self.d = ImageDraw.Draw(img)
         self.percent_colors = True  # % の数字を状態色にするか (render が設定)
         self.sep = None  # 文の区切り。None なら文言の " · " のまま (render が設定)
@@ -2877,6 +2882,8 @@ def render(cards, now, offset=(0, 0), gauge="remaining", colors=None,
         raise ValueError("gauge must be 'remaining' or 'used'")
     if week_start not in WEEK_STARTS:
         raise ValueError("week_start must be 'sunday' or 'monday'")
+    from PIL import Image
+
     img = Image.new("RGB", (round(CANVAS_W * scale), round(CANVAS_H * scale)), BG)
     s = _S(img, offset, scale)
     s.percent_colors = percent_colors
@@ -3071,6 +3078,8 @@ def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", 
     base_h = (max(col_bottoms) + 8) if col_bottoms else (AREA_TOP + SMALL_H + 8)
     desired = max(0.5, target_width / base_w) if target_width is not None else 1.0
     scale = min(desired, 3840 / base_w, 3840 / base_h)
+    from PIL import Image
+
     img = Image.new("RGBA", (max(1, round(base_w * scale)), max(1, round(base_h * scale))), (0, 0, 0, 0))
     s = _S(img, (0, 0), scale)
     s.percent_colors, s.sep = percent_colors, separator
@@ -3106,6 +3115,8 @@ def render_desktop(cards, now, columns=3, target_width=None, gauge="remaining", 
 
 def render_error(message, now, scale=1.0):
     # type: (str, datetime, float) -> Image.Image
+    from PIL import Image
+
     img = Image.new("RGB", (round(CANVAS_W * scale), round(CANVAS_H * scale)), BG)
     s = _S(img, (0, 0), scale)
     _draw_header(s, now)

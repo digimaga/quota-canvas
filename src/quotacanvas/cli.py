@@ -18,8 +18,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Dict, List, Optional, Set, Tuple
 
-from PIL import Image
-
 from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, history_export, keychain, macpower, providers
 from . import purpose_picker, service_status
 from .accounts import ApiAccount, account_identity
@@ -1317,6 +1315,8 @@ def _sleep_screen(screen) -> bool:
     if not sent:
         log.warning("明るさを 0 にできません (画面が応答しませんでした)")
         return False
+    from PIL import Image
+
     black = Image.new("RGB", (1920, 462), (0, 0, 0))
     _output(black, screen, None)
     return True
