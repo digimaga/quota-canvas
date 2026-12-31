@@ -13,5 +13,5 @@ plugin_args=()
 platform_dir="$(xcrun --sdk macosx --show-sdk-platform-path 2>/dev/null || true)"
 plugin_dir="$platform_dir/Developer/usr/lib/swift/host/plugins"
 if [ -n "$platform_dir" ] && [ -d "$plugin_dir" ]; then plugin_args=(-plugin-path "$plugin_dir"); fi
-swiftc -module-cache-path "$TMP_DIR/module-cache" ${plugin_args[@]+"${plugin_args[@]}"} -parse-as-library -swift-version 5 "${sources[@]}" "$ROOT/scripts/RegressionTests.swift" -o "$TMP_DIR/regression-tests" -framework AppKit -framework ServiceManagement -framework UserNotifications -framework WebKit
+swiftc -j 4 ${plugin_args[@]+"${plugin_args[@]}"} -parse-as-library -swift-version 5 "${sources[@]}" "$ROOT/scripts/RegressionTests.swift" -o "$TMP_DIR/regression-tests" -framework AppKit -framework ServiceManagement -framework UserNotifications -framework WebKit
 QUOTA_CANVAS_TEST_REPO="$ROOT/.." "$TMP_DIR/regression-tests"

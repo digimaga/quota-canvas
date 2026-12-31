@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 /// デスクトップでは 1 パネルが 1 セルに対応する。
 struct DesktopLayoutSettingsView: View {

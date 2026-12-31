@@ -2874,7 +2874,7 @@ struct RegressionTests {
         srSplits[0] = true
         let srAfterSplit = srSlots
         // clearSlot で小スロットを空にする（退避も消える）→ この保存が失敗したとする
-        var srFailedStash = LayoutSettingsView.discardStash(of: srSlots[srTopIdx], in: srSplitStash)
+        let srFailedStash = LayoutSettingsView.discardStash(of: srSlots[srTopIdx], in: srSplitStash)
         srSlots[srTopIdx].main = nil
         srSlots[srTopIdx].subs = nil
         check(srFailedStash.isEmpty,

@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 
 /// 「画面プレビュー」ウィンドウ: frame.png（1920x462）を幅に合わせて縮小表示し 10 秒ごとに再読込。
