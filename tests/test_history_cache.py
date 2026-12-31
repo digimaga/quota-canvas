@@ -46,7 +46,7 @@ def _write_history(tmp_path, lines):
 
 
 def _count_history_reads(monkeypatch, history):
-    """History._read_file の呼び出し回数を数える (ファイルを解析した回数)。"""
+    """History._read_file の呼び出し回数を数える。"""
     calls = []
     original = history._read_file
 
@@ -130,6 +130,17 @@ def test_same_size_rewrite_with_restored_mtime_invalidates_cache(tmp_path, monke
         assert len(reads) == 2
 
 
+def test_record_sees_same_size_rewrite_with_restored_mtime(tmp_path):
+    path = _write_history(tmp_path, [_line(T0, 11.0)])
+    history = History(path)
+    assert history.all_samples()[0].used_percent == 11.0
+    original = path.stat()
+    _write_history(tmp_path, [_line(T0, 22.0)])
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert len(history.record([_win(used=11.0)], now=T0 + timedelta(minutes=1))) == 1
+    assert [s.used_percent for s in history.all_samples()] == [22.0, 11.0]
+
+
 def test_atomic_replace_with_same_size_is_picked_up(tmp_path, monkeypatch):
     # 同じサイズの別内容に置き換えても (atomic write の os.replace)、inode が
     # 変わるので古い解析結果を使わない。
@@ -155,7 +166,7 @@ def test_record_invalidates_cache_and_appends(tmp_path, monkeypatch):
     assert [s.used_percent for s in history.samples("claude:5h")] == [10.0]
     history.record([_win(used=20.0)], now=T0 + timedelta(minutes=20))
     assert [s.used_percent for s in history.samples("claude:5h")] == [10.0, 20.0]
-    # record は 1 回につき 1 回だけ解析する (追記・整理で読み直しても増えすぎない)
+    # 記録と表示はそれぞれ 1 回ずつ読み取れば足りる。
     assert len(reads) <= 4
 
 

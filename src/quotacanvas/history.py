@@ -16,6 +16,7 @@ final used % to periods.jsonl (see periods.py), which feeds the
 build_cards・all_window_paces・recommend が同じファイルを何度も解析し直す
 ことはない。record() の追記・整理、外部からの書き換え、retention_days の
 変更のあとは、古い解析結果を使わずに読み直す。
+record() はロック内で実ファイルを読み、内容が同じ場合だけ記録用の情報を使う。
 """
 
 from __future__ import annotations
@@ -24,9 +25,11 @@ import json
 import logging
 import math
 import os
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from .stored_datetime import _as_utc, _parse_iso, _to_iso
 from .atomic import atomic_write, private_mode
@@ -117,6 +120,12 @@ def _decode_samples(raw: bytes) -> List[Sample]:
     return samples
 
 
+class _RecordCache(NamedTuple):
+    digest: bytes
+    latest: Dict[str, Sample]
+    oldest_at: Optional[datetime]
+
+
 class History:
     """Usage samples per window, appended to a JSONL file."""
 
@@ -137,6 +146,7 @@ class History:
         self._samples: List[Sample] = []
         self._by_window: Dict[str, List[Sample]] = {}
         self._samples_state: object = UNREAD
+        self._record_cache: Optional[_RecordCache] = None
         # ファイルはあるのに読めなかったときの例外 (export / summary が
         # 空の成功ではなく失敗として伝えられるようにする)。読めなかった
         # 結果はキャッシュしない (次回また読む)。
@@ -189,16 +199,14 @@ class History:
             return []
 
     def _record_unlocked(self, windows: Iterable[Window], moment: datetime) -> List[Sample]:
-        all_samples, self.read_error = self._read_file()
-        if self.read_error is not None:
-            self._samples_state = UNREAD
+        cached = self._read_for_record()
+        if cached is None:
             return []
-        # Rebuild from disk inside the lock. A failed write leaves the previous
-        # history sample as the source for retrying, even after a restart.
+
         self._pending_periods = self._load_pending(strict=True)
         self._pending_dirty = False
         self._flush_pending_periods()
-        latest = {sample.window_id: sample for sample in all_samples}
+        latest = cached.latest.copy()
         appended: List[Sample] = []
         retry_needed = False
         for window in windows:
@@ -224,7 +232,7 @@ class History:
             return []  # An interrupted append can leave some data on disk.
         # Pruning must not discard the previous sample needed for a failed roll.
         if not retry_needed:
-            self._prune_old(moment, all_samples)
+            self._prune_old(moment, cached.oldest_at)
         return appended
 
     def samples(self, window_id: str) -> List[Sample]:
@@ -268,36 +276,57 @@ class History:
             return
         if unchanged(self._samples_state, state):
             return
-        samples, error = self._read_file()
-        self._samples = samples
-        self._by_window = {}
+        raw, error = self._read_file()
+        samples = _decode_samples(raw) if raw else []
+        by_window: Dict[str, List[Sample]] = {}
         for sample in samples:  # samples は (at, window_id) 順
-            self._by_window.setdefault(sample.window_id, []).append(sample)
+            by_window.setdefault(sample.window_id, []).append(sample)
+        if error is None:
+            # 公開メソッドが返す可変 Sample から記録用の値を切り離す。
+            latest = {window_id: replace(items[-1]) for window_id, items in by_window.items()}
+            self._record_cache = _RecordCache(sha256(raw).digest(), latest,
+                                              samples[0].at if samples else None)
+        self._samples = samples
+        self._by_window = by_window
         # 読めなかったときはキャッシュ済みにしない (次回また読み直す)。
         self._samples_state = UNREAD if error is not None else state
         self.read_error = error
+
+    def _read_for_record(self) -> Optional[_RecordCache]:
+        raw, self.read_error = self._read_file()
+        if self.read_error is not None:
+            self._samples_state = UNREAD
+            return None
+        digest = sha256(raw).digest()
+        cached = self._record_cache
+        if cached is None or cached.digest != digest:
+            samples = _decode_samples(raw)
+            cached = _RecordCache(digest, {sample.window_id: sample for sample in samples},
+                                  samples[0].at if samples else None)
+            self._record_cache = cached
+        return cached
 
     def _invalidate(self) -> None:
         """解析キャッシュを捨てて、次の読み取りでファイルを読み直させる。"""
         self._samples = []
         self._by_window = {}
         self._samples_state = UNREAD
+        self._record_cache = None
         self.read_error = None
 
-    def _read_file(self) -> Tuple[List[Sample], Optional[OSError]]:
-        """ファイル全体を (at, window_id) 順で読む。読めなかったら空 + 例外。
+    def _read_file(self) -> Tuple[bytes, Optional[OSError]]:
+        """ファイル全体を読む。読めなかったら空 + 例外。
 
         ファイルが無いだけ (まだ記録が無い) なら例外では返さない。あるのに
         読めない (権限・I/O エラー) ときだけ read_error に残し、export /
         summary が空の成功ではなく失敗として伝えられるようにする。"""
         try:
-            raw = self.path.read_bytes()
+            return self.path.read_bytes(), None
         except FileNotFoundError:
-            return [], None
+            return b"", None
         except OSError as exc:
             log.warning("history.jsonl を読めません: %s", exc)
-            return [], exc
-        return _decode_samples(raw), None
+            return b"", exc
 
     def _save_closed(self, period: ClosedPeriod) -> bool:
         """閉じた期間か再試行用の保留が永続化できたら True。"""
@@ -406,8 +435,8 @@ class History:
 
     def _iter_file(self) -> Iterator[Sample]:
         """互換用: 現在のファイル内容を順に返す (解析キャッシュは作らない)。"""
-        samples, _ = self._read_file()
-        yield from samples
+        raw, _ = self._read_file()
+        yield from _decode_samples(raw)
 
     def _append(self, samples: List[Sample]) -> bool:
         """追記できたら True。書けなくても常駐ループを止めない (次回また試す)。
@@ -428,13 +457,13 @@ class History:
             return False
         return True
 
-    def _prune_old(self, now: datetime, all_samples: List[Sample]) -> None:
+    def _prune_old(self, now: datetime, oldest_at: Optional[datetime]) -> None:
         """Drop samples older than the retention period, rewriting the file at
         most once per PRUNE_INTERVAL."""
         if self._last_prune is not None and (now - self._last_prune) < PRUNE_INTERVAL:
             return
         cutoff = now - timedelta(days=self.retention_days)
-        if not all_samples or all_samples[0].at >= cutoff:
+        if oldest_at is None or oldest_at >= cutoff:
             self._last_prune = now
             return
 

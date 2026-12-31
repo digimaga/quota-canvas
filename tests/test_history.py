@@ -6,9 +6,11 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from quotacanvas import history as history_module
 from quotacanvas.history import History, decode_line, encode_sample
 from quotacanvas.models import Sample, Window
 from quotacanvas.stored_datetime import _parse_iso, _parse_iso_cached
@@ -52,6 +54,37 @@ def test_record_appends_on_used_change(tmp_path):
     appended = history.record([_win(used=11.0)], now=T0 + timedelta(minutes=1))
     assert len(appended) == 1
     assert [s.used_percent for s in history.samples("claude:5h")] == [10.0, 11.0]
+
+
+@pytest.mark.parametrize("used, expected, parses", [(10.0, [10.0], 0), (11.0, [10.0, 11.0], 1)])
+def test_record_and_display_reuse_history_parse(tmp_path, used, expected, parses):
+    history = History(tmp_path / "history.jsonl")
+    history.record([_win(used=10.0)], now=T0)
+    assert [sample.used_percent for sample in history.all_samples()] == [10.0]
+
+    with patch.object(history_module, "_decode_samples", wraps=history_module._decode_samples) as decode:
+        history.record([_win(used=used)], now=T0 + timedelta(minutes=1))
+        assert decode.call_count == 0
+        assert [sample.used_percent for sample in history.all_samples()] == expected
+        assert decode.call_count == parses
+
+
+def test_record_uses_disk_values_after_display_sample_is_mutated(tmp_path):
+    history = History(tmp_path / "history.jsonl")
+    reset = T0 + timedelta(hours=2)
+    window = _win(used=10.0, resets=reset)
+    history.record([window], now=T0)
+    shown = history.samples(window.id)[0]
+    shown.at = T0 - timedelta(days=90)
+    shown.used_percent = 99.0
+    shown.resets_at = None
+
+    assert history.record([window], now=T0 + timedelta(minutes=1)) == []
+    changed = _win(used=11.0, resets=reset + timedelta(hours=5))
+    assert len(history.record([changed], now=T0 + timedelta(minutes=2))) == 1
+    assert [sample.used_percent for sample in history.all_samples()] == [10.0, 11.0]
+    closed, = history.periods.periods(window.id)
+    assert (closed.used, closed.resets_at) == (10.0, reset)
 
 
 def test_record_appends_on_resets_change(tmp_path):

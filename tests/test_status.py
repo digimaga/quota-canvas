@@ -468,7 +468,7 @@ def test_concurrent_jsonl_rewrites_use_unique_temporary_files(tmp_path, monkeypa
                         + encode_sample(Sample("dummy:weekly", NOW, 20.0, None)) + "\n", encoding="utf-8")
         writers = [History(path, retention_days=8), History(path, retention_days=8)]
         def rewrite(i):
-            writers[i]._prune_old(NOW, writers[i].all_samples())
+            writers[i]._prune_old(NOW, writers[i].all_samples()[0].at)
     else:
         writers = [Periods(path), Periods(path)]
         def rewrite(i):
