@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import math
 import os
-from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,9 +23,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from .. import keychain
 from ..i18n import t
 from ..models import ProviderUsage, Window
+from . import _free_limit
 from ._base import (
     USER_AGENT, CredentialError, Detection, Provider,
-    _from_epoch, _parse_iso, _window_identity, http_get_json,
+    _parse_iso, _window_identity, http_get_json,
     read_account_key,
 )
 
@@ -106,51 +106,21 @@ def detect() -> Detection:
 
 def _free_limit_file() -> Path:
     """無料枠の利用制限の戻る時刻のファイル。環境変数で差し替えられる。"""
-    override = os.environ.get(FREE_LIMIT_ENV)
-    if override and override.strip():
-        return Path(override.strip()).expanduser()
-    return FREE_LIMIT_FILE
+    return _free_limit.limit_file(FREE_LIMIT_ENV, FREE_LIMIT_FILE)
 
 
 def free_limit_window(now: datetime) -> Window:
-    """opencode:free の窓を返す。
-
-    ファイルの戻る時刻が未来なら使用 100%・リセット = その時刻 (制限中)。
-    ファイルが無い・読めない・数字でない・戻る時刻を過ぎているときは
-    使用 0%・リセットなし (制限中ではない)。routing のワーカーがこの窓だけに
-    結ばれていても、制限が無ければ通常の go/boost 判定になる。"""
-    reset_at: Optional[datetime] = None
-    try:
-        raw = _free_limit_file().read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        raw = ""
-    if raw.isdigit():
-        # isdigit は "²" のような非 ASCII 数字や 4300 桁超の値も真にするので、
-        # int() の失敗は壊れたファイルとして扱う。
-        try:
-            reset_at = _from_epoch(int(raw))
-        except ValueError:
-            reset_at = None
-    if reset_at is not None and reset_at > now:
-        length = max(reset_at - now, timedelta(minutes=1))
-        return Window("opencode", FREE_WINDOW_KEY, t("providers.window.free_limit"),
-                      100.0, reset_at, length)
-    return Window("opencode", FREE_WINDOW_KEY, t("providers.window.free_limit"),
-                  0.0, None, FREE_WINDOW_LENGTH)
+    """opencode:free の窓を現在の期限ファイルから作る。"""
+    return _free_limit.limit_window(
+        "opencode", FREE_WINDOW_KEY, FREE_WINDOW_LENGTH, now, _free_limit_file,
+    )
 
 
 def with_free_limit(usage: ProviderUsage, now: datetime) -> ProviderUsage:
-    """OpenCode の usage の opencode:free を今のファイルから作り直したものにする。
-
-    OpenCode 以外・窓が 1 つも無い usage (取得失敗で前回値も無い = エラーカード) は
-    そのまま返す。"""
-    if usage.provider != "opencode" or not usage.windows:
-        return usage
-    windows = [w for w in usage.windows if w.key != FREE_WINDOW_KEY]
-    windows.append(free_limit_window(now))
-    if windows == list(usage.windows):
-        return usage
-    return replace(usage, windows=windows)
+    """OpenCode の opencode:free を現在の期限ファイルで更新する。"""
+    return _free_limit.with_limit_window(
+        usage, now, "opencode", FREE_WINDOW_KEY, free_limit_window,
+    )
 
 
 # --------------------------------------------------------------- parser

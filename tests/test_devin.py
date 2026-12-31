@@ -554,43 +554,6 @@ def _free_file(monkeypatch, tmp_path, text):
     return path
 
 
-def test_free_limit_window_while_limited(monkeypatch, tmp_path):
-    _free_file(monkeypatch, tmp_path, "%d\n" % int(FREE_RESET.timestamp()))
-    w = devin.free_limit_window(FREE_NOW)
-    assert w.id == "devin:free"
-    assert w.used_percent == 100.0
-    assert w.resets_at == FREE_RESET
-    assert w.length == FREE_RESET - FREE_NOW
-
-
-@pytest.mark.parametrize("text", ["", "abc", "-5", "1794549690x", "²", "9" * 5000])
-def test_free_limit_window_broken_file_is_zero(monkeypatch, tmp_path, text):
-    _free_file(monkeypatch, tmp_path, text)
-    w = devin.free_limit_window(FREE_NOW)
-    assert w.id == "devin:free"
-    assert w.used_percent == 0.0
-    assert w.resets_at is None
-    assert w.length == devin.FREE_WINDOW_LENGTH
-
-
-def test_free_limit_window_reset_exactly_now_is_zero(monkeypatch, tmp_path):
-    # 戻る時刻ちょうどは「過ぎている」側 (制限なし) として扱う。
-    _free_file(monkeypatch, tmp_path, "%d" % int(FREE_RESET.timestamp()))
-    w = devin.free_limit_window(FREE_RESET)
-    assert w.used_percent == 0.0 and w.resets_at is None
-    w = devin.free_limit_window(FREE_RESET - timedelta(seconds=1))
-    assert w.used_percent == 100.0 and w.resets_at == FREE_RESET
-
-
-def test_free_limit_window_missing_file_or_past_is_zero(monkeypatch, tmp_path):
-    monkeypatch.setenv(devin.FREE_LIMIT_ENV, str(tmp_path / "none"))
-    w = devin.free_limit_window(FREE_NOW)
-    assert w.used_percent == 0.0 and w.resets_at is None
-    _free_file(monkeypatch, tmp_path, "%d" % int(FREE_RESET.timestamp()))
-    w = devin.free_limit_window(FREE_RESET + timedelta(seconds=1))
-    assert w.used_percent == 0.0 and w.resets_at is None
-
-
 def test_fetch_always_adds_free_window(monkeypatch, tmp_path):
     monkeypatch.setattr(devin.keychain, "read_available", lambda account: "keychain-dummy")
     monkeypatch.setattr(devin, "http_post_json",
@@ -698,13 +661,3 @@ def test_free_window_survives_api_failure_and_skips_recommend(monkeypatch, tmp_p
     with_free = recommend([ok_usage], history, FREE_NOW)
     without = recommend([prev], history, FREE_NOW)
     assert with_free == without
-
-
-def test_with_free_limit_leaves_error_card_alone(monkeypatch, tmp_path):
-    from quotacanvas.models import ProviderUsage
-
-    _free_file(monkeypatch, tmp_path, "%d" % int(FREE_RESET.timestamp()))
-    err = ProviderUsage("devin", "Devin", [], "HTTP 500", FREE_NOW)
-    assert devin.with_free_limit(err, FREE_NOW) is err
-    other = ProviderUsage("glm", "GLM", [], None, FREE_NOW)
-    assert devin.with_free_limit(other, FREE_NOW) is other

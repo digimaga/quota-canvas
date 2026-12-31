@@ -297,43 +297,6 @@ def _free_file(monkeypatch, tmp_path, text):
     return path
 
 
-def test_free_limit_window_while_limited(monkeypatch, tmp_path):
-    _free_file(monkeypatch, tmp_path, FREE_LIMIT_TEXT + "\n")
-    w = opencode.free_limit_window(NOW)
-    assert w.id == "opencode:free"
-    assert w.used_percent == 100.0
-    assert w.resets_at == FREE_RESET
-    assert w.length == FREE_RESET - NOW
-
-
-@pytest.mark.parametrize("text", ["", "abc", "-5", "1794549690x", "²", "9" * 5000])
-def test_free_limit_window_broken_file_is_zero(monkeypatch, tmp_path, text):
-    _free_file(monkeypatch, tmp_path, text)
-    w = opencode.free_limit_window(NOW)
-    assert w.id == "opencode:free"
-    assert w.used_percent == 0.0
-    assert w.resets_at is None
-    assert w.length == opencode.FREE_WINDOW_LENGTH
-
-
-def test_free_limit_window_reset_exactly_now_is_zero(monkeypatch, tmp_path):
-    # 戻る時刻ちょうどは「過ぎている」側 (制限なし) として扱う。
-    _free_file(monkeypatch, tmp_path, FREE_LIMIT_TEXT)
-    w = opencode.free_limit_window(FREE_RESET)
-    assert w.used_percent == 0.0 and w.resets_at is None
-    w = opencode.free_limit_window(FREE_RESET - timedelta(seconds=1))
-    assert w.used_percent == 100.0 and w.resets_at == FREE_RESET
-
-
-def test_free_limit_window_missing_file_or_past_is_zero(monkeypatch, tmp_path):
-    monkeypatch.setenv(opencode.FREE_LIMIT_ENV, str(tmp_path / "none"))
-    w = opencode.free_limit_window(NOW)
-    assert w.used_percent == 0.0 and w.resets_at is None
-    _free_file(monkeypatch, tmp_path, FREE_LIMIT_TEXT)
-    w = opencode.free_limit_window(FREE_RESET + timedelta(seconds=1))
-    assert w.used_percent == 0.0 and w.resets_at is None
-
-
 def test_fetch_always_adds_free_window(monkeypatch, tmp_path):
     monkeypatch.setattr(opencode.keychain, "read_available", lambda account: "keychain-dummy")
     monkeypatch.setattr(opencode, "http_get_json",
@@ -446,16 +409,6 @@ def test_free_window_survives_api_failure_and_skips_recommend(monkeypatch, tmp_p
     with_free = recommend([ok_usage], history, NOW)
     without = recommend([prev], history, NOW)
     assert with_free == without
-
-
-def test_with_free_limit_leaves_error_card_alone(monkeypatch, tmp_path):
-    from quotacanvas.models import ProviderUsage
-
-    _free_file(monkeypatch, tmp_path, FREE_LIMIT_TEXT)
-    err = ProviderUsage("opencode", "OpenCode Go", [], "HTTP 500", NOW)
-    assert opencode.with_free_limit(err, NOW) is err
-    other = ProviderUsage("glm", "GLM", [], None, NOW)
-    assert opencode.with_free_limit(other, NOW) is other
 
 
 def test_config_accepts_opencode_free_window():
