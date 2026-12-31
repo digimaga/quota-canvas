@@ -101,7 +101,9 @@ def test_token_pass_providers_follow_purpose_and_remaining_allowance():
     research = choose("investigate", state)[0]
     implementation = choose("impl_fixed", state)[0]
     assert research["t3"]["providerInstanceId"] == "vercel-deepseek"
+    assert research["t3"]["options"] == {"variant": "high"}
     assert implementation["t3"]["providerInstanceId"] == "fireworks-deepseek"
+    assert implementation["t3"]["options"] == {"variant": "high"}
     assert research["cli"] is None and implementation["cli"] is None
 
     state["models"]["fireworks"]["verdict"] = "stop"
