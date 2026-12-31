@@ -414,6 +414,23 @@ def test_usage_screen_reads_only_labelled_percentages():
         ("5h", 13.0, None), ("weekly", 8.0, None), ("weekly_sonnet", 0.0, None))
 
 
+def test_usage_screen_accepts_all_models_week_limit_note():
+    lines = screen(
+        " Current week (all models) \u00b7 Up to 3x", " █ 8% used",
+        " Current week (Sonnet only)", " 0% used")
+
+    assert fallback.parse_usage_screen(lines) == (
+        ("weekly", 8.0, None), ("weekly_sonnet", 0.0, None))
+
+
+def test_usage_screen_keeps_other_week_labels_without_limit_note():
+    lines = screen(
+        " Current session", " 13% used",
+        " Current week (Sonnet only) \u00b7 Up to 3x", " 8% used")
+
+    assert fallback.parse_usage_screen(lines) == (("5h", 13.0, None),)
+
+
 @pytest.mark.parametrize("lines", [
     screen("Current session", "Loading usage data"),
     screen("Current session", "87% left"),
@@ -425,7 +442,11 @@ def test_usage_screen_reads_only_labelled_percentages():
     ["Showing last-known usage"], ["Couldn\u2019t refresh usage"], ["couldn't refresh"],
     ["Partial usage data"], ["Usage is rate limited, try again"],
     ["\u2502 Showing last-known \u2502", "\u2502 usage \u2502"],
-)])
+)] + [screen(f"Current week (all models){suffix}", "8% used") for suffix in (
+    " \u00b7 Up to 0x", " \u00b7 Up to 03x", " \u00b7 Up to -1x", " \u00b7 Up to 3.5x",
+    " \u00b7 Up to 3", " \u00b7 Up to 3xx", " \u00b7 Up to 3x extra", " \u00b7 Up to 3X",
+    " \u00b7 Up to 3 x", " \u00b7 Up to \uff13x", "\u00b7 Up to 3x",
+)] + [screen("Current week (Sonnet only) \u00b7 Up to 3x", "8% used")])
 def test_usage_screen_rejects_ambiguous_frames(lines):
     assert fallback.parse_usage_screen(lines) == ()
 
@@ -437,8 +458,8 @@ say("> ready")
 read_until(b"/usage")
 say("\\r\\n> /usage")
 read_until(b"\\r")
-say("\\x1b[2J\\x1b[1;1H Current session\\r\\n ██ 13% used\\r\\n\\r\\n"
-    " Current week (all models)\\r\\n █ 8% used\\r\\n")
+say("\\x1b]7501;?\\x1b\\\\\\x1b[2J\\x1b[1;1H Current session\\r\\n ██ 13% used\\r\\n\\r\\n"
+    " Current week (all models) \\u00b7 Up to 3x\\r\\n █ 8% used\\r\\n")
 read_until(b"/exit")
 say("\\r\\n> /exit")
 read_until(b"\\r")

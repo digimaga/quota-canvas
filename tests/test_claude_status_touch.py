@@ -68,6 +68,7 @@ read_until(b"\\r")
 """
 
 NORMAL = """
+say("\\x1b]7501;?\\x1b\\\\")
 say("\\x1b[2J\\x1b[1;1H> ready \\x1b[6n")
 read_until(b"\\x1b[1;9R")  # カーソル位置の問い合わせには再現した画面の位置が返る
 read_until(b"/status")
@@ -603,6 +604,9 @@ def test_stop_failure_exception_in_session_still_stops_group(monkeypatch, tmp_pa
     b"\r\n> /status\x1bP1;1q#0\x1b\\",            # 画像 (sixel) の DCS
     b"\r\n> /status\x1b[5i",                      # 印刷制御 (未対応の CSI)
     b"\r\n> /status\x1b[1;2;3\x07",               # 途中で切れた制御列
+    b"\r\n> /status\x1b]7501;1\x1b\\",            # 本文が ? ではない 7501 OSC
+    b"\r\n> /status\x1b]7501;? \x1b\\",           # 本文が正確に 7501;? ではない
+    b"\r\n> /status\x1b]7502;?\x1b\\",            # 別の番号の OSC
 ])
 def test_unknown_control_blocks_enter(monkeypatch, tmp_path, reply):
     assert_status_echo_blocks_enter(monkeypatch, tmp_path, reply)

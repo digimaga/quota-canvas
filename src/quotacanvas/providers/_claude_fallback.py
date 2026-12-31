@@ -43,7 +43,9 @@ OTHER_LOGIN_ENV = (
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
 )
 
-_HEADER = re.compile(r"Current (?:(session)|week \((all models|[A-Za-z]+(?: only)?)\))")
+_HEADER = re.compile(
+    r"Current (?:(session)|week \((?:all models\)(?: · Up to [1-9][0-9]*x)?"
+    r"|([A-Za-z]+(?: only)?)\)))")
 _PERCENT = re.compile(r"[^0-9A-Za-z%]*(\d{1,3}(?:\.\d+)?)% used[^0-9A-Za-z%]*")
 
 _NOT_CURRENT = (
@@ -193,6 +195,8 @@ def parse_usage_screen(lines: List[Tuple[str, bool]]) -> Tuple[Reading, ...]:
     """いまの画面 (_pty_screen.Screen.lines) から /usage の使用率を読む。
 
     見出しの直後 2 行以内の「N% used」だけを採る。桁位置が不確かな行は使わない。
+    全モデルの週間見出しだけは、末尾の「 · Up to Nx」(N は正の ASCII 整数) の注記を
+    任意で許す。それ以外の後続文字や不正な N は見出しとして認めない。
     同じ見出しが 2 つある、5 時間か週間の見出しがあるのに値が読めない、どちらの
     見出しも無い画面は、描きかけや古い表示の混在とみなして何も返さない。
     前回値の表示や取得失敗を知らせる文言 (_NOT_CURRENT) がある画面も返さない。
@@ -210,7 +214,7 @@ def parse_usage_screen(lines: List[Tuple[str, bool]]) -> Tuple[Reading, ...]:
         if header is None:
             continue
         model = header.group(2)
-        key = ("5h" if header.group(1) else "weekly" if model == "all models"
+        key = ("5h" if header.group(1) else "weekly" if model is None
                else "weekly_" + model.split()[0].lower())
         if key in seen:
             return ()

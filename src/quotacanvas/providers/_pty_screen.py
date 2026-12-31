@@ -11,7 +11,8 @@
   自動折り返しの切り替え (?7)、RIS。色や見た目だけの制御 (SGR・カーソル形状) と、
   表示を変えない問い合わせ・入力モードは読み捨てる。OSC は番号で選び、表示の桁を
   変えないと分かっているもの (タイトル・作業ディレクトリ・リンク・通知・色・
-  クリップボード・シェル統合の印) だけ読み捨てる。それ以外の OSC は不明。
+  クリップボード・シェル統合の印) だけ読み捨てる。Program Status Protocol の
+  対応問い合わせ (本文が正確に 7501;?) も無応答のまま読み捨てる。それ以外の OSC は不明。
   カーソル位置の問い合わせ (CSI 6n) には今の位置を答える (feed の戻り値)。
 - 読みかけ: 制御列や UTF-8 の 1 文字が途中で止まっているあいだと、同期出力
   (CSI ?2026h から CSI ?2026l まで。アプリが描き終えるまで表示を止めてほしい
@@ -242,6 +243,8 @@ class Screen:
     def _string_done(self) -> None:
         kind, body = self._string_kind, self._seq
         if kind == "OSC":
+            if body == "7501;?":
+                return  # Program Status Protocol の対応問い合わせ (表示を変えず、応答しない)
             number = body.split(";", 1)[0]
             if not (number.isascii() and number.isdigit() and len(number) <= 5):
                 number = "?"  # 番号の無い OSC (理由に本文は入れない)
