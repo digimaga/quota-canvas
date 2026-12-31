@@ -21,10 +21,15 @@ This repository is public on GitHub. Everything committed (including history) is
 
 ## Implementation and test map
 
-- Provider fetch and registration: `src/quotacanvas/providers/`, `src/quotacanvas/cli.py`; tests: `tests/test_<provider>.py` and `tests/test_provider_validation.py`.
-- Configuration and accounts: `src/quotacanvas/config.py`, `src/quotacanvas/accounts.py`; tests: `tests/test_config.py`, `tests/test_api_accounts.py`.
-- Windows, display and persistence: `src/quotacanvas/models.py`, `src/quotacanvas/render.py`, `src/quotacanvas/status.py`, `src/quotacanvas/history.py`, `src/quotacanvas/periods.py`; tests include `tests/test_status.py`, `tests/test_second_bar.py`, `tests/test_history.py`.
-- Routing: `src/quotacanvas/gate.py`, `integrations/`, `plugins/`; tests include `tests/test_gate.py` and the integration checks in the README.
-- App and engine interface: `app/Sources/QuotaCanvasApp/` and [contract](docs/app-contract.md); app checks: `app/scripts/test.sh`.
+Scope code searches to these paths first. Use `docs/audit/` for history.
+Python paths are under `src/quotacanvas/`. Test names stand for `tests/test_<name>.py`.
+
+|Area|Source|Tests|
+|---|---|---|
+|Provider fetch and registration|`providers/`, `cli.py`|`<provider>`, provider_validation|
+|Configuration and accounts|`config.py`, `accounts.py`|config, api_accounts|
+|Windows, display and persistence|`models.py`, `render.py`, `status.py`, `history.py`, `periods.py`|status, second_bar, history|
+|Routing|`gate.py`, top-level `integrations/` and `plugins/`|gate, [integration checks](README.md#development)|
+|App and [engine contract](docs/app-contract.md)|`app/Sources/QuotaCanvasApp/`|`app/scripts/test.sh`|
 
 When adding a provider, register it and check, where applicable, authentication and key handling, configuration and localization, quota windows or balances, extra accounts, display and routing behavior, and corresponding tests. Not every provider needs every path.
