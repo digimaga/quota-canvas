@@ -44,6 +44,31 @@ def test_modern_weekly_only_when_returned_and_valid():
     assert weekly.used_percent == 0 and weekly.resets_at is None
 
 
+def test_mixed_legacy_usage_does_not_invent_weekly_with_new_monthly():
+    response = dict(MODERN, usage={"limit": "100", "remaining": "100"})
+    by_key = {w.key: w for w in kimicode.parse_usage(response)}
+    assert set(by_key) == {"5h", "monthly", "monthly_code"}
+    assert by_key["5h"].used_percent == 12.5
+    assert by_key["monthly"].used_percent == 75
+    assert by_key["monthly_code"].used_percent == 50
+    assert by_key["monthly_code"].part_of == "monthly"
+
+
+def test_mixed_keeps_explicit_weekly_from_new_or_legacy_limits():
+    base = dict(MODERN, usage={"limit": "100", "remaining": "100"})
+    explicit = dict(base, usages=dict(MODERN["usages"], limit_7d={"used_ratio": 0.3}))
+    by_key = {w.key: w for w in kimicode.parse_usage(explicit)}
+    assert by_key["weekly"].used_percent == 30
+
+    legacy_limit = dict(base, limits=[
+        {"window": {"duration": 7, "timeUnit": "TIME_UNIT_DAY"},
+         "detail": {"limit": 100, "used": 40, "resetTime": RESET_MONTH}},
+    ])
+    by_key = {w.key: w for w in kimicode.parse_usage(legacy_limit)}
+    assert by_key["weekly"].used_percent == 40
+    assert by_key["weekly"].resets_at == NOW.replace(year=2027, month=1)
+
+
 def test_legacy_counts_usage_and_window_metadata():
     data = {
         "usage": {"limit": "200", "remaining": "125", "reset_time": RESET_MONTH},

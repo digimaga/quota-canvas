@@ -59,7 +59,10 @@ def _legacy_ratio(detail: Dict[str, Any]) -> Optional[float]:
 
 
 def _legacy_details(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    details = {"weekly": _object(data.get("usage"))}
+    details: Dict[str, Dict[str, Any]] = {}
+    monthly = _object(_object(data.get("usages")).get("limit_month_total"))
+    if _ratio(monthly) is None:
+        details["weekly"] = _object(data.get("usage"))
     limits = data.get("limits")
     if not isinstance(limits, list):
         return details
@@ -78,7 +81,7 @@ def _legacy_details(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
             seconds = 5 * 3600 if item.get("window") is None else 0
         if seconds == 5 * 3600:
             details.setdefault("5h", detail)
-        elif seconds == 7 * 86400 and _legacy_ratio(details["weekly"]) is None:
+        elif seconds == 7 * 86400 and _legacy_ratio(details.get("weekly", {})) is None:
             details["weekly"] = detail
     return details
 
