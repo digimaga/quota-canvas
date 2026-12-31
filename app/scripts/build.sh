@@ -15,44 +15,25 @@ esac
 [ "$#" -le 1 ] || { echo "Usage: $0 [--no-engine]" >&2; exit 2; }
 cd "$ROOT"
 
-# Map source paths to "." so the binary does not embed the builder's home directory.
-SWIFT_FLAGS=(-c release -Xswiftc -file-prefix-map -Xswiftc "$ROOT=.")
-swift build "${SWIFT_FLAGS[@]}"
+build_swift() {
+    # Map source paths to "." so the binary does not embed the builder's home directory.
+    local flags=(-c release -Xswiftc -file-prefix-map -Xswiftc "$ROOT=.")
+    swift build "${flags[@]}"
+    swift build "${flags[@]}" --show-bin-path > "$STAGE/swift-bin-path"
+}
 
-BIN_DIR="$(swift build "${SWIFT_FLAGS[@]}" --show-bin-path)"
-APP="$ROOT/build/QuotaCanvas.app"
-CONTENTS="$APP/Contents"
-
-rm -rf "$APP"
-mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
-
-cp "$BIN_DIR/QuotaCanvasApp" "$CONTENTS/MacOS/QuotaCanvasApp"
-# Drop debug symbols; their object-file entries carry absolute build paths.
-strip -S -x "$CONTENTS/MacOS/QuotaCanvasApp"
-cp "$ROOT/Packaging/Info.plist" "$CONTENTS/Info.plist"
-printf 'APPL????' > "$CONTENTS/PkgInfo"
-
-# Localizations (ja = development language, keys are the Japanese text itself)
-for lproj in "$ROOT"/Resources/*.lproj; do
-    [ -d "$lproj" ] || continue
-    cp -R "$lproj" "$CONTENTS/Resources/"
-done
-
-if "$engine"; then
+build_engine() {
+    local ENGINE="$STAGE/engine"
     CACHE="$ROOT/build/cache"
     mkdir -p "$CACHE"
 
     # Download once and verify both new and cached archives before use.
     fetch_archive() {
-        local name="$1" url="$2" digest="$3" temp="$CACHE/$1.download"
+        local name="$1" url="$2" digest="$3" temp="$STAGE/$1.download"
         if [ ! -f "$CACHE/$name" ]; then
-            local cleanup
-            printf -v cleanup 'rm -f -- %q' "$temp"
-            trap "$cleanup" EXIT
             curl -fL --retry 3 "$url" -o "$temp"
             echo "$digest  $temp" | shasum -a 256 -c -
             mv "$temp" "$CACHE/$name"
-            trap - EXIT
         fi
         echo "$digest  $CACHE/$name" | shasum -a 256 -c -
     }
@@ -63,14 +44,13 @@ if "$engine"; then
     ARCHIVE="cpython-${VERSION}+${RELEASE}-aarch64-apple-darwin-install_only.tar.gz"
     SHA256=9c985cbf327425873469896ce748c7134b6deca8edb81e93c589ad2fc5aff445
     fetch_archive "$ARCHIVE" "https://github.com/astral-sh/python-build-standalone/releases/download/$RELEASE/$ARCHIVE" "$SHA256"
-    ENGINE="$CONTENTS/Resources/engine"
     mkdir -p "$ENGINE"
     tar -xzf "$CACHE/$ARCHIVE" -C "$ENGINE"
     PYTHON="$ENGINE/python/bin/python3"
 
     # Install the engine and its dependencies into the bundled Python.
-    BUILD_SRC="$(mktemp -d "$ROOT/build/.engine-source.XXXXXX")"
-    trap 'rm -rf "$BUILD_SRC"' EXIT
+    BUILD_SRC="$STAGE/engine-source"
+    mkdir "$BUILD_SRC"
     cp "$REPO/pyproject.toml" "$BUILD_SRC/"
     cp -R "$REPO/src" "$BUILD_SRC/src"
     find "$BUILD_SRC/src" -type d \( -name __pycache__ -o -name '*.egg-info' \) -prune -exec rm -rf {} +
@@ -83,7 +63,6 @@ if "$engine"; then
     "$PYTHON" -I "$ROOT/scripts/check-engine-deps.py" "$BUILD_SRC/pyproject.toml" "$REPO/requirements/app-lock.txt"
     "$PYTHON" -I -m pip check
     rm -rf "$BUILD_SRC"
-    trap - EXIT
     rm -f "$ENGINE/python/lib/python3.13/site-packages/turzx-"*.dist-info/direct_url.json
 
     # Build libusb from its verified release for macOS 14 and arm64.
@@ -91,8 +70,8 @@ if "$engine"; then
     LIBUSB_ARCHIVE="libusb-$LIBUSB_VERSION.tar.bz2"
     LIBUSB_SHA256=fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf
     fetch_archive "$LIBUSB_ARCHIVE" "https://github.com/libusb/libusb/releases/download/v$LIBUSB_VERSION/$LIBUSB_ARCHIVE" "$LIBUSB_SHA256"
-    LIBUSB_BUILD="$(mktemp -d "$ROOT/build/.libusb-source.XXXXXX")"
-    trap 'rm -rf "$LIBUSB_BUILD"' EXIT
+    LIBUSB_BUILD="$STAGE/libusb-source"
+    mkdir "$LIBUSB_BUILD"
     tar -xjf "$CACHE/$LIBUSB_ARCHIVE" -C "$LIBUSB_BUILD"
     (
         cd "$LIBUSB_BUILD/libusb-$LIBUSB_VERSION"
@@ -108,7 +87,6 @@ if "$engine"; then
     mkdir -p "$ENGINE/bin" "$ENGINE/lib"
     cp "$LIBUSB_BUILD/libusb-$LIBUSB_VERSION/libusb/.libs/libusb-1.0.0.dylib" "$ENGINE/lib/libusb-1.0.0.dylib"
     rm -rf "$LIBUSB_BUILD"
-    trap - EXIT
     install_name_tool -id '@rpath/libusb-1.0.0.dylib' "$ENGINE/lib/libusb-1.0.0.dylib"
     cp "$REPO/config.example.toml" "$ENGINE/config.example.toml"
 
@@ -132,8 +110,80 @@ SCRIPT
 
     # Verify imports after removing build tools, using the Python shipped in the app.
     "$PYTHON" -I -B -c 'import turingscreencli.transport, PIL, usb, Crypto, quotacanvas.cli'
-else
-    ENGINE=
+}
+
+OUTPUT="$ROOT/build/QuotaCanvas.app"
+swift_pid=
+engine_pid=
+STAGE=
+cleanup() {
+    local pid previous
+    trap '' INT TERM
+    for pid in "$swift_pid" "$engine_pid"; do
+        [ -n "$pid" ] || continue
+        if kill -TERM -- "-$pid" 2>/dev/null; then
+            sleep 0.2
+            kill -KILL -- "-$pid" 2>/dev/null || true
+        fi
+        wait "$pid" 2>/dev/null || true
+    done
+    [ -n "$STAGE" ] || return 0
+    previous="$STAGE/previous/QuotaCanvas.app"
+    if { [ -e "$previous" ] || [ -L "$previous" ]; } && [ ! -e "$OUTPUT" ] && [ ! -L "$OUTPUT" ]; then
+        mv "$previous" "$ROOT/build/" || return
+    fi
+    rm -rf -- "$STAGE"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -p "$ROOT/build"
+STAGE="$(mktemp -d "$ROOT/build/.package.XXXXXX")"
+
+# Give each job a process group so cleanup also stops its compiler or tool children.
+# Defer interruption until all started jobs can be stopped by cleanup.
+interrupted=0
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
+set -m
+build_swift &
+swift_pid=$!
+if "$engine"; then
+    build_engine &
+    engine_pid=$!
+fi
+set +m
+trap 'exit 130' INT
+trap 'exit 143' TERM
+[ "$interrupted" = 0 ] || exit "$interrupted"
+
+wait "$swift_pid"
+swift_pid=
+if "$engine"; then
+    wait "$engine_pid"
+    engine_pid=
+fi
+
+BIN_DIR="$(cat "$STAGE/swift-bin-path")"
+APP="$STAGE/QuotaCanvas.app"
+CONTENTS="$APP/Contents"
+mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
+cp "$BIN_DIR/QuotaCanvasApp" "$CONTENTS/MacOS/QuotaCanvasApp"
+# Drop debug symbols; their object-file entries carry absolute build paths.
+strip -S -x "$CONTENTS/MacOS/QuotaCanvasApp"
+cp "$ROOT/Packaging/Info.plist" "$CONTENTS/Info.plist"
+printf 'APPL????' > "$CONTENTS/PkgInfo"
+
+# Localizations (ja = development language, keys are the Japanese text itself)
+for lproj in "$ROOT"/Resources/*.lproj; do
+    [ -d "$lproj" ] || continue
+    cp -R "$lproj" "$CONTENTS/Resources/"
+done
+
+ENGINE=
+if "$engine"; then
+    ENGINE="$CONTENTS/Resources/engine"
+    mv "$STAGE/engine" "$ENGINE"
 fi
 
 # Identify Mach-O files once for engine signing and app-wide minimum OS checks.
@@ -217,6 +267,12 @@ fi
 codesign --force --deep -s - "$APP"
 codesign --verify --deep --strict "$APP"
 
+if [ -e "$OUTPUT" ] || [ -L "$OUTPUT" ]; then
+    mkdir "$STAGE/previous"
+    mv "$OUTPUT" "$STAGE/previous/"
+fi
+mv "$APP" "$ROOT/build/"
+
 echo
-echo "Built: $APP"
-codesign -dv "$APP" 2>&1 | grep -E "^(Identifier|Signature)=" || true
+echo "Built: $OUTPUT"
+codesign -dv "$OUTPUT" 2>&1 | grep -E "^(Identifier|Signature)=" || true
