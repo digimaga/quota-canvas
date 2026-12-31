@@ -151,8 +151,9 @@ class Purpose:
 
 DEEPSEEK = (("ccds", "dsgo", "vercel", "fireworks"), ("odds",))
 PURPOSES = {
-    # DeepSeek first: it answers in about a third of GLM's time (measured 2026-12-21).
-    "investigate": Purpose("調査", (*DEEPSEEK, ("glm",), ("luna",), ("swe2f", "hy4f")), volume=True,
+    # Free SWE-2 Flash first, then DeepSeek, which answers faster than GLM (measured 2027-01-01).
+    # OpenDesign comes last because production CLIs share it.
+    "investigate": Purpose("調査", (("swe2f",), DEEPSEEK[0], ("glm",), ("luna",), DEEPSEEK[1]), volume=True,
                            scope="短い確認・ログ要点・読解・原因調査"),
     "impl_light": Purpose("軽実装", DEEPSEEK, write=True, volume=True, scope="局所的な軽実装"),
     "impl_fixed": Purpose("中実装・仕様固定", DEEPSEEK, write=True, volume=True,

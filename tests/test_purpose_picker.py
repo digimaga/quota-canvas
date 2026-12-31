@@ -77,8 +77,20 @@ def test_investigation_burn_and_stop():
     assert "使い切り指定" in result["reason"]
 
 
+def test_investigation_order():
+    order = ("swe2f", "ccds", "glm", "luna", "odds")
+    state = snapshot(swe2f=slot(), ccds=slot("boost", slack=50), dsgo=slot("stop"),
+                     glm=slot("boost", slack=95), hy4f=slot("boost"),
+                     luna=slot("boost", burn_until="until_reset"), odds=slot("boost", slack=99))
+    for name in order:
+        assert choose("investigate", state)[0]["name"] == name
+        state["models"][name]["verdict"] = "stop"
+    # Hy4 stays available by hand, but is never picked.
+    assert choose("investigate", state)[0] is None
+
+
 def test_investigation_prefers_deepseek_then_glm():
-    # DeepSeek reports faster than GLM, so it leads while it has quota.
+    # DeepSeek reports faster than GLM, so it goes first while it has quota.
     state = snapshot(dsgo=slot(slack=1), glm=slot("boost", slack=95))
     picked, _ = choose("investigate", state)
     assert picked["name"] == "dsgo"
@@ -91,9 +103,6 @@ def test_investigation_prefers_deepseek_then_glm():
         state = snapshot(ccds=slot(verdict), glm=slot())
         assert choose("investigate", state)[0]["name"] == "glm"
     assert choose("investigate", snapshot(ccds=slot(), glm=slot()))[0]["name"] == "ccds"
-    # The DeepSeek row leaves the free row's slack-first order untouched.
-    state = snapshot(swe2f=slot(slack=10), hy4f=slot("boost", slack=0))
-    assert choose("investigate", state)[0]["name"] == "swe2f"
 
 
 def test_token_pass_providers_follow_purpose_and_remaining_allowance():
@@ -143,21 +152,21 @@ def test_consultation_never_returns_the_parents_company():
 
 def test_expired_burn_and_unknown_never_win():
     state = snapshot(luna=slot("boost", burn_until=(NOW - timedelta(minutes=1)).isoformat()),
-                     glm=slot("unknown"), hy4f=slot())
-    result, _ = choose("investigate", state)
-    assert result["name"] == "hy4f" and result["t3"] is None
+                     glm=slot("unknown"), ccds=slot("stop"), dsgo=slot("stop"), odds=slot("boost"))
+    # Luna and GLM both rank above OpenDesign, so only their exclusion lets it win.
+    assert choose("investigate", state)[0]["name"] == "odds"
 
 
 def test_expiring_credit_takes_precedence_only_on_eligible_tier():
     # An expiring reset credit breaks ties inside one row only.
-    state = snapshot(swe2f=slot(slack=1), hy4f=slot(slack=50))
-    state["models"]["swe2f"]["reset_credit_expires"] = (NOW + timedelta(days=6)).isoformat()
-    assert choose("investigate", state)[0]["name"] == "swe2f"
-    state["models"]["swe2f"]["reset_credit_expires"] = (NOW + timedelta(days=8)).isoformat()
-    assert choose("investigate", state)[0]["name"] == "hy4f"
-    state = snapshot(glm=slot("boost", slack=20), swe2f=slot())
-    state["models"]["swe2f"]["reset_credit_expires"] = (NOW + timedelta(days=6)).isoformat()
-    assert choose("investigate", state)[0]["name"] == "glm"
+    state = snapshot(ccds=slot(slack=1), dsgo=slot(slack=50))
+    state["models"]["ccds"]["reset_credit_expires"] = (NOW + timedelta(days=6)).isoformat()
+    assert choose("investigate", state)[0]["name"] == "ccds"
+    state["models"]["ccds"]["reset_credit_expires"] = (NOW + timedelta(days=8)).isoformat()
+    assert choose("investigate", state)[0]["name"] == "dsgo"
+    state = snapshot(ccds=slot("boost", slack=20), glm=slot())
+    state["models"]["glm"]["reset_credit_expires"] = (NOW + timedelta(days=6)).isoformat()
+    assert choose("investigate", state)[0]["name"] == "ccds"
     state = snapshot(sonnet=slot(slack=12), sol=slot(slack=1, burn_until="until_reset"))
     assert choose("impl_hard", state, parent="gemini")[0]["name"] == "sonnet"
 
@@ -174,7 +183,7 @@ def test_deepseek_prefer_ties_and_skips():
 @pytest.mark.parametrize("key", ["investigate", "impl_light", "impl_fixed"])
 def test_opendesign_follows_the_go_plans_even_when_gx10_is_free(key):
     state = snapshot(ccds=slot("reserve"), dsgo=slot("stop"), deepseek=slot("boost"),
-                     odds=slot("boost"), glm=slot("boost", slack=95))
+                     odds=slot("boost"))
     assert choose(key, state)[0]["name"] == "odds"
     # Either Go plan comes first, and an unreadable one is not treated as used up.
     state["models"]["ccds"]["verdict"] = "go"
@@ -186,8 +195,7 @@ def test_opendesign_follows_the_go_plans_even_when_gx10_is_free(key):
     state["models"]["ccds"]["verdict"] = "reserve"
     for fields in ({"verdict": "go"}, {"verdict": "reserve"}, {"verdict": "boost", "reason": "burn"}):
         state["models"]["odds"].update(fields)
-        picked, _ = choose(key, state)
-        assert picked is None or picked["name"] == "glm"
+        assert choose(key, state)[0] is None
 
 
 def test_opendesign_must_be_editable_for_implementation():
