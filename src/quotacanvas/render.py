@@ -109,6 +109,8 @@ BRAND_COLORS = {
     "muse": "#F59E0B",
     "opendesign": "#84CC16",
     "commandcode": "#F97316",
+    "vercel": "#FFFFFF",
+    "fireworks": "#FF4D2E",
     # ローカル LLM サーバー (providers.local.<名前>、provider id "local:<名前>")
     # は窓と違って状態色 (空き/満杯/待ち) が主体なので、名前のドットは落ち着いた
     # シアン 1 色に寄せる。[providers.local.<名前>].color で台ごとに上書き可
@@ -1013,7 +1015,7 @@ MAX_SERVICES = 8        # auto_layout keeps at most this many services
 AUTO_COLUMNS = 4        # auto_layout が使う列数 (手動配置の上限とは別)
 MAX_COLUMNS = 5         # 列の上限 (large 1 枚 / small 2 枚で 1 列、small だけなら最大 10 枚)
 #: second_bar が自動 (None) のとき、小パネルに 2 本目のバーを出すサービス。
-SECOND_BAR_AUTO = ("opencode", "opendesign", "gemini", "devin", "kimicode")
+SECOND_BAR_AUTO = ("opencode", "opendesign", "gemini", "devin", "kimicode", "vercel", "fireworks")
 DESKTOP_MAX_COLUMNS = 6
 DESKTOP_MAX_CELLS = 30
 DESKTOP_CELL_W = 540
@@ -1450,6 +1452,8 @@ _PROVIDER_BADGES = {
     "opencode": "OC",
     "opendesign": "OD",
     "commandcode": "CC",
+    "vercel": "Vc",
+    "fireworks": "Fw",
     "muse": "Mu",
     "deepseek": "DS",
     "kimi": "Ki",

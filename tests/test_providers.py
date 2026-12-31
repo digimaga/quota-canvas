@@ -591,7 +591,7 @@ def test_window_identity_variants():
 # ------------------------------------------------- Provider / REGISTRY 構造
 
 def test_registry_shape():
-    assert list(providers.REGISTRY) == ["claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", "kimicode"]
+    assert list(providers.REGISTRY) == ["claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", "kimicode", "vercel", "fireworks"]
     for pid, provider in providers.REGISTRY.items():
         assert provider.id == pid
         assert callable(provider.detect) and callable(provider.fetch)
@@ -600,6 +600,10 @@ def test_registry_shape():
     assert providers.REGISTRY["glm"].shown_name == "GLM (Z.ai)"
     assert providers.REGISTRY["gemini"].shown_name == "Gemini (Antigravity)"
     assert providers.REGISTRY["claude"].needs_key is False
+    assert providers.REGISTRY["vercel"].needs_key is True
+    assert providers.REGISTRY["vercel"].shown_name == "Vercel AI Gateway"
+    assert providers.REGISTRY["fireworks"].needs_key is True
+    assert providers.REGISTRY["fireworks"].shown_name == "Fireworks Nexus"
 
 
 def _install(monkeypatch, pid, detection=None, usage=None):
@@ -643,6 +647,17 @@ def test_detect_all_reports_plan_and_windows(monkeypatch):
     assert glm["name"] == "GLM (Z.ai)"
     assert glm["needs_key"] is True and glm["plan"] is None
     assert glm["windows"] == [] and glm["error"] == "API キーが未設定"
+
+
+def test_detect_all_includes_opt_in_providers_as_configuration_candidates(monkeypatch):
+    """既定で無効な Vercel / Fireworks も detect の一覧には出る。"""
+    _install(monkeypatch, "vercel", Detection(False, None, "API キーが未設定"), None)
+    _install(monkeypatch, "fireworks", Detection(False, None, "API キーが未設定"), None)
+    entries = {e["provider"]: e for e in providers.detect_all(NOW)}
+    assert entries["vercel"]["name"] == "Vercel AI Gateway"
+    assert entries["vercel"]["needs_key"] is True
+    assert entries["fireworks"]["name"] == "Fireworks Nexus"
+    assert entries["fireworks"]["needs_key"] is True
 
 
 def test_detect_all_skips_part_of_windows(monkeypatch):
@@ -703,7 +718,7 @@ def test_fetch_all_picks_up_registry_additions(monkeypatch):
     dummy = Provider("grok", "Grok", False, lambda: Detection(True, "テスト"), fetch)
     monkeypatch.setitem(providers.REGISTRY, "grok", dummy)
     results = providers.fetch_all(NOW)
-    assert [r.provider for r in results] == ["claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode"]
+    assert [r.provider for r in results] == ["claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", "vercel", "fireworks"]
     assert next(r for r in results if r.provider == "grok").name == "Grok"
 
 
@@ -907,7 +922,7 @@ def test_detect_all_fallback_error_english(monkeypatch):
     _install(monkeypatch, "claude", Detection(False, None, None), None)
     # gemini は実機の agy を見に行くので、既定エラーの確認では差し替える
     _install(monkeypatch, "gemini", Detection(False, None, None), None)
-    for pid in ("openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", "kimicode"):
+    for pid in ("openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", "vercel", "fireworks", "kimicode"):
         _install(monkeypatch, pid, Detection(False, None, None), None)
     i18n.set_language("en")
     try:

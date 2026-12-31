@@ -40,7 +40,7 @@ log = logging.getLogger("quotacanvas")
 
 DEFAULT_PATH = config_path()
 
-PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", kimi_code.ID)
+PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", kimi_code.ID, "vercel", "fireworks")
 
 INTERVAL_MIN = 60  # poll.interval の最小値 (秒)
 REDRAW_MIN = 10    # poll.redraw の最小値 (秒)
@@ -373,6 +373,8 @@ class Providers:
     opendesign: bool = True
     commandcode: bool = True
     kimicode: bool = False
+    vercel: bool = False
+    fireworks: bool = False
     kimicode_region: str = kimi_code.DEFAULT_REGION
     claude_token_refresh: str = "cli"  # "cli" = 期限切れ時に CLI の /status で更新 / "exec" = `claude -p` / "off" = しない
     codex_token_refresh: str = "cli"   # "cli" = 401/403 時に app-server で更新 / "exec" = `codex exec` / "off" = しない

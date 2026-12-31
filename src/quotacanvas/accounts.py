@@ -9,7 +9,7 @@ from typing import Optional, Tuple
 
 API_KEY_PROVIDERS = frozenset({
     "openrouter", "deepseek", "kimi", "glm", "opendesign", "commandcode",
-    "opencode", "devin",
+    "opencode", "devin", "vercel", "fireworks",
 })
 _SEPARATOR = "@"
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")

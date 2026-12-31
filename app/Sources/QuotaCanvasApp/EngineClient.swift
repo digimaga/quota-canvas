@@ -131,7 +131,7 @@ final class EngineClient: @unchecked Sendable {
     /// WebKit の期限を明示 timeout として渡すので、この既定は明示のない呼び出し
     /// （muse-ingest などローカル処理）の保険。
     static var museTimeout: TimeInterval = 90
-    /// detect（`detect --json`）の既定。エンジンの detect_all は最大 14 サービスを
+    /// detect（`detect --json`）の既定。エンジンの detect_all は最大 16 サービスを
     /// 直列に 1 回ずつ取得する（src/quotacanvas/providers/__init__.py の detect_all）:
     /// HTTP は 1 回 15 秒（providers/_base.py TIMEOUT）で claude 1 + codex 2
     /// （利用量とリセット権）+ glm 1 + grok 1 + openrouter 2 + deepseek 1 +
@@ -140,9 +140,11 @@ final class EngineClient: @unchecked Sendable {
     /// 約 20 秒、opendesign は (15+3+7.5)×2 = 51 秒（一時失敗の 1 回再試行込み）、
     /// commandcode は credits 15 + whoami 7.5 + subscriptions 7.5 = 30 秒。
     /// 有効な Kimi Code は一時失敗時の再試行と本文の読取上限も含めて約 56 秒。
-    /// エンジン起動とパースの余裕を含めて 360 秒。
+    /// vercel は 1 回 15 秒、fireworks は accounts / users / nexusPlanUsage の
+    /// 3 回で最大 45 秒。
+    /// エンジン起動とパースの余裕を含めて 450 秒。
     /// （`detect --cached` はキャッシュ欠損時にこの全取得に落ちるので同じ値）
-    static var detectTimeout: TimeInterval = 360
+    static var detectTimeout: TimeInterval = 450
     /// 期限で SIGTERM を送ったあと、無視されていた場合に SIGKILL を送るまでの猶予。
     static var killGrace: TimeInterval = 5
     /// 子が終わったあとも孫プロセスが pipe を握っていて EOF が来ないときに、

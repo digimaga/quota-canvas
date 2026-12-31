@@ -55,7 +55,8 @@ brightness = 20
 #          small に限り main = "" で空き段（位置だけ保つ）にできます。
 #   second_bar = small パネルの下に 2 本目のバー（5 時間・日次などの短い窓）を出すか。
 #          true = 出す / false = 出さない / 省略 = 自動（OpenCode Go・OpenDesign Go・
-#          Gemini・Devin のときだけ出す）。出すときはリセットまでの時間が % の上に移ります。
+#          Gemini・Devin・Kimi Code・Vercel・Fireworks のときだけ出す）。
+#          出すときはリセットまでの時間が % の上に移ります。
 #          large では無視されます（サブの窓を使います）。
 # 上限: 列は最大 5 つ（5 列すべて small にすれば最大 10 枚）。
 # [[layout.panels]]
@@ -229,7 +230,7 @@ enabled = true
 enabled = true
 # color = "#3B82F6"
 
-# 追加アカウント対応: glm, opendesign, commandcode, opencode, devin, openrouter, deepseek, kimi。
+# 追加アカウント対応: glm, opendesign, commandcode, opencode, devin, openrouter, deepseek, kimi, vercel, fireworks。
 # [providers.<provider>.accounts.<name>] の ID は <provider>@<name>。
 # 例のキーは `quota-canvas set-key glm@work` でキーチェーンに保存する。
 # 親の [providers.glm] が enabled = false でも、追加側が有効なら取得する。
@@ -312,6 +313,22 @@ enabled = true
 # Command Code 公式 CLI の `cmd login`（~/.commandcode/auth.json の apiKey）を読む。
 # キーチェーン quota-canvas/commandcode と環境変数 COMMANDCODE_API_KEY があればそちらを優先
 # color = "#F97316"
+
+[providers.vercel]
+enabled = false
+# quota-canvas set-key vercel で Vercel AI Gateway の API キーを保存
+# Token Pass を使うときは enabled = true にする（既定はオフ）
+# キーチェーンに無いときは環境変数 AI_GATEWAY_API_KEY を読む
+# Token Pass の月間枠と、プランに 5 時間枠があればそれを表示する
+# color = "#FFFFFF"
+
+[providers.fireworks]
+enabled = false
+# quota-canvas set-key fireworks で Fireworks Nexus の API キーを保存
+# Nexus を使うときは enabled = true にする（既定はオフ）
+# キーチェーンに無いときは環境変数 FIREWORKS_API_KEY を読む
+# Nexus Plan の月間枠と 5 時間枠を表示する
+# color = "#FF4D2E"
 
 # ローカル LLM サーバー（OpenAI 互換サーバーの並列枠の空きを /metrics から取る）。
 # サーバー名ごとに [providers.local.<名前>] を 1 つ書けます（名前は半角英数字と

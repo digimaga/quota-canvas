@@ -50,7 +50,23 @@ def test_missing_file_gives_defaults(tmp_path):
     assert cfg.pacing.tight == pytest.approx(92.0)
     assert cfg.pacing.on_track == pytest.approx(70.0)
     assert cfg.providers.enabled() == {"claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode"}
+    # Vercel / Fireworks は既定で無効だが、設定候補としては残す。
+    assert cfg.providers.vercel is False and cfg.providers.fireworks is False
+    data = config_to_dict(cfg)["providers"]
+    assert data["vercel"] == {"enabled": False, "windows": []}
+    assert data["fireworks"] == {"enabled": False, "windows": []}
+    parsed = tomllib.loads(format_toml(cfg))
+    assert parsed["providers"]["vercel"]["enabled"] is False
+    assert parsed["providers"]["fireworks"]["enabled"] is False
     assert not cfg.is_stale()
+
+
+def test_example_config_keeps_vercel_and_fireworks_opt_in():
+    import tomllib
+    from pathlib import Path
+    example = tomllib.loads((Path(__file__).resolve().parents[1] / "config.example.toml").read_text(encoding="utf-8"))
+    assert example["providers"]["vercel"]["enabled"] is False
+    assert example["providers"]["fireworks"]["enabled"] is False
 
 
 def test_default_path_is_under_dot_config():
@@ -1112,7 +1128,7 @@ def test_fetch_all_enabled_subset(monkeypatch):
 def test_fetch_all_enabled_none_fetches_all(monkeypatch):
     _patch_providers(monkeypatch)
     results = providers.fetch_all(NOW, enabled=None)
-    assert [r.provider for r in results] == ["claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode"]
+    assert [r.provider for r in results] == ["claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", "vercel", "fireworks"]
     assert results[4].error  # gemini: no keychain entry under the test fixture
 
 

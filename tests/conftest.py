@@ -197,7 +197,8 @@ def _no_real_api_credentials(monkeypatch):
     monkeypatch.setattr(keychain, "read_available", read_available)
     for variable in ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "KIMI_CODE_API_KEY",
                      "ZAI_API_KEY", "OPENCODE_API_KEY", "MUSE_COOKIE", "VELA_CONTROL_KEY",
-                     "VELA_API_URL", "AMR_PROFILE", "COMMANDCODE_API_KEY"):
+                     "VELA_API_URL", "AMR_PROFILE", "COMMANDCODE_API_KEY",
+                     "AI_GATEWAY_API_KEY", "FIREWORKS_API_KEY"):
         monkeypatch.delenv(variable, raising=False)
     return original, original_available
 

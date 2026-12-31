@@ -31,7 +31,7 @@ from ._base import (  # noqa: F401  (re-export)
     _utc_now, _window_identity, classify_error, describe_error, http_get_json,
     http_post_json, read_account_key,
 )
-from . import claude, codex, gemini, glm, grok, openrouter, deepseek, kimi, kimicode, opencode, devin, muse, opendesign, commandcode, local  # noqa: F401
+from . import claude, codex, gemini, glm, grok, openrouter, deepseek, kimi, kimicode, opencode, devin, muse, opendesign, commandcode, vercel, fireworks, local  # noqa: F401
 
 CLAUDE_USAGE_URL = claude.CLAUDE_USAGE_URL
 CODEX_USAGE_URL = codex.CODEX_USAGE_URL
@@ -50,7 +50,7 @@ parse_reset_credits = codex.parse_reset_credits
 # サービスを追加するときは、モジュールを 1 ファイル足してここに並べる。
 # local (providers.local.<名前> のローカル LLM サーバー) は名前ごとに台数分
 # 定義できるので REGISTRY に入れず、providers.local 経由で別途取得する。
-_MODULES = (claude, codex, glm, grok, gemini, openrouter, deepseek, kimi, opencode, devin, muse, opendesign, commandcode, kimicode)
+_MODULES = (claude, codex, glm, grok, gemini, openrouter, deepseek, kimi, opencode, devin, muse, opendesign, commandcode, kimicode, vercel, fireworks)
 REGISTRY: Dict[str, Provider] = {m.PROVIDER.id: m.PROVIDER for m in _MODULES}
 _ACCOUNT_MODULES = {m.PROVIDER.id: m for m in _MODULES if m.PROVIDER.id in API_KEY_PROVIDERS}
 

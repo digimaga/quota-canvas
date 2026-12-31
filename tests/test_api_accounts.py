@@ -164,7 +164,7 @@ def test_poller_fetches_all_eight_account_types_in_parallel(tmp_path, monkeypatc
 
     def get(url, headers, **kwargs):
         auth = headers["Authorization"]
-        for pid in ("deepseek", "kimi", "openrouter", "glm", "commandcode", "opencode", "opendesign"):
+        for pid in ("deepseek", "kimi", "openrouter", "glm", "commandcode", "opencode", "opendesign", "vercel", "fireworks"):
             if auth.removeprefix("Bearer ") == f"dummy-{pid}@work":
                 break
         else:
@@ -192,6 +192,27 @@ def test_poller_fetches_all_eight_account_types_in_parallel(tmp_path, monkeypatc
             return {"data": {}}
         if pid == "opencode":
             return {"usage": {"weekly": {"percent": 20, "status": "ok"}}}
+        if pid == "vercel":
+            assert url == providers.vercel.CREDITS_URL
+            return {"token_pass": {"granted": "100", "remaining": "40", "resets_at": None}}
+        if pid == "fireworks":
+            if url.endswith("/v1/accounts?pageSize=2"):
+                return {"accounts": [{"name": "accounts/dummy-account"}]}
+            if url.endswith("/users?pageSize=2"):
+                return {"users": [{"name": "accounts/dummy-account/users/dummy-user"}]}
+            assert url.endswith("/nexusPlanUsage")
+            return {
+                "monthly": {
+                    "usedPercent": 10.0,
+                    "startTime": NOW.isoformat(),
+                    "endTime": (NOW + timedelta(days=30)).isoformat(),
+                },
+                "rollingWindow": {
+                    "usedPercent": 5.0,
+                    "startTime": NOW.isoformat(),
+                    "endTime": (NOW + timedelta(hours=5)).isoformat(),
+                },
+            }
         if url.endswith("/workspaces/current"):
             return {"workspaceId": "dummy-workspace"}
         return {"wallet": {"balanceUsd": "2.5"}, "designPlanWindows": [

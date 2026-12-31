@@ -56,7 +56,7 @@
 "2本目: %@" = "Second: %@";
 "表示する" = "Show";
 "表示しない" = "Don't show";
-"自動: OpenCode Go・OpenDesign Go・Gemini・Devin・Kimi Code の小パネルで、5 時間枠などの短い窓を 2 本目のバーに出します。" = "Auto: on small panels for OpenCode Go, OpenDesign Go, Gemini, Devin, and Kimi Code, a second bar shows short windows such as the 5-hour window.";
+"自動: OpenCode Go・OpenDesign Go・Gemini・Devin・Kimi Code・Vercel・Fireworks の小パネルで、5 時間枠などの短い窓を 2 本目のバーに出します。" = "Auto: on small panels for OpenCode Go, OpenDesign Go, Gemini, Devin, Kimi Code, Vercel, and Fireworks, a second bar shows short windows such as the 5-hour window.";
 "Kimi Code の接続先" = "Kimi Code region";
 "海外（kimi.ai）" = "International (kimi.ai)";
 "中国（kimi.com）" = "China (kimi.com)";
