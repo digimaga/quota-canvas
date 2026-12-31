@@ -330,3 +330,53 @@ def test_parse_glm_ignores_explicit_type_only():
     _, windows = glm.parse_glm(
         _payload({"unit": 3, "number": 5, "percentage": 25}), NOW)
     assert windows == []
+
+
+@pytest.mark.parametrize("failure", [{"success": False}, {"code": 500}])
+def test_fetch_failed_quota_is_error_even_with_reset_credits(monkeypatch, failure):
+    quota = _payload(_limit("TOKENS_LIMIT", 3, 5, percentage=30))
+    quota.update(failure)
+    credits = {"data": {"fiveHourResets": [{"expireTime": "2026-12-22 23:59:59"}]}}
+    calls = []
+    _patch_http(monkeypatch, quota, credits, calls)
+    usage = glm.fetch(NOW)
+    assert usage.error is not None
+    assert usage.windows == []
+    assert calls == [glm.GLM_USAGE_URL]
+
+
+def test_fetch_legacy_quota_without_status_fields(monkeypatch):
+    quota = {"data": {"limits": [_limit("TOKENS_LIMIT", 3, 5, percentage=30)]}}
+    _patch_http(monkeypatch, quota)
+    assert glm.fetch(NOW).error is None
+
+
+@pytest.mark.parametrize("raw", [0, -1, True, "bad", 10**400])
+def test_invalid_reset_does_not_roll_over_usage(raw):
+    _, windows = glm.parse_glm(_payload(
+        _limit("TOKENS_LIMIT", 3, 5, percentage=90, nextResetTime=raw)), NOW)
+    assert windows[0].resets_at is None
+    assert windows[0].rolled_over(NOW).used_percent == 90
+
+
+@pytest.mark.parametrize("offset,valid", [
+    (timedelta(hours=5, minutes=1), True),
+    (timedelta(hours=5, minutes=1, milliseconds=1), False),
+    (timedelta(minutes=-1), True),
+])
+def test_five_hour_reset_range_and_rollover(offset, valid):
+    reset = NOW + offset
+    _, windows = glm.parse_glm(_payload(_limit(
+        "TOKENS_LIMIT", 3, 5, percentage=90,
+        nextResetTime=int(reset.timestamp() * 1000))), NOW)
+    window = windows[0]
+    assert window.resets_at == (reset if valid else None)
+    assert window.rolled_over(NOW).used_percent == (0 if offset < timedelta() else 90)
+
+
+def test_longer_window_future_reset_is_preserved():
+    reset = NOW + timedelta(days=6)
+    _, windows = glm.parse_glm(_payload(_limit(
+        "TOKENS_LIMIT", 6, 1, percentage=90,
+        nextResetTime=int(reset.timestamp() * 1000))), NOW)
+    assert windows[0].resets_at == reset

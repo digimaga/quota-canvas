@@ -220,7 +220,8 @@ GLM_PAYLOAD = {
 
 
 def test_parse_glm_windows():
-    name, windows = parse_glm(GLM_PAYLOAD, NOW)
+    # 5時間枠の終了時刻 (20:00 UTC) まで4時間の時点で検証する。
+    name, windows = parse_glm(GLM_PAYLOAD, _dt(2026, 10, 24, 16))
     assert name == "GLM Pro"
     by_key = {w.key: w for w in windows}
     assert set(by_key) == {"5h", "weekly", "30d"}  # TIME_LIMIT と不明 unit は無い

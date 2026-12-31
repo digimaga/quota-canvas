@@ -150,7 +150,7 @@ def _glm_percent(limit: Dict[str, Any]) -> Optional[float]:
     return max(0.0, min(100.0, percentage))
 
 
-def _glm_window(limit: Dict[str, Any], kind: str) -> Optional[Window]:
+def _glm_window(limit: Dict[str, Any], kind: str, now: datetime) -> Optional[Window]:
     """TOKENS_LIMIT / CREDIT_LIMIT / TIME_LIMIT の 1 件を Window にする。
 
     長さが引けない (unit が未知など) か使用率が読めない limit は None。
@@ -173,12 +173,17 @@ def _glm_window(limit: Dict[str, Any], kind: str) -> Optional[Window]:
     key, label, length = _window_identity(seconds)
     if kind == "TIME_LIMIT":
         key, label = "mcp_" + key, "MCP " + label
-    return Window(
-        "glm", key, label, used, _from_epoch_millis(limit.get("nextResetTime")), length,
-    )
+    raw_reset = limit.get("nextResetTime")
+    try:
+        reset = _from_epoch_millis(raw_reset) if not isinstance(raw_reset, bool) and float(raw_reset) > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        reset = None
+    if length == timedelta(hours=5) and reset is not None and reset - now > timedelta(hours=5, minutes=1):
+        reset = None
+    return Window("glm", key, label, used, reset, length)
 
 
-def _glm_windows(data: Dict[str, Any], kinds: Tuple[str, ...]) -> List[Window]:
+def _glm_windows(data: Dict[str, Any], kinds: Tuple[str, ...], now: datetime) -> List[Window]:
     """``kinds`` の limit を窓にする (同じ key は使用率の高いほうを残す)。"""
     payload = data.get("data") if isinstance(data, dict) else None
     if not isinstance(payload, dict):
@@ -187,7 +192,7 @@ def _glm_windows(data: Dict[str, Any], kinds: Tuple[str, ...]) -> List[Window]:
     for limit in payload.get("limits") or []:
         if not isinstance(limit, dict) or limit.get("type") not in kinds:
             continue  # 未知の type は読まない
-        window = _glm_window(limit, limit["type"])
+        window = _glm_window(limit, limit["type"], now)
         if window is None:
             continue
         # 同じ長さの窓が複数 (トークン枠とクレジット枠など) 来たら 1 つにまとめる。
@@ -211,19 +216,19 @@ def parse_glm(data: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[str
     payload = data.get("data") if isinstance(data, dict) else None
     level = str(payload.get("level") or "").strip().capitalize() \
         if isinstance(payload, dict) else ""
-    return ("GLM " + level).strip(), _glm_windows(data, _GLM_PLAN_KINDS)
+    return ("GLM " + level).strip(), _glm_windows(data, _GLM_PLAN_KINDS, now or datetime.now(timezone.utc))
 
 
-def parse_glm_mcp(data: Dict[str, Any]) -> Optional[Window]:
+def parse_glm_mcp(data: Dict[str, Any], now: Optional[datetime] = None) -> Optional[Window]:
     """TIME_LIMIT (MCP の時間ベース利用) 1 件を窓にする。無ければ None。
 
     zai.js と同じく、複数あるときは最後の 1 件を使う。
     """
-    windows = _glm_windows(data, ("TIME_LIMIT",))
+    windows = _glm_windows(data, ("TIME_LIMIT",), now or datetime.now(timezone.utc))
     return windows[-1] if windows else None
 
 
-def _attach_mcp(windows: List[Window], data: Dict[str, Any]) -> List[Window]:
+def _attach_mcp(windows: List[Window], data: Dict[str, Any], now: datetime) -> List[Window]:
     """MCP の窓を、Coding Plan のいちばん長い窓 (メイン窓) の内訳として足す。
 
     MCP は Coding Plan のトークン枠とは別の上限なので独立した窓にはせず、
@@ -232,7 +237,7 @@ def _attach_mcp(windows: List[Window], data: Dict[str, Any]) -> List[Window]:
     増える。Coding Plan の窓が無いときは MCP をそのまま独立した窓にする
     (内訳にする親が無いため)。
     """
-    mcp = parse_glm_mcp(data)
+    mcp = parse_glm_mcp(data, now)
     if mcp is None:
         return windows
     if not windows:
@@ -346,8 +351,11 @@ def _headers(key: str) -> Dict[str, str]:
 def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
     key = read_account_key(account) if account else read_glm_api_key()
     data = http_get_json(GLM_USAGE_URL, _headers(key))
+    if (isinstance(data, dict) and
+            (data.get("success") is False or data.get("code", 200) != 200)):
+        return ProviderUsage("glm", "GLM", [], t("providers.gemini.no_quota"), now)
     name, windows = parse_glm(data, now)
-    windows = _attach_mcp(windows, data)
+    windows = _attach_mcp(windows, data, now)
     balance = parse_glm_credit_balance(data)
     usage = ProviderUsage("glm", name, windows, None, now,
                           balances=[balance] if balance is not None else [])
