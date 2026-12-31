@@ -300,9 +300,10 @@ def test_429_backoff_skips_fetch_then_retries(tmp_path, monkeypatch):
         return _other(pid, now)
 
     fake = FakeFetch(monkeypatch, behavior)
-    poller = _poller(tmp_path, enabled=None)        # enabled=None (全部) でも動く
+    poller = _poller(tmp_path, enabled=None)        # enabled=None (既定の対象) でも動く
+    default_order = [pid for pid in providers.REGISTRY if pid != "kimicode"]
     result = poller.fetch(NOW)
-    assert [u.provider for u in result] == list(providers.REGISTRY)  # 順序は従来どおり
+    assert [u.provider for u in result] == default_order
     assert result[0].error == "HTTP 429"
     assert fake.times_called("claude") == 1
 
@@ -310,7 +311,7 @@ def test_429_backoff_skips_fetch_then_retries(tmp_path, monkeypatch):
     result = poller.fetch(NOW + timedelta(minutes=1))
     assert fake.times_called("claude") == 0         # バックオフ中は取りに行かない
     assert all("claude" not in passed for _, _, passed in fake.calls)  # enabled から外れる
-    assert [u.provider for u in result] == list(providers.REGISTRY)
+    assert [u.provider for u in result] == default_order
     assert result[0].error == "HTTP 429"            # last_good 無し -> 直近の 429 エラー
 
     fake.calls.clear()

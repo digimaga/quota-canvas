@@ -384,7 +384,7 @@ def _patch_all_fetches(monkeypatch, fetch_fn):
     lock = threading.Lock()
 
     def make_fetch(pid):
-        def fetch(now):
+        def fetch(now, **_options):
             with lock:
                 calls.append(pid)
             return fetch_fn(pid, now)
@@ -413,7 +413,7 @@ def test_fetch_all_keeps_registry_order_when_completion_order_is_reversed(monkey
         return ProviderUsage(pid, pid, [], None, now)
 
     calls = _patch_all_fetches(monkeypatch, fetch_fn)
-    results = providers.fetch_all(NOW)
+    results = providers.fetch_all(NOW, kimicode_region="international")
     assert completed == list(reversed(pids))
 
     assert [u.provider for u in results] == pids
@@ -441,7 +441,7 @@ def test_fetch_all_fetches_in_parallel(monkeypatch):
 
 
 def test_fetch_all_concurrency_never_exceeds_worker_cap(monkeypatch):
-    """13 サービスでも同時に走る取得は MAX_FETCH_WORKERS 件まで。"""
+    """全サービスを取得しても同時に走るのは MAX_FETCH_WORKERS 件まで。"""
     lock = threading.Lock()
     state = {"active": 0, "peak": 0}
 
@@ -455,8 +455,7 @@ def test_fetch_all_concurrency_never_exceeds_worker_cap(monkeypatch):
         return ProviderUsage(pid, pid, [], None, now)
 
     _patch_all_fetches(monkeypatch, fetch_fn)
-    results = providers.fetch_all(NOW)
-
+    results = providers.fetch_all(NOW, kimicode_region="international")
     assert len(results) == len(providers.REGISTRY)
     assert 1 < state["peak"] <= providers.MAX_FETCH_WORKERS
 
@@ -512,9 +511,9 @@ def test_fetch_all_parallel_matches_sequential(monkeypatch):
     _patch_all_fetches(monkeypatch, fetch_fn)
 
     monkeypatch.setattr(providers, "MAX_FETCH_WORKERS", 1)
-    sequential = providers.fetch_all(NOW)
+    sequential = providers.fetch_all(NOW, kimicode_region="international")
     monkeypatch.setattr(providers, "MAX_FETCH_WORKERS", 3)
-    parallel = providers.fetch_all(NOW)
+    parallel = providers.fetch_all(NOW, kimicode_region="international")
 
     assert parallel == sequential
 
@@ -551,7 +550,7 @@ def test_fetch_all_parallel_isolates_failures(monkeypatch):
                              None, now)
 
     _patch_all_fetches(monkeypatch, fetch_fn)
-    results = providers.fetch_all(NOW)
+    results = providers.fetch_all(NOW, kimicode_region="international")
     by_pid = {u.provider: u for u in results}
 
     assert by_pid["claude"].error == "timeout"
@@ -592,7 +591,7 @@ def test_window_identity_variants():
 # ------------------------------------------------- Provider / REGISTRY 構造
 
 def test_registry_shape():
-    assert list(providers.REGISTRY) == ["claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode"]
+    assert list(providers.REGISTRY) == ["claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", "kimicode"]
     for pid, provider in providers.REGISTRY.items():
         assert provider.id == pid
         assert callable(provider.detect) and callable(provider.fetch)
@@ -908,7 +907,7 @@ def test_detect_all_fallback_error_english(monkeypatch):
     _install(monkeypatch, "claude", Detection(False, None, None), None)
     # gemini は実機の agy を見に行くので、既定エラーの確認では差し替える
     _install(monkeypatch, "gemini", Detection(False, None, None), None)
-    for pid in ("openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode"):
+    for pid in ("openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", "kimicode"):
         _install(monkeypatch, pid, Detection(False, None, None), None)
     i18n.set_language("en")
     try:

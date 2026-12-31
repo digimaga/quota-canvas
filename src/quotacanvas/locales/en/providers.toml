@@ -32,6 +32,7 @@ total_usage = "Total usage"
 [window]
 weekly = "Weekly"
 monthly = "Monthly"
+kimicode_monthly = "Shared monthly"
 five_hours = "5h"
 days = "{n}d"
 hours = "{n}h"

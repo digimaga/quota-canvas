@@ -32,6 +32,7 @@ total_usage = "累計の使用"
 [window]
 weekly = "週間"
 monthly = "月間"
+kimicode_monthly = "共有月間"
 five_hours = "5時間"
 days = "{n}日"
 hours = "{n}時間"

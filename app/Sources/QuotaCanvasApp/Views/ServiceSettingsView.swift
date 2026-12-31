@@ -81,6 +81,7 @@ struct ServiceSettingsView: View {
                         enabledBinding: enabledBinding(service),
                         windowsBinding: windowsBinding(service),
                         tokenRefreshBinding: tokenRefreshBinding(service),
+                        kimiCodeRegionBinding: service.provider == "kimicode" ? kimiCodeRegionBinding : nil,
                         colorBinding: colorBinding(service),
                         hasCustomColor: doc?.providerColor(service.provider) != nil,
                         onSaveKey: { Task { await saveKey(service) } },
@@ -134,6 +135,18 @@ struct ServiceSettingsView: View {
             set: { newValue in
                 guard var updated = doc else { return }
                 updated.setProviderEnabled(service.provider, newValue)
+                doc = updated
+                Task { await save(updated) }
+            }
+        )
+    }
+
+    private var kimiCodeRegionBinding: Binding<ConfigDocument.KimiCodeRegion> {
+        Binding(
+            get: { doc?.kimiCodeRegion ?? .international },
+            set: { region in
+                guard var updated = doc else { return }
+                updated.kimiCodeRegion = region
                 doc = updated
                 Task { await save(updated) }
             }
@@ -392,6 +405,7 @@ private struct ServiceRow: View {
     @Binding var enabledBinding: Bool
     @Binding var windowsBinding: Set<String>
     let tokenRefreshBinding: Binding<Bool>? // Claude 行のみ非 nil
+    let kimiCodeRegionBinding: Binding<ConfigDocument.KimiCodeRegion>?
     @Binding var colorBinding: Color
     let hasCustomColor: Bool
     let onSaveKey: () -> Void
@@ -461,6 +475,15 @@ private struct ServiceRow: View {
                 Text("期限切れ時に claude を軽く 1 回実行して更新させます。オフにすると、切れたらパネルに案内を出すだけになります。")
                     .font(.caption).foregroundStyle(.secondary)
                     .padding(.leading, 24)
+            }
+
+            if let kimiCodeRegionBinding {
+                Picker("Kimi Code の接続先", selection: kimiCodeRegionBinding) {
+                    Text("海外（kimi.ai）").tag(ConfigDocument.KimiCodeRegion.international)
+                    Text("中国（kimi.com）").tag(ConfigDocument.KimiCodeRegion.china)
+                }
+                .disabled(busy)
+                .padding(.leading, 24)
             }
 
             if service.provider == "muse" {

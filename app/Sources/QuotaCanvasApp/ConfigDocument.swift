@@ -126,6 +126,19 @@ struct ConfigDocument {
         setProviderDict(provider, ["enabled": enabled])
     }
 
+    enum KimiCodeRegion: String {
+        case international
+        case china
+    }
+
+    var kimiCodeRegion: KimiCodeRegion {
+        get {
+            (providerDict("kimicode")["region"] as? String).flatMap(KimiCodeRegion.init(rawValue:))
+                ?? .international
+        }
+        set { setProviderDict("kimicode", ["region": newValue.rawValue]) }
+    }
+
     /// 窓キーのリスト。空配列 = すべて表示（コントラクト）。
     func providerWindows(_ provider: String) -> [String] {
         providerDict(provider)["windows"] as? [String] ?? []

@@ -45,13 +45,13 @@ _NAMED_ONLY_WINDOWS = ROUTING_ONLY_WINDOWS | DISPLAY_ONLY_WINDOWS
 if TYPE_CHECKING:  # 循環 import を避ける (実行時は duck typing)
     from .config import Routing
 
-# routing check の既定ワーカー名。残高表示専用のサービスは含めない。
+# routing check の既定ワーカー名。表示専用のサービスは含めない。
 KNOWN_PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "opencode", "devin", "muse", "opendesign", "commandcode")
-NON_ROUTING_PROVIDERS = frozenset(("openrouter", "deepseek", "kimi"))
+NON_ROUTING_PROVIDERS = frozenset(("openrouter", "deepseek", "kimi", "kimicode"))
 CREDIT_SOON = timedelta(days=7)
 STATUS_MAX_BYTES = 16 * 1024 * 1024
 # コーディングに使えず、振り分けでは自動的に「監視のみ」扱いにする provider。
-# providers.Provider.recommendable = False のサービスと同じ集合 (test で一致を見る)。
+# 振り分けの対象のうち providers.Provider.recommendable = False のサービス。
 AUTO_MONITOR_PROVIDERS = frozenset(("muse",))
 # 利用規約で他の AI エージェントからの利用が認められない provider。
 # 振り分け (line / hook / check) では常に stop にするが、off (監視のみ) 扱いには

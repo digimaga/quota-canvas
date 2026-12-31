@@ -1044,6 +1044,7 @@ struct RegressionTests {
         try await testMuseCredentialCoordination(coordDir: coordDir)
 
         testServiceWindowSelection()
+        testKimiCodeRegion()
         try await testServiceSettingsSaveResync()
 
         let resyncDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1754,6 +1755,19 @@ struct RegressionTests {
               "a full window selection is stored as the empty array contract")
         check(ServiceSettingsView.windowKeysForSave(selected: [], all: ["win-a"]) == [],
               "an empty window selection keeps the empty array contract")
+    }
+
+    static func testKimiCodeRegion() {
+        var doc = ConfigDocument(object: ["providers": [
+            "kimi": ["enabled": true],
+            "kimicode": ["enabled": false, "windows": ["5h"]],
+        ]])
+        check(doc.kimiCodeRegion == .international, "Kimi Code defaults to the international region")
+        doc.kimiCodeRegion = .china
+        check(doc.kimiCodeRegion == .china, "Kimi Code preserves an explicit China region")
+        check(doc.providerWindows("kimicode") == ["5h"] && !doc.providerEnabled("kimicode"),
+              "editing the Kimi Code region preserves its other settings")
+        check(doc.providerEnabled("kimi"), "editing the Kimi Code region preserves Moonshot")
     }
 
     @MainActor static func testServiceSettingsSaveResync() async throws {

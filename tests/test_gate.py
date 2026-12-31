@@ -2422,10 +2422,11 @@ def test_off_providers_ignores_non_routing_providers():
 
 
 def test_auto_monitor_providers_match_non_recommendable_registry():
-    # 自動で監視のみにする provider = コーディングに使えない (recommendable=False) もの
+    # 振り分け対象のうち「今使う先」に出ない provider は自動で監視のみにする。
     from quotacanvas.providers import REGISTRY
 
-    expected = {name for name, p in REGISTRY.items() if not p.recommendable}
+    expected = {name for name, p in REGISTRY.items()
+                if not p.recommendable and name not in gate.NON_ROUTING_PROVIDERS}
     assert gate.AUTO_MONITOR_PROVIDERS == expected
 
 

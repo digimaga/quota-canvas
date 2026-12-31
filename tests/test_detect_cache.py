@@ -58,7 +58,7 @@ def test_detect_cached_returns_cache_without_fetch(monkeypatch, capsys, tmp_path
     path = _patch_path(monkeypatch, tmp_path)
     payload = {"cached_at": "2026-10-25T18:00:00+09:00",
                "services": [_entry("glm", detected=False, source=None,
-                                   error="API キーが未設定")]}
+                                   error="API キーが未設定"), _entry("kimicode")]}
     path.write_text(json.dumps(payload), encoding="utf-8")
 
     def detect_all(now=None):

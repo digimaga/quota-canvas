@@ -70,7 +70,7 @@ SHIFTS = [(0, 0), (4, 0), (4, 4), (0, 4), (-4, 4), (-4, 0), (-4, -4), (0, -4), (
 # 分単位で変わるため)。他のサービスは poll.interval のまま。
 LOCAL_REFRESH = 60  # 秒
 
-PROVIDER_ORDER = {"claude": 0, "codex": 1, "glm": 2, "grok": 3, "gemini": 4, "openrouter": 5, "deepseek": 6, "kimi": 7, "opencode": 8, "devin": 9, "muse": 10, "opendesign": 11, "commandcode": 12}
+PROVIDER_ORDER = {"claude": 0, "codex": 1, "glm": 2, "grok": 3, "gemini": 4, "openrouter": 5, "deepseek": 6, "kimi": 7, "opencode": 8, "devin": 9, "muse": 10, "opendesign": 11, "commandcode": 12, "kimicode": 13}
 
 Card = Tuple[ProviderUsage, Optional[Pace]]
 
@@ -434,11 +434,13 @@ class Poller:
                  local: Optional[Dict[str, Any]] = None,
                  backoff_path: Optional[Path] = None,
                  accounts: Optional[Dict[str, ApiAccount]] = None,
-                 status_path: Optional[Path] = None):
+                 status_path: Optional[Path] = None,
+                 kimicode_region: Optional[str] = None):
         self.history = history
         self.boundary_usages: List[ProviderUsage] = []  # 表示用推定を適用する前の取得結果
         self.enabled = enabled  # None なら全部、集合ならその provider だけ取得
         self.accounts = dict(accounts or {})
+        self.kimicode_region = kimicode_region
         # ローカル LLM サーバー ([providers.local.<名前>] の {名前: 設定})。
         # REGISTRY とは別経路で毎回 /metrics を読む (last-good を使わない)。
         self.local: Dict[str, Any] = dict(local) if local else {}
@@ -690,7 +692,14 @@ class Poller:
         enabled = set(self.enabled) if self.enabled is not None else None
         return [pid for pid in (*providers.REGISTRY,
                                 *(a.id for a in self.accounts.values() if a.enabled))
-                if enabled is None or pid in enabled]
+                if (enabled is None or pid in enabled)
+                and (pid != "kimicode" or self.kimicode_region is not None)]
+
+    def _fetch_options(self) -> Dict[str, Any]:
+        options: Dict[str, Any] = {"accounts": self.accounts} if self.accounts else {}
+        if self.kimicode_region is not None:
+            options["kimicode_region"] = self.kimicode_region
+        return options
 
     @staticmethod
     def _is_transient_retryable(error: Optional[str], error_kind: Optional[str]) -> bool:
@@ -809,8 +818,7 @@ class Poller:
         if deferred:
             # バックオフ中のサービスは取りに行かない (enabled を絞る)。
             fetch_enabled = active
-        account_options = {"accounts": self.accounts} if self.accounts else {}
-        fetched = providers.fetch_all(now, enabled=fetch_enabled, **account_options)
+        fetched = providers.fetch_all(now, enabled=fetch_enabled, **self._fetch_options())
         by_pid = {u.provider: u for u in fetched}
         result: List[ProviderUsage] = []
         history_windows = []
@@ -858,8 +866,7 @@ class Poller:
                 targets.add(pid)
         if not targets:
             return list(usages)
-        account_options = {"accounts": self.accounts} if self.accounts else {}
-        fetched = providers.fetch_all(now, enabled=targets, **account_options)
+        fetched = providers.fetch_all(now, enabled=targets, **self._fetch_options())
         by_pid = {u.provider: u for u in fetched}
         history_windows = []
         record_history = False
@@ -1397,9 +1404,11 @@ def _cmd_config(args, cfg: Config) -> int:
     print()
     print(t("cli.config.window_ids"))
     enabled = cfg.providers.enabled()
-    account_options = {"accounts": cfg.providers.accounts} if cfg.providers.accounts else {}
+    options: Dict[str, Any] = {"accounts": cfg.providers.accounts} if cfg.providers.accounts else {}
+    if cfg.providers.active_kimicode_region is not None:
+        options["kimicode_region"] = cfg.providers.active_kimicode_region
     usages = {u.provider: u for u in providers.fetch_all(
-        datetime.now(timezone.utc), enabled=enabled, **account_options)}
+        datetime.now(timezone.utc), enabled=enabled, **options)}
     for name in (*PROVIDERS, *cfg.providers.accounts):
         if name not in enabled:
             print("  %-7s %s" % (name, t("cli.config.disabled", name=name)))
@@ -1450,12 +1459,28 @@ def _cmd_detect(args) -> int:
     now = datetime.now(timezone.utc)
     use_cached = getattr(args, "cached", False)
     cached = detect_cache.read_cache() if use_cached else None
-    if getattr(args, "service", None):
-        payload = detect_cache.payload_for([providers.detect_one(args.service, now)], now)
+    service = getattr(args, "service", None)
+    options = {}
+    if cached is None and service in (None, "kimicode"):
+        try:
+            region = load_config(args.config).providers.active_kimicode_region
+        except ConfigError:
+            # 検出は続ける。無効な設定のときは Kimi Code に通信しない。
+            region = None
+        if region is not None:
+            options["kimicode_region"] = region
+    if service:
+        payload = detect_cache.payload_for([providers.detect_one(service, now, **options)], now)
     elif cached is not None:
         payload = cached
+        if "kimicode" in providers.REGISTRY and not any(
+                row["provider"] == "kimicode" for row in cached["services"]):
+            # 旧キャッシュを使っても、サービス画面に接続設定を出せるようにする。
+            payload = {**cached, "services": [
+                *cached["services"], providers.detect_one("kimicode", now),
+            ]}
     else:
-        payload = detect_cache.payload_for(providers.detect_all(now), now)
+        payload = detect_cache.payload_for(providers.detect_all(now, **options), now)
         try:
             detect_cache.write_cache(payload["services"], now)
         except OSError as exc:  # キャッシュを書けなくても detect 自体は成功
@@ -1676,7 +1701,8 @@ def _cmd_pick(args, cfg: Config) -> int:
         fresh, rec = False, None
     if not fresh:
         history = _history_for_read(args, cfg)
-        poller = Poller(history, enabled=cfg.providers.enabled(), record=False)
+        poller = Poller(history, enabled=cfg.providers.enabled(), record=False,
+                        kimicode_region=cfg.providers.active_kimicode_region)
         usages = poller.fetch(now)
         found = recommend(usages, history, now, early_tolerance=cfg.pacing.early_tolerance,
                           end_tolerance=cfg.pacing.end_tolerance, sleep=cfg.pacing.sleep,
@@ -2555,6 +2581,7 @@ def main(argv=None) -> int:
     p_notifications = sub.add_parser("notifications-plan", help="read notification snapshot JSON from stdin")
     _add_config_arg(p_notifications)
     p_detect = sub.add_parser("detect", help=t("cli.help.detect"))
+    _add_config_arg(p_detect)
     detect_mode = p_detect.add_mutually_exclusive_group()
     detect_mode.add_argument("--service", choices=sorted(providers.REGISTRY),
                           help="detect only the named service without updating the cache")
@@ -2706,7 +2733,8 @@ def main(argv=None) -> int:
     history = History(args.history, retention_days=cfg.history.retention_days) \
         if args.history else History(retention_days=cfg.history.retention_days)
     poller = Poller(history, enabled=cfg.providers.enabled(), local=cfg.providers.local,
-                    accounts=cfg.providers.accounts, status_path=STATUS_PATH)
+                    accounts=cfg.providers.accounts, status_path=STATUS_PATH,
+                    kimicode_region=cfg.providers.active_kimicode_region)
     screen = None if args.no_screen else _open_screen()
     applied_brightness = _apply_brightness(screen, cfg, None)
 
@@ -2832,6 +2860,7 @@ def main(argv=None) -> int:
                 poller.enabled = cfg.providers.enabled()
                 poller.local = cfg.providers.local
                 poller.accounts = cfg.providers.accounts
+                poller.kimicode_region = cfg.providers.active_kimicode_region
                 # 保持期間を変えたときは、次の整理から新しい日数を使う
                 # (値が変わったら解析キャッシュと整理のスロットルも捨てる)
                 _apply_history_settings(poller.history, cfg)

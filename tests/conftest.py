@@ -186,7 +186,7 @@ def _no_real_api_credentials(monkeypatch):
         return original(provider, service)
 
     def blocked(provider):
-        return provider in API_KEY_PROVIDERS or provider == "muse" or "@" in provider
+        return provider in API_KEY_PROVIDERS or provider in {"muse", "kimicode"} or "@" in provider
 
     def read_available(provider, service=keychain.SERVICE):
         if service == keychain.SERVICE and blocked(provider):
@@ -195,7 +195,7 @@ def _no_real_api_credentials(monkeypatch):
 
     monkeypatch.setattr(keychain, "read", read)
     monkeypatch.setattr(keychain, "read_available", read_available)
-    for variable in ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
+    for variable in ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "KIMI_CODE_API_KEY",
                      "ZAI_API_KEY", "OPENCODE_API_KEY", "MUSE_COOKIE", "VELA_CONTROL_KEY",
                      "VELA_API_URL", "AMR_PROFILE", "COMMANDCODE_API_KEY"):
         monkeypatch.delenv(variable, raising=False)

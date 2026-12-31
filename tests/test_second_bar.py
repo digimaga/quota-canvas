@@ -39,7 +39,7 @@ def _second(cards, spec):
 
 
 def test_auto_shows_for_listed_providers_only():
-    assert set(SECOND_BAR_AUTO) == {"opencode", "opendesign", "gemini", "devin"}
+    assert set(SECOND_BAR_AUTO) == {"opencode", "opendesign", "gemini", "devin", "kimicode"}
     for prov in SECOND_BAR_AUTO:
         sec = _second(_service(prov), PanelSpec(main=prov, size="small"))
         assert sec is not None and sec[2].window.key == "5h"

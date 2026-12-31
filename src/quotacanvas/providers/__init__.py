@@ -15,6 +15,7 @@ import math
 import urllib.error
 from dataclasses import replace
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Dict, List, Mapping, Optional, Set
 
 from ..accounts import API_KEY_PROVIDERS, ApiAccount
@@ -27,7 +28,7 @@ from ._base import (  # noqa: F401  (re-export)
     _utc_now, _window_identity, classify_error, describe_error, http_get_json,
     http_post_json, read_account_key,
 )
-from . import claude, codex, gemini, glm, grok, openrouter, deepseek, kimi, opencode, devin, muse, opendesign, commandcode, local  # noqa: F401
+from . import claude, codex, gemini, glm, grok, openrouter, deepseek, kimi, kimicode, opencode, devin, muse, opendesign, commandcode, local  # noqa: F401
 
 CLAUDE_USAGE_URL = claude.CLAUDE_USAGE_URL
 CODEX_USAGE_URL = codex.CODEX_USAGE_URL
@@ -46,7 +47,7 @@ parse_reset_credits = codex.parse_reset_credits
 # サービスを追加するときは、モジュールを 1 ファイル足してここに並べる。
 # local (providers.local.<名前> のローカル LLM サーバー) は名前ごとに台数分
 # 定義できるので REGISTRY に入れず、providers.local 経由で別途取得する。
-_MODULES = (claude, codex, glm, grok, gemini, openrouter, deepseek, kimi, opencode, devin, muse, opendesign, commandcode)
+_MODULES = (claude, codex, glm, grok, gemini, openrouter, deepseek, kimi, opencode, devin, muse, opendesign, commandcode, kimicode)
 REGISTRY: Dict[str, Provider] = {m.PROVIDER.id: m.PROVIDER for m in _MODULES}
 _ACCOUNT_MODULES = {m.PROVIDER.id: m for m in _MODULES if m.PROVIDER.id in API_KEY_PROVIDERS}
 
@@ -122,7 +123,8 @@ def _fetch_usage(pid: str, provider: Provider, moment: datetime) -> ProviderUsag
 
 def fetch_all(now: Optional[datetime] = None,
               enabled: Optional[Set[str]] = None,
-              accounts: Optional[Mapping[str, ApiAccount]] = None) -> List[ProviderUsage]:
+              accounts: Optional[Mapping[str, ApiAccount]] = None, *,
+              kimicode_region: Optional[str] = None) -> List[ProviderUsage]:
     """Fetch every provider; each failure becomes ProviderUsage.error.
 
     `enabled` が集合なら、その中に含まれる provider だけを取得する。
@@ -133,8 +135,15 @@ def fetch_all(now: Optional[datetime] = None,
     失敗の種類は error_kind に入れる (error の文字列は従来の短い理由のまま)。
     """
     moment = now if now is not None else _utc_now()
-    targets = [(pid, provider) for pid, provider in REGISTRY.items()
-               if enabled is None or pid in enabled]
+    targets = []
+    for pid, provider in REGISTRY.items():
+        if enabled is not None and pid not in enabled:
+            continue
+        if pid == kimicode.ID:
+            if kimicode_region is None:
+                continue
+            provider = replace(provider, fetch=partial(provider.fetch, region=kimicode_region))
+        targets.append((pid, provider))
     targets.extend((entry.id, account_provider(entry))
                    for entry in (accounts or {}).values()
                    if entry.enabled and (enabled is None or entry.id in enabled))
@@ -210,25 +219,30 @@ def _detection(provider: Provider) -> Detection:
         return Detection(False, None, _short_reason(exc))
 
 
-def detect_all(now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+def detect_all(now: Optional[datetime] = None, *,
+               kimicode_region: Optional[str] = None) -> List[Dict[str, Any]]:
     """detect --json の中身: 各サービスの認証情報の有無と、使えるならプラン/窓。
 
     使えるサービスは利用枠を 1 回だけ取得して plan と windows を調べる
     (AI トークンは消費しない)。決して例外を漏らさない。
     """
     moment = now if now is not None else _utc_now()
-    return [detect_one(pid, moment) for pid in REGISTRY]
+    return [detect_one(pid, moment, kimicode_region=kimicode_region) for pid in REGISTRY]
 
 
-def detect_one(provider_id: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+def detect_one(provider_id: str, now: Optional[datetime] = None, *,
+               kimicode_region: Optional[str] = None) -> Dict[str, Any]:
     """Detect one provider without fetching any other service."""
     provider = REGISTRY[provider_id]
     moment = now if now is not None else _utc_now()
     detection = _detection(provider)
     usage: Optional[ProviderUsage] = None
-    if detection.detected:
+    if detection.detected and (provider_id != kimicode.ID or kimicode_region is not None):
         try:
-            usage = provider.fetch(moment)
+            if provider_id == kimicode.ID:
+                usage = provider.fetch(moment, region=kimicode_region)
+            else:
+                usage = provider.fetch(moment)
         except Exception as exc:  # noqa: BLE001
             usage = ProviderUsage(provider_id, provider.name, [], _short_reason(exc), moment,
                                   error_kind=_classify(exc).value)

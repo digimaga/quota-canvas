@@ -103,6 +103,7 @@ BRAND_COLORS = {
     "openrouter": "#8B5CF6",
     "deepseek": "#4D6BFE",
     "kimi": "#18A999",
+    "kimicode": "#586DEB",
     "opencode": "#EC4899",
     "devin": "#0EA5E9",
     "muse": "#F59E0B",
@@ -1012,7 +1013,7 @@ MAX_SERVICES = 8        # auto_layout keeps at most this many services
 AUTO_COLUMNS = 4        # auto_layout が使う列数 (手動配置の上限とは別)
 MAX_COLUMNS = 5         # 列の上限 (large 1 枚 / small 2 枚で 1 列、small だけなら最大 10 枚)
 #: second_bar が自動 (None) のとき、小パネルに 2 本目のバーを出すサービス。
-SECOND_BAR_AUTO = ("opencode", "opendesign", "gemini", "devin")
+SECOND_BAR_AUTO = ("opencode", "opendesign", "gemini", "devin", "kimicode")
 DESKTOP_MAX_COLUMNS = 6
 DESKTOP_MAX_CELLS = 30
 DESKTOP_CELL_W = 540
@@ -1452,6 +1453,7 @@ _PROVIDER_BADGES = {
     "muse": "Mu",
     "deepseek": "DS",
     "kimi": "Ki",
+    "kimicode": "KC",
     "openrouter": "OR",
 }
 

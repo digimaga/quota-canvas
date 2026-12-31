@@ -34,12 +34,13 @@ from .platform_support.paths import config_path
 from .platform_support.config_lock import config_lock
 from .atomic import atomic_write, private_mode
 from .config_loss import detect_config_loss, removed_paths
+from .providers import kimicode as kimi_code
 
 log = logging.getLogger("quotacanvas")
 
 DEFAULT_PATH = config_path()
 
-PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode")
+PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "openrouter", "deepseek", "kimi", "opencode", "devin", "muse", "opendesign", "commandcode", kimi_code.ID)
 
 INTERVAL_MIN = 60  # poll.interval の最小値 (秒)
 REDRAW_MIN = 10    # poll.redraw の最小値 (秒)
@@ -371,6 +372,8 @@ class Providers:
     muse: bool = True
     opendesign: bool = True
     commandcode: bool = True
+    kimicode: bool = False
+    kimicode_region: str = kimi_code.DEFAULT_REGION
     claude_token_refresh: str = "cli"  # "cli" = 期限切れ時に CLI の /status で更新 / "exec" = `claude -p` / "off" = しない
     codex_token_refresh: str = "cli"   # "cli" = 401/403 時に app-server で更新 / "exec" = `codex exec` / "off" = しない
     grok_token_refresh: str = "cli"    # "cli" = 期限切れ時に `grok models` で更新 / "off" = しない
@@ -385,6 +388,10 @@ class Providers:
         return {name for name in PROVIDERS if getattr(self, name)} | {
             entry.id for entry in self.accounts.values() if entry.enabled
         }
+
+    @property
+    def active_kimicode_region(self) -> Optional[str]:
+        return self.kimicode_region if self.kimicode else None
 
     def windows_for(self, provider: str) -> Set[str]:
         """その provider で表示する窓 key の集合。空集合 = 制限なし（全部）。"""
@@ -656,6 +663,9 @@ def _build(data: Dict[str, Any], path: Path,
             for sub, sub_value in value.items():
                 if sub == "enabled":
                     setattr(cfg.providers, key, _bool(sub_value, sub_key + ".enabled", path))
+                elif key == kimi_code.ID and sub == "region":
+                    cfg.providers.kimicode_region = _choice(
+                        sub_value, sub_key + ".region", path, tuple(kimi_code.USAGE_URLS))
                 elif sub == "token_refresh":
                     if key in TOKEN_REFRESH_PROVIDERS:
                         setattr(cfg.providers, key + "_token_refresh", _token_refresh(
@@ -1528,7 +1538,9 @@ def format_toml(cfg: Config) -> str:
             "[providers.%s]" % name,
             "enabled = %s" % ("true" if getattr(cfg.providers, name) else "false"),
         ]
-        if name == "claude":
+        if name == kimi_code.ID:
+            lines.append('region = "%s"' % cfg.providers.kimicode_region)
+        elif name == "claude":
             lines += [
                 "# OAuth トークンが期限切れのときの更新方法:",
                 '#   "cli" = Claude Code CLI の /status を開いて更新させる（モデルは呼ばない）',
@@ -1722,6 +1734,8 @@ def _provider_entry(cfg: Config, name: str) -> Dict[str, Any]:
     }
     if name in TOKEN_REFRESH_PROVIDERS:
         entry["token_refresh"] = getattr(cfg.providers, name + "_token_refresh")
+    if name == kimi_code.ID:
+        entry["region"] = cfg.providers.kimicode_region
     color = cfg.providers.colors.get(name)
     if color:
         entry["color"] = color

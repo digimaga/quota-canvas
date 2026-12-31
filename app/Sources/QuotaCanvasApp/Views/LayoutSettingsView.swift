@@ -290,7 +290,7 @@ struct LayoutSettingsView: View {
                     }
                     .pickerStyle(.menu)
                     .frame(width: 300, alignment: .leading)
-                    Text("自動: OpenCode Go・OpenDesign Go・Gemini・Devin の小パネルで、5 時間枠などの短い窓を 2 本目のバーに出します。")
+                    Text("自動: OpenCode Go・OpenDesign Go・Gemini・Devin・Kimi Code の小パネルで、5 時間枠などの短い窓を 2 本目のバーに出します。")
                         .font(.caption2).foregroundStyle(.tertiary)
                     Picker("2本目の窓", selection: secondWindowBinding(slot)) {
                         Text("自動").tag(String?.none)

@@ -273,6 +273,12 @@ enabled = true
 # quota-canvas set-key kimi で Moonshot API キーを保存
 # color = "#18A999"
 
+[providers.kimicode]
+enabled = false
+# international: api.kimi.ai / china: api.kimi.com
+region = "international"
+# quota-canvas set-key kimicode または環境変数 KIMI_CODE_API_KEY
+
 [providers.opencode]
 enabled = true
 # quota-canvas set-key opencode で OpenCode Go の API キーを保存
