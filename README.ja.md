@@ -189,7 +189,7 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 
 Vercel Token Pass と Fireworks Nexus の利用量を表示するには、サービス設定で有効にします。常駐エンジンだけを使う場合は、`[providers.vercel]` または `[providers.fireworks]` に `enabled = true` を指定します。
 
-振り分けでは、ワーカー `vercel` に `["vercel:*"]`、`fireworks` に `["fireworks:*"]` を割り当てます。モデル台帳も同じ名前で登録し、実装に使うモデルは編集可にします。用途別の候補は Vercel が調査と実装、Fireworks が実装です。どちらも T3 Code の DeepSeek V4.1 Flash 1214 接続を使います。
+振り分けでは、ワーカー `vercel` に `["vercel:*"]`、`fireworks` に `["fireworks:*"]` を割り当てます。モデル台帳も同じ名前で登録し、実装に使うモデルは編集可にします。用途別の候補では、どちらも調査と実装に使います。いずれも T3 Code の DeepSeek V4.1 Flash 1214 接続を使います。
 
 #### 認証情報
 

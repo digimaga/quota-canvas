@@ -98,18 +98,24 @@ def test_investigation_prefers_deepseek_then_glm():
 
 def test_token_pass_providers_follow_purpose_and_remaining_allowance():
     state = snapshot(dsgo=slot(slack=2), vercel=slot(slack=8), fireworks=slot(slack=12))
-    research = choose("investigate", state)[0]
-    implementation = choose("impl_fixed", state)[0]
-    assert research["t3"]["providerInstanceId"] == "vercel-deepseek"
-    assert research["t3"]["options"] == {"variant": "high"}
-    assert implementation["t3"]["providerInstanceId"] == "fireworks-deepseek"
-    assert implementation["t3"]["options"] == {"variant": "high"}
-    assert research["cli"] is None and implementation["cli"] is None
+    purposes = ("investigate", "impl_light", "impl_fixed")
 
+    def expect(name):
+        for purpose in purposes:
+            assert choose(purpose, state)[0]["name"] == name
+
+    def expect_t3(provider):
+        for purpose in purposes:
+            picked = choose(purpose, state)[0]
+            assert picked["t3"]["providerInstanceId"] == provider
+            assert picked["t3"]["options"] == {"variant": "high"}
+            assert picked["cli"] is None
+
+    expect_t3("fireworks-deepseek")
     state["models"]["fireworks"]["verdict"] = "stop"
-    assert choose("impl_light", state)[0]["name"] == "vercel"
+    expect_t3("vercel-deepseek")
     state["models"]["vercel"]["verdict"] = "unknown"
-    assert choose("impl_fixed", state)[0]["name"] == "dsgo"
+    expect("dsgo")
 
 
 def test_only_consultation_asks_for_an_independent_opinion():

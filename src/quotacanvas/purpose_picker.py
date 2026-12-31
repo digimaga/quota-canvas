@@ -149,14 +149,13 @@ class Purpose:
     scope: str = ""
 
 
-DEEPSEEK = (("ccds", "dsgo", "vercel"), ("odds",))
-DEEPSEEK_IMPL = (("fireworks", *DEEPSEEK[0]), DEEPSEEK[1])
+DEEPSEEK = (("ccds", "dsgo", "vercel", "fireworks"), ("odds",))
 PURPOSES = {
     # DeepSeek first: it answers in about a third of GLM's time (measured 2026-12-21).
     "investigate": Purpose("調査", (*DEEPSEEK, ("glm",), ("luna",), ("swe2f", "hy4f")), volume=True,
                            scope="短い確認・ログ要点・読解・原因調査"),
-    "impl_light": Purpose("軽実装", DEEPSEEK_IMPL, write=True, volume=True, scope="局所的な軽実装"),
-    "impl_fixed": Purpose("中実装・仕様固定", DEEPSEEK_IMPL, write=True, volume=True,
+    "impl_light": Purpose("軽実装", DEEPSEEK, write=True, volume=True, scope="局所的な軽実装"),
+    "impl_fixed": Purpose("中実装・仕様固定", DEEPSEEK, write=True, volume=True,
                           scope="親が対象・方針・検証コマンドを確定済み"),
     "impl_design": Purpose("中実装・設計あり", (("sonnet", "sol"), ("terra",)), write=True,
                            scope="設計判断を伴う中規模実装"),
