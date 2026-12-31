@@ -5,9 +5,9 @@ import UniformTypeIdentifiers
 
 /// 「配置」タブ: 画面の形を模した図で layout.panels（手動配置）を編集する。
 /// 手動配置は config、 自動配置は status.json の layout から復元。変更は即 config --set-json で保存。
-/// 6 列 ×（大 1 or 小 2）。各列の「2 段に分ける」で上下 2 枚の小スロット（全部 2 段なら最大 12 枚）。
+/// 5 列 ×（大 1 or 小 2）。各列の「2 段に分ける」で上下 2 枚の小スロット（全部 2 段なら最大 10 枚）。
 struct LayoutSettingsView: View {
-    static let columnCount = 6
+    static let columnCount = 5
     var desktop = false
     @ViewState private var cellCount = 3
     @ViewState private var desktopColumns = 3

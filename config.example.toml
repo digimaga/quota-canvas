@@ -58,7 +58,7 @@ brightness = 20
 #          Gemini・Devin・Kimi Code・Vercel・Fireworks のときだけ出す）。
 #          出すときはリセットまでの時間が % の上に移ります。
 #          large では無視されます（サブの窓を使います）。
-# 上限: 列は最大 6 つ（6 列すべて small にすれば最大 12 枚）。
+# 上限: 列は最大 5 つ（5 列すべて small にすれば最大 10 枚）。
 # [[layout.panels]]
 # main = "claude:weekly"
 # subs = ["claude:5h"]

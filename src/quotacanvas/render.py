@@ -8,7 +8,7 @@ compact gray error panel.
 
 Layout is slot based (``PanelSpec``): panels are assembled into equal-width
 columns (``group_columns`` -- the same rule the config validator uses), at
-most 6 columns for manual placement (``MAX_COLUMNS``); ``auto_layout`` keeps
+most 5 columns for manual placement (``MAX_COLUMNS``); ``auto_layout`` keeps
 its 4-column layout (``AUTO_COLUMNS``). A large panel fills one column; a
 small panel goes into the bottom
 row of the previous column when that column is a half-filled small column,
@@ -1013,7 +1013,7 @@ CARD_RADIUS = 14
 
 MAX_SERVICES = 8        # auto_layout keeps at most this many services
 AUTO_COLUMNS = 4        # auto_layout が使う列数 (手動配置の上限とは別)
-MAX_COLUMNS = 6         # 列の上限 (large 1 枚 / small 2 枚で 1 列、small だけなら最大 12 枚)
+MAX_COLUMNS = 5         # 列の上限 (large 1 枚 / small 2 枚で 1 列、small だけなら最大 10 枚)
 #: second_bar が自動 (None) のとき、小パネルに 2 本目のバーを出すサービス。
 SECOND_BAR_AUTO = ("opencode", "opendesign", "gemini", "devin", "kimicode", "vercel", "fireworks")
 DESKTOP_MAX_COLUMNS = 6
@@ -2467,9 +2467,8 @@ def _draw_small_panel(s, box, name, main_item, now, gauge, theme, stale=None,
     # 公式 status 源の障害印を名前に添える (狭いので名前の幅を先に詰める)
     mark = _service_mark(s, win.provider)
     mark_w = _service_mark_width(s, mark)
-    # 6 列の狭いカードでは、割合だけだと幅の広いバッジに名前が食い込む
-    name_w = min(cw * 0.55, bx0 - 6 - nx) - mark_w
-    nf, name_shown = _fit_text(s, name, "w7", 19, max(1.0, name_w), min_size=12)
+    nf, name_shown = _fit_text(s, name, "w7", 19,
+                               max(1.0, cw * 0.55 - mark_w), min_size=12)
     s.text((nx, name_cy), name_shown, font=nf, fill=TEXT, anchor="lm")
     name_end = nx + s.textlength(name_shown, font=nf)
     if mark is not None:
