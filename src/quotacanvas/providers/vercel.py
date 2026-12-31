@@ -5,7 +5,8 @@ GET https://ai-gateway.vercel.sh/v1/credits の token_pass だけを使う。
 
 - 月間: token_pass.granted / remaining / resets_at。使用率は
   100 * (granted - remaining) / granted。Vercel は開始時刻を返さないので
-  長さは 30 日として扱う。
+  長さはリセット時刻から暦の 1 か月前まで (28〜31 日) として扱う。
+  窓のキーは履歴・設定・routing との互換のため "30d" のまま。
 - 短期 (5 時間): token_pass.window があるときだけ。使用率は used / limit。
 """
 
@@ -18,7 +19,8 @@ from ..i18n import t
 from ..models import ProviderUsage, Window
 from ._base import (
     USER_AGENT, Detection, Provider, _parse_iso, detect_api_key,
-    finite_number, http_get_json, locate_api_key, read_account_key,
+    finite_number, http_get_json, locate_api_key, month_length,
+    read_account_key,
 )
 
 ID = "vercel"
@@ -72,9 +74,12 @@ def parse_credits(data: Any, now: Optional[datetime] = None) -> List[Window]:
     monthly_reset = _optional_time(token_pass.get("resets_at"), "resets_at")
     if now is not None and monthly_reset is not None and monthly_reset <= now:
         raise ValueError("Vercel returned an expired monthly allowance")
+    monthly_length = (
+        month_length(monthly_reset, now) if monthly_reset is not None else _MONTH
+    )
     windows = [Window(
         ID, "30d", t("providers.window.monthly"), monthly_used,
-        monthly_reset, _MONTH,
+        monthly_reset, monthly_length,
     )]
 
     window = token_pass.get("window")

@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from quotacanvas import providers
-from quotacanvas.models import monthly_base_map
+from quotacanvas.models import PaceStatus, monthly_base_map
+from quotacanvas.pacing import compute_pace
 from quotacanvas.providers import CredentialError, _base, vercel
 
 NOW = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
@@ -54,7 +55,7 @@ def test_monthly_and_five_hours_are_separate_windows():
     assert monthly.label == "月間"
     assert monthly.used_percent == pytest.approx(65.0)
     assert monthly.resets_at == datetime(2027, 1, 1, tzinfo=UTC)
-    assert monthly.length == timedelta(days=30)
+    assert monthly.length == timedelta(days=31)
     assert monthly.reset_estimated is False
 
     short = by_key["5h"]
@@ -68,6 +69,109 @@ def test_monthly_and_five_hours_are_separate_windows():
     assert monthly_base_map(
         [(w.id, w.provider, w.part_of, w.length.total_seconds()) for w in windows]
     ) == {"vercel:5h": "vercel:30d"}
+
+
+@pytest.mark.parametrize(("reset", "now", "days"), [
+    (datetime(2027, 1, 31, 8, tzinfo=UTC),
+     datetime(2027, 1, 1, tzinfo=UTC), 31),
+    (datetime(2027, 2, 28, 8, tzinfo=UTC),
+     datetime(2027, 2, 1, tzinfo=UTC), 28),
+    (datetime(2027, 2, 28, 8, tzinfo=UTC),
+     datetime(2027, 1, 29, tzinfo=UTC), 31),
+    (datetime(2028, 2, 29, 8, tzinfo=UTC),
+     datetime(2028, 2, 1, tzinfo=UTC), 29),
+    (datetime(2028, 2, 28, 8, tzinfo=UTC),
+     datetime(2028, 2, 1, tzinfo=UTC), 31),
+    (datetime(2027, 3, 31, 8, tzinfo=UTC),
+     datetime(2027, 3, 1, tzinfo=UTC), 31),
+    (datetime(2027, 4, 30, 8, tzinfo=UTC),
+     datetime(2027, 4, 1, tzinfo=UTC), 30),
+    (datetime(2027, 3, 1, 8, tzinfo=UTC),
+     datetime(2027, 2, 15, tzinfo=UTC), 28),
+    (datetime(2027, 1, 1, 0, tzinfo=UTC),
+     datetime(2026, 12, 15, tzinfo=UTC), 31),
+    (datetime(2027, 2, 28, 8, tzinfo=UTC), None, 28),
+    (datetime(2027, 2, 28, 8, tzinfo=UTC),
+     datetime(2027, 1, 31, 8, tzinfo=UTC), 31),
+    (datetime(2027, 2, 28, 8, tzinfo=UTC),
+     datetime(2027, 1, 31, 8, 0, 1, tzinfo=UTC), 28),
+    (datetime(2027, 1, 31, 17, tzinfo=timezone(timedelta(hours=9))),
+     datetime(2027, 1, 1, 2, tzinfo=timezone(timedelta(hours=9))), 31),
+    (datetime(2027, 2, 28, 8, tzinfo=UTC),
+     datetime(2027, 1, 29, 0), 31),
+    (datetime(2027, 2, 28, 8),
+     datetime(2027, 2, 1, 0, tzinfo=UTC), 28),
+])
+def test_month_length_follows_calendar_month(reset, now, days):
+    assert _base.month_length(reset, now) == timedelta(days=days)
+
+
+def test_feb_end_boundary_never_drops_elapsed_to_zero():
+    data = {
+        "token_pass": {
+            "granted": "100.00",
+            "remaining": "85.00",
+            "resets_at": "2027-02-28T08:00:00Z",
+        },
+    }
+    for now, expected_days in (
+        (datetime(2027, 1, 31, 7, 59, tzinfo=UTC), 31),
+        (datetime(2027, 1, 31, 8, 0, 0, tzinfo=UTC), 31),
+        (datetime(2027, 1, 31, 8, 0, 1, tzinfo=UTC), 28),
+    ):
+        monthly = vercel.parse_credits(data, now)[0]
+        assert monthly.length == timedelta(days=expected_days)
+        pace = compute_pace(monthly, [], now)
+        assert pace.elapsed_fraction > 0
+        assert pace.status == PaceStatus.OVER
+
+
+def test_missing_reset_uses_30_day_fallback():
+    data = json.loads(json.dumps(PLUS_NO_SHORT))
+    del data["token_pass"]["resets_at"]
+    windows = vercel.parse_credits(data)
+    assert windows[0].key == "30d"
+    assert windows[0].resets_at is None
+    assert windows[0].length == timedelta(days=30)
+
+
+def test_28_day_month_keeps_30d_key_and_routing_base():
+    data = {
+        "token_pass": {
+            "granted": "100.00",
+            "remaining": "80.00",
+            "resets_at": "2027-02-28T08:00:00Z",
+            "window": {
+                "limit": "20.00",
+                "used": "5.00",
+                "resets_at": "2027-02-01T03:00:00Z",
+            },
+        },
+    }
+    now = datetime(2027, 2, 1, tzinfo=UTC)
+    windows = vercel.parse_credits(data, now)
+    assert [w.key for w in windows] == ["30d", "5h"]
+    assert windows[0].length == timedelta(days=28)
+    assert monthly_base_map(
+        [(w.id, w.provider, w.part_of, w.length.total_seconds()) for w in windows]
+    ) == {"vercel:5h": "vercel:30d"}
+
+
+def test_first_day_of_31_day_cycle_is_not_on_track():
+    data = {
+        "token_pass": {
+            "granted": "100.00",
+            "remaining": "94.50",
+            "resets_at": "2027-01-31T08:00:00Z",
+        },
+    }
+    now = datetime(2026, 12, 31, 17, 0, tzinfo=UTC)
+    windows = vercel.parse_credits(data, now)
+    monthly = next(w for w in windows if w.key == "30d")
+    assert monthly.length == timedelta(days=31)
+    pace = compute_pace(monthly, [], now)
+    assert pace.elapsed_fraction > 0
+    assert pace.status == PaceStatus.OVER
 
 
 @pytest.mark.parametrize("window", [None, "missing"])

@@ -144,6 +144,25 @@ def _window_identity(seconds: int) -> Tuple[str, str, timedelta]:
     return key, t("providers.window.hours", n="%g" % hours), timedelta(seconds=seconds)
 
 
+def month_length(reset: datetime, now: Optional[datetime] = None) -> timedelta:
+    """月間窓の長さ。リセット時刻から暦の 1 か月前を開始とみなす。
+
+    月末リセットのときは前月末を開始にするが、その開始が now 以降になる場合
+    (28 日基準の 2 月末リセット序盤など) は、開始が未来や経過 0 にならない
+    よう reset.day に合わせた日付を使う。naive datetime は UTC とみなす。"""
+    reset = (reset.replace(tzinfo=timezone.utc) if reset.tzinfo is None
+             else reset.astimezone(timezone.utc))
+    if now is not None:
+        now = (now.replace(tzinfo=timezone.utc) if now.tzinfo is None
+               else now.astimezone(timezone.utc))
+    last = reset.replace(day=1) - timedelta(days=1)
+    start = last.replace(day=min(reset.day, last.day))
+    month_end = (reset + timedelta(days=1)).day == 1
+    if month_end and (now is None or last < now):
+        start = last
+    return reset - start
+
+
 # ------------------------------------------------------------------- HTTP
 
 def _origin(url: str) -> Tuple[str, Optional[str], Optional[int]]:
