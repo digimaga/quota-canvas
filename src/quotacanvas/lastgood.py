@@ -66,6 +66,8 @@ def _encode_usage(usage: ProviderUsage) -> Dict[str, Any]:
     if usage.missing_windows:
         entry["missing_windows"] = {key: _to_iso(reset)
                                     for key, reset in usage.missing_windows.items()}
+    if usage.short_measured_at is not None:
+        entry["short_measured_at"] = _to_iso(usage.short_measured_at)
     if usage.exhausted_window_resets:
         entry["exhausted_window_resets"] = {key: _to_iso(reset)
                                             for key, reset in usage.exhausted_window_resets.items()}
@@ -215,6 +217,7 @@ def _decode_usage(provider: str, entry: Any) -> Optional[ProviderUsage]:
             balances=[b for b in (_decode_balance(e) for e in entry.get("balances") or [])
                       if b is not None],
             missing_windows=_decode_window_resets(entry.get("missing_windows")),
+            short_measured_at=_parse_iso(entry.get("short_measured_at")),
             exhausted_window_resets={key: reset for key, reset in
                                      _decode_window_resets(entry.get("exhausted_window_resets")).items()
                                      if reset is not None},

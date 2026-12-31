@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 import math
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 
 # 振り分け判定 (status.json の "windows") にだけ載せ、パネルのカードには出さない窓の ID。
@@ -146,6 +146,10 @@ class ProviderUsage:
     auto_refresh_started_at: Optional[datetime] = field(default=None, kw_only=True)
     # 項目はあるが利用率を取得できなかった窓。値はその応答にあるリセット時刻。
     missing_windows: Dict[str, Optional[datetime]] = field(default_factory=dict, kw_only=True)
+    # missing_windows のうち、項目の中身がすべて空 (null) だった窓。契約に無い窓の候補。
+    blank_windows: FrozenSet[str] = field(default=frozenset(), kw_only=True)
+    # Claude の 5h が見えない間に引き継ぐ、同じログインで最後に 5h を実測した時刻。
+    short_measured_at: Optional[datetime] = field(default=None, kw_only=True)
     # 今回は見えない窓で、前回の実測で枯渇したことが分かっている期限。
     exhausted_window_resets: Dict[str, datetime] = field(default_factory=dict, kw_only=True)
     account_scope: Optional[str] = field(default=None, kw_only=True, repr=False, compare=False)

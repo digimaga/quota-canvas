@@ -52,7 +52,7 @@ import urllib.error
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from shutil import rmtree
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from ..platform_support import process, security
 from ..platform_support.security import (
@@ -1222,6 +1222,18 @@ def _parse_claude_usage(data: Dict[str, Any], subscription_type: Optional[str],
     return ("Claude " + suffix).strip(), windows, missing
 
 
+def _blank_windows(data: Dict[str, Any], windows: List[Window]) -> FrozenSet[str]:
+    """応答に項目はあるが中身がすべて空 (null) の 5h。同じ応答で週間枠を実測できたときだけ。
+
+    値やキー名が崩れた項目は、契約に無い窓とは言えないので含めない。"""
+    if "five_hour" not in data or all(w.key != "weekly" for w in windows):
+        return frozenset()
+    entry = data["five_hour"]
+    blank = entry is None or (isinstance(entry, dict)
+                              and all(value is None for value in entry.values()))
+    return frozenset({"5h"}) if blank else frozenset()
+
+
 def _parse_reset_credits(entry: Any, now: datetime) -> List[ResetCredit]:
     if not isinstance(entry, dict) or entry.get("eligible") is not True:
         return []
@@ -1319,6 +1331,7 @@ def _get_usage(token: str, subscription: Optional[str], now: datetime) -> Provid
         reset_credits=_parse_reset_credits(data.get("cedar_ember"), observed_at),
         balances=balances,
         missing_windows=missing,
+        blank_windows=_blank_windows(data, windows),
     )
 
 

@@ -404,6 +404,36 @@ def _last_good_expired(usage: ProviderUsage, now: datetime) -> bool:
                for w in usage.windows)
 
 
+def _track_claude_short_window(usage: ProviderUsage,
+                               previous: Optional[ProviderUsage]) -> ProviderUsage:
+    """5h が見えない間、同じログインで最後に 5h を実測した時刻を前回値から引き継ぐ。"""
+    if (usage.provider.partition("@")[0] != "claude" or previous is None
+            or any(w.key == "5h" for w in usage.windows)):
+        return usage
+    measured = (previous.fetched_at if any(w.key == "5h" for w in previous.windows)
+                else previous.short_measured_at)
+    return replace(usage, short_measured_at=measured) if measured is not None else usage
+
+
+def _drop_absent_claude_window(usage: ProviderUsage, history: History,
+                               now: datetime) -> ProviderUsage:
+    """空の 5h を、契約に無い窓として missing_windows から外す。
+
+    直近 1 週間に 5h の実測が無いと、前回の成功値と履歴の両方で確かめられたときだけ。
+    最近まで使えていた 5h が空になったときや、履歴を読めない・保持期間が 1 週間に
+    満たないときは、欠損として判定を止めたままにする。"""
+    if "5h" not in usage.blank_windows:
+        return usage
+    since = now - timedelta(days=7)
+    samples = history.samples(usage.provider + ":5h")
+    if (history.read_error is not None or history.retention_days < 7
+            or (samples and samples[-1].at > since)
+            or (usage.short_measured_at is not None and usage.short_measured_at > since)):
+        return usage
+    return replace(usage, missing_windows={
+        key: reset for key, reset in usage.missing_windows.items() if key != "5h"})
+
+
 def _preserve_claude_exhaustion(usage: ProviderUsage, previous: Optional[ProviderUsage],
                                 now: datetime) -> ProviderUsage:
     """同じ契約で利用率が取れない間だけ、実測した枯渇の期限を引き継ぐ。"""
@@ -813,6 +843,7 @@ class Poller:
             self._clear_backoff(pid, now)
             if self._last_logged_error.pop(pid, None) is not None:
                 log.info("%s: recovered", u.provider)
+            u = _drop_absent_claude_window(_track_claude_short_window(u, prev), self.history, now)
             u = _preserve_claude_exhaustion(u, prev, now)
             self.last_good[u.provider] = u
             if self.record:

@@ -377,6 +377,17 @@ def test_empty_response_keeps_api_fields_around_usage_values(monkeypatch, probes
     assert usage.missing_windows == {"5h": reset}
 
 
+def test_weekly_value_from_usage_screen_does_not_confirm_a_blank_short_window(monkeypatch, probes):
+    usage_sample(monkeypatch, "weekly")
+    api(monkeypatch, {"five_hour": None, "seven_day": None})
+
+    usage = claude.fetch(NOW)
+
+    assert used(usage) == {"weekly": 13.0}
+    assert usage.missing_windows == {"5h": None}
+    assert usage.blank_windows == frozenset()
+
+
 @pytest.mark.parametrize("mode", ["off", None])
 def test_probe_stays_off_when_cli_is_not_allowed(monkeypatch, mode):
     monkeypatch.setattr(claude, "_refresh_mode", mode)

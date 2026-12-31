@@ -50,7 +50,9 @@ def engine(tmp_path, monkeypatch):
     return fetch, payload, poller, history, cfg, cfg_path, path
 
 
-@pytest.mark.parametrize("field", [MISSING, {}, None, [], {"utilization": "bad"}])
+@pytest.mark.parametrize("field", [
+    MISSING, [], {"utilization": "bad"}, {"utilization": 120}, {"resets_at": "bad"},
+    {"utilizaton": 100}])
 def test_incomplete_short_window_keeps_week_visible_without_boost(engine, capsys, field):
     fetch, payload, _, history, _, cfg_path, path = engine
     usage = fetch({"five_hour": field, "seven_day": WEEK})
@@ -65,6 +67,77 @@ def test_incomplete_short_window_keeps_week_visible_without_boost(engine, capsys
     assert cli.main(args) == 0
     result = json.loads(capsys.readouterr().out)
     assert (result["verdict"], result["reason"], result["remaining"]) == ("unknown", "missing", 80)
+
+
+BLANKS = [None, {}, {"utilization": None, "resets_at": None}]
+
+
+@pytest.mark.parametrize("field", BLANKS)
+def test_blank_short_window_never_measured_uses_weekly_window(engine, field):
+    fetch, payload, _, _, _, _, _ = engine
+    data = payload(fetch({"five_hour": field, "seven_day": WEEK}))
+    assert "missing_windows" not in data["provider_fetches"]["claude"]
+    result = data["routing"]["workers"][0]
+    assert (result["verdict"], result["remaining"]) == ("boost", 80)
+
+
+@pytest.mark.parametrize("field", BLANKS)
+def test_blank_short_window_measured_within_a_week_stays_unknown(engine, field):
+    fetch, payload, _, _, _, _, _ = engine
+    fetch({"five_hour": {"utilization": 10, "resets_at": RESET.isoformat()}, "seven_day": WEEK})
+
+    def verdict(at):
+        week = {**WEEK, "resets_at": (at + timedelta(days=4)).isoformat()}
+        return payload(fetch({"five_hour": field, "seven_day": week}, at),
+                       at)["routing"]["workers"][0]["verdict"]
+
+    assert verdict(NOW + timedelta(days=7) - timedelta(minutes=1)) == "unknown"
+    assert verdict(NOW + timedelta(days=7)) != "unknown"
+
+
+def test_blank_short_window_keeps_known_exhaustion(engine):
+    fetch, payload, _, _, _, _, _ = engine
+    reset = NOW + timedelta(days=9)
+    fetch({"five_hour": {"utilization": 100, "resets_at": reset.isoformat()}, "seven_day": WEEK})
+    at = NOW + timedelta(days=8)
+    week = {**WEEK, "resets_at": (at + timedelta(days=4)).isoformat()}
+    result = payload(fetch({"five_hour": None, "seven_day": week}, at), at)["routing"]["workers"][0]
+    assert (result["verdict"], result["reason"]) == ("stop", "exhausted")
+
+
+def test_blank_short_window_stays_missing_when_history_cannot_confirm(engine, monkeypatch):
+    fetch, _, _, history, _, _, _ = engine
+    blank = {"five_hour": None, "seven_day": WEEK}
+    history.retention_days = 3
+    assert fetch(blank).missing_windows == {"5h": None}
+    history.retention_days = 7
+    assert fetch(blank).missing_windows == {}
+
+    def unreadable(_path):
+        raise PermissionError("history")
+
+    monkeypatch.setattr("quotacanvas.history.file_state", unreadable)
+    assert fetch(blank).missing_windows == {"5h": None}
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_blank_short_window_measured_only_in_last_good_stays_missing(engine, restart):
+    fetch, _, poller, history, _, _, _ = engine
+    fetch({"five_hour": {"utilization": 10, "resets_at": RESET.isoformat()}, "seven_day": WEEK})
+    history.path.unlink()  # 前回値だけ保存できて、履歴には追記できなかった状態
+    poll = poller()
+    for minutes in (1, 2, 3):
+        usage = fetch({"five_hour": None, "seven_day": WEEK}, NOW + timedelta(minutes=minutes),
+                      poll=poller() if restart else poll)
+        assert usage.missing_windows == {"5h": None}
+    late = fetch({"five_hour": None, "seven_day": WEEK}, NOW + timedelta(days=7), poll=poll)
+    assert late.missing_windows == {}
+
+
+def test_blank_short_window_without_weekly_measurement_stays_missing(engine):
+    fetch, _, _, _, _, _, _ = engine
+    usage = fetch({"five_hour": None, "seven_day": None})
+    assert usage.missing_windows == {"5h": None, "weekly": None}
 
 
 def test_weekly_only_contract_still_uses_weekly_window(engine):
