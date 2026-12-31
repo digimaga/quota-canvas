@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import io
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
 
 from PIL import Image
 
 from quotacanvas import cli, i18n, providers
+from quotacanvas.config import load_config
 from quotacanvas.history import History
 from quotacanvas.i18n import translations
 from quotacanvas.models import Pace, PaceStatus, ProviderUsage, Window
+from quotacanvas.platform_support import appearance
 from quotacanvas.render import _S, _draw_gauge
 
 NOW = datetime(2026, 10, 24, 9, 0, 0, tzinfo=timezone.utc)
@@ -77,6 +80,71 @@ def test_early_language_falls_back_to_auto(monkeypatch, tmp_path):
     unk = tmp_path / "unknown.toml"
     unk.write_text('[display]\nlanguage = "fr"\n', encoding="utf-8")
     assert cli._early_language(["--config=" + str(unk), "detect"]) == "auto"  # 不正な値
+
+
+def _language_config(tmp_path, name, language):
+    path = tmp_path / name
+    path.write_text('[display]\nlanguage = "%s"\n' % language, encoding="utf-8")
+    return path
+
+
+def test_language_query_counts(monkeypatch, capsys, tmp_path):
+    for language, expected, calls in [("auto", "en", 1), ("ja", "ja", 0), ("en", "en", 0)]:
+        spy = Mock(return_value='(\n    "en-US",\n)')
+        monkeypatch.setattr(appearance, "language_output", spy)
+        cfg = _language_config(tmp_path, language + ".toml", language)
+        rc, _ = _run(monkeypatch, capsys, ["--config", str(cfg), "config", "--json"])
+        assert (rc, i18n.current_language(), spy.call_count) == (0, expected, calls)
+
+
+def test_auto_failure_or_empty_falls_back_then_requeries(monkeypatch, capsys, tmp_path):
+    cfg = _language_config(tmp_path, "auto.toml", "auto")
+    for first in (OSError("missing"), "(\n    )\n"):
+        seen = []
+        def output(first=first):
+            seen.append(i18n.current_language())
+            if len(seen) > 1:
+                return '(\n    "en-US",\n)'
+            if isinstance(first, Exception):
+                raise first
+            return first
+        spy = Mock(side_effect=output)
+        monkeypatch.setattr(appearance, "language_output", spy)
+        i18n.set_language("en")
+        rc, _ = _run(monkeypatch, capsys, ["--config", str(cfg), "config", "--json"])
+        assert (rc, seen, i18n.current_language(), spy.call_count) == (
+            0, ["en", i18n.FALLBACK], "en", 2)
+
+
+def test_early_and_formal_language_mismatch(monkeypatch, capsys, tmp_path):
+    spy = Mock(return_value='(\n    "en-US",\n)')
+    monkeypatch.setattr(appearance, "language_output", spy)
+    for early, formal, expected in [("auto", "ja", "ja"), ("ja", "auto", "en")]:
+        spy.reset_mock()
+        paths = [_language_config(tmp_path, n + ".toml", l)
+                 for n, l in (("early", early), ("formal", formal))]
+        rc, _ = _run(monkeypatch, capsys, [
+            "--config", str(paths[0]), "config", "--config", str(paths[1]), "--json"])
+        assert (rc, i18n.current_language(), spy.call_count) == (0, expected, 1)
+
+
+def test_next_main_and_refresh_config_re_resolve_auto(monkeypatch, capsys, tmp_path):
+    path = _language_config(tmp_path, "auto.toml", "auto")
+    spy = Mock(side_effect=['(\n    "en-US",\n)', '(\n    "ja-JP",\n)'])
+    monkeypatch.setattr(appearance, "language_output", spy)
+    for expected in ("en", "ja"):
+        rc, _ = _run(monkeypatch, capsys, ["--config", str(path), "config", "--json"])
+        assert (rc, i18n.current_language()) == (0, expected)
+    assert spy.call_count == 2
+
+    spy = Mock(side_effect=['(\n    "en-US",\n)', '(\n    "ja-JP",\n)'])
+    monkeypatch.setattr(appearance, "language_output", spy)
+    cfg = load_config(path)
+    for expected in ("en", "ja"):
+        monkeypatch.setattr(cfg, "is_stale", lambda: True)
+        cfg, changed, lang = cli._refresh_config(cfg)
+        assert (changed, lang, i18n.current_language()) == (True, expected, expected)
+    assert (cfg.display.language, spy.call_count) == ("auto", 2)
 
 
 # ------------------------------- (c) 枯渇マークが狭い塗りでも描ける

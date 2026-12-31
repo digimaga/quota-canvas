@@ -18,7 +18,7 @@ import subprocess
 import tomllib
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict, Set
+from typing import Dict, Optional, Set
 
 from .platform_support import appearance
 
@@ -51,17 +51,22 @@ def catalog(lang: str) -> Dict[str, str]:
     return out
 
 
-def system_language() -> str:
-    """macOS の優先言語の先頭が日本語なら ja、それ以外は en。"""
+def detect_system_language() -> Optional[str]:
+    """macOS の優先言語の先頭を ja/en で返す。取得失敗・空なら None。"""
     try:
         out = appearance.language_output()
     except (OSError, subprocess.SubprocessError):
-        return FALLBACK
+        return None
     for line in out.splitlines():
         code = line.strip().strip('(),"').strip()
         if code:
             return "ja" if code.lower().startswith("ja") else "en"
-    return FALLBACK
+    return None
+
+
+def system_language() -> str:
+    """macOS の優先言語の先頭が日本語なら ja、それ以外は en。"""
+    return detect_system_language() or FALLBACK
 
 
 def resolve(choice: str) -> str:

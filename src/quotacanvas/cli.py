@@ -21,7 +21,7 @@ from typing import AbstractSet, Any, Callable, Dict, List, Optional, Set, Tuple
 from . import app_watchdog, desktop_frame, detect_cache, doctor, gate, history_export, keychain, macpower, providers
 from . import purpose_picker, service_status
 from .accounts import ApiAccount, account_identity
-from .i18n import LANGUAGE_CHOICES, current_language, set_language, t, translations
+from .i18n import FALLBACK, LANGUAGE_CHOICES, current_language, detect_system_language, set_language, t, translations
 from .providers._base import public_error
 from .config import (
     DEFAULT_PATH, PROVIDERS, Sleep, Config, ConfigError, ConfigLossError, _display_config_path, apply_config_changes, brightness_for, config_from_dict,
@@ -2604,7 +2604,9 @@ def cmd_claude_statusline() -> int:
 
 
 def main(argv=None) -> int:
-    set_language(_early_language(argv))  # 本読みの前に argv の --config だけ拾う
+    early_choice = _early_language(argv)  # 本読みの前に argv の --config だけ拾う
+    lang = detect_system_language() if early_choice == "auto" else early_choice
+    set_language(lang or FALLBACK)
     parser = argparse.ArgumentParser(prog="quota-canvas", description="AI quota pacing on the TURZX screen")
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--out", type=Path, help="also save each frame as this PNG")
@@ -2773,7 +2775,8 @@ def main(argv=None) -> int:
         print(t("cli.config_error", detail=exc), file=sys.stderr)
         return 2
 
-    lang = set_language(cfg.display.language)  # ここから先の文言は display.language に従う
+    if lang is None or cfg.display.language != early_choice:
+        lang = set_language(cfg.display.language)  # ここから先の文言は display.language に従う
     if args.command == "config":
         return _cmd_config(args, cfg)
     if args.command == "doctor":
