@@ -31,7 +31,8 @@ start() {
     suites+=("$suite")
 }
 
-start Python .venv/bin/python -m pytest -q -p no:cacheprovider --ignore=integrations/orca
+start Python .venv/bin/python -m pytest -q -p no:cacheprovider --ignore=integrations/orca --ignore=tests/test_claude_status_touch.py
+start PythonPty .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_claude_status_touch.py
 start Orca .venv/bin/python -m pytest -q -p no:cacheprovider integrations/orca
 start Node node --test --test-reporter=tap integrations/pi/*.test.ts integrations/opencode/*.test.js
 start Swift bash app/scripts/test.sh
@@ -43,7 +44,7 @@ for i in "${!pids[@]}"; do
     if wait "${pids[$i]}"; then
         printf '[%s] passed\n' "$suite"
         case $suite in
-            Python|Orca) tail -n 1 "$log" ;;
+            Python|PythonPty|Orca) tail -n 1 "$log" ;;
             Node) sed -nE '/^# (tests|pass|skipped) [0-9]+$/p' "$log" ;;
             Swift) sed -nE '/^(Localization keys match|View wiring checks|Regression checks):/p' "$log" ;;
         esac
