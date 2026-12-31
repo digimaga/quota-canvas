@@ -11,55 +11,33 @@ shutil.which をすべてモックし、実際の claude / security / ネット�
 from __future__ import annotations
 
 import json
-import logging
 import os
 import signal
 import stat
 import subprocess
-import sys
-import textwrap
 import threading
 import types
 import urllib.error
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 
 from quotacanvas import refresh as refresh_mod
 from quotacanvas.providers import claude
 
+from test_refresh_support import (
+    FakeClock,
+    assert_atexit_registration,
+    assert_previous_child_blocks_refresh,
+    assert_restricted_launch_options,
+    assert_single_refresh_thread,
+    set_launch_env,
+)
+
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=timezone.utc)
 
 USAGE_PAYLOAD = {"five_hour": {"utilization": 10.0,
                                "resets_at": "2026-10-25T20:00:00+00:00"}}
-
-# import 時の atexit.register を確認する隔離 subprocess 用スクリプト:
-# atexit.register を spy に差し替えてからモジュールを import し、登録された
-# 関数の一覧と「_kill_running_child そのものが登録されたか」を JSON で出力する。
-# (in-process の importlib.reload は他テストと共有するモジュール状態を汚すので使わない)
-_ATEXIT_SPY = textwrap.dedent("""
-    import atexit, json, sys
-    registered = []
-    real_register = atexit.register
-    def spy(func=None, *args, **kwargs):
-        registered.append(func)
-        return func
-    atexit.register = spy
-    try:
-        mod = __import__(sys.argv[1], fromlist=["*"])
-    finally:
-        atexit.register = real_register
-    print(json.dumps({
-        "registered": [str(getattr(f, "__module__", None)) + ":"
-                       + str(getattr(f, "__qualname__", repr(f)))
-                       for f in registered],
-        "target_index": [i for i, f in enumerate(registered)
-                         if f is getattr(mod, "_kill_running_child", None)],
-    }))
-""")
-
-_SRC_ROOT = Path(claude.__file__).resolve().parents[2]
 
 # autouse fixture が差し替える前の本物の実装 (単フライトのテストで使う)
 REAL_SPAWN = claude._spawn_refresh_thread
@@ -77,23 +55,6 @@ def http_error(code):
 
 
 # ------------------------------------------------------------------- fixtures
-
-class FakeClock:
-    """claude.time の差し替え。sleep は実際には待たずに記録するだけ。"""
-
-    def __init__(self, start=1000.0):
-        self.now = start
-        self.sleeps = []
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-
-    def advance(self, seconds):
-        self.now += seconds
-
 
 class RunningProc:
     """起動中の子プロセスの置き換え (_kill_running_child のテスト用)。
@@ -624,15 +585,7 @@ def test_next_refresh_skips_launch_while_previous_child_alive(
     FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60)])
     cli = FakeCli(monkeypatch, launches=({"timeout": True, "killable": False},))
 
-    assert claude._refresh_via_cli() is False   # 1 回目: タイムアウトして止められない
-    assert len(cli.popens) == 1
-    clock.advance(claude.CLI_REFRESH_COOLDOWN + 1.0)
-
-    with caplog.at_level(logging.WARNING, logger="quotacanvas.claude"):
-        assert claude._refresh_via_cli() is False  # 2 回目: 止め直しにも失敗
-    assert len(cli.popens) == 1                 # 並走させない
-    assert claude._child is cli.procs[0]
-    assert any("見送る" in record.getMessage() for record in caplog.records)
+    assert_previous_child_blocks_refresh(claude, clock, cli, caplog, logger="quotacanvas.claude")
 
 
 def test_off_retries_stop_until_child_is_gone(monkeypatch, clock):
@@ -663,12 +616,7 @@ def test_off_retries_stop_until_child_is_gone(monkeypatch, clock):
 
 def test_launch_env_is_restricted_and_args_match(monkeypatch, clock, tmp_path):
     """子プロセスの env は 7 変数だけ、PATH は前付け + 元 PATH + バイナリの dir。"""
-    for key, value in (("HOME", str(tmp_path)), ("USER", "tester"),
-                       ("LOGNAME", "tester"), ("TMPDIR", "/tmp"),
-                       ("LANG", "ja_JP.UTF-8"), ("SHELL", "/bin/zsh")):
-        monkeypatch.setenv(key, value)
-    monkeypatch.setenv("PATH", "/usr/original/bin:/usr/bin")
-    monkeypatch.setenv("QUOTA_CANVAS_SECRET", "leak-me")  # 漏れてはいけない
+    set_launch_env(monkeypatch, str(tmp_path))
     FakeKeychain(monkeypatch, [creds("tok-old", expires_in=60),
                                creds("tok-new", expires_in=3600)])
     cli = FakeCli(monkeypatch, launches=({"exit": 0},))
@@ -687,20 +635,12 @@ def test_launch_env_is_restricted_and_args_match(monkeypatch, clock, tmp_path):
                     "--max-turns", "1", "--no-session-persistence",
                     "--setting-sources", "project", "--strict-mcp-config",
                     "--disable-slash-commands"]
-    env = kwargs["env"]
-    assert set(env) == {"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "PATH", "SHELL"}
-    assert "leak-me" not in env.values()
-    parts = env["PATH"].split(":")
-    assert parts[:4] == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-    assert "/usr/original/bin" in parts and "/usr/bin" in parts
-    assert parts[-1] == "/fake/bin"  # 見つけたバイナリのディレクトリも足す
-    assert kwargs["start_new_session"] is True
+    assert_restricted_launch_options(kwargs)
     base = tmp_path / "Library" / "Caches" / "quota-canvas"
     assert os.path.dirname(kwargs["cwd"]) == str(base)
     assert os.path.basename(kwargs["cwd"]).startswith("claude-refresh-")
     assert stat.S_IMODE(os.stat(base).st_mode) == 0o700
     assert not os.path.exists(kwargs["cwd"])
-    assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
     assert claude._child is None  # 成功後も子の記録は片付く
 
 
@@ -736,27 +676,7 @@ def test_claude_not_found_returns_false_without_cooldown(monkeypatch, clock, tmp
 # --------------------------------------------------- スレッドの同時 1 本制御
 
 def test_spawn_runs_at_most_one_thread(monkeypatch):
-    """走っている更新スレッドがあるあいだは次を立てない (実スレッドで確認)。"""
-    monkeypatch.setattr(claude, "_spawn_refresh_thread", REAL_SPAWN)
-    started, release = threading.Event(), threading.Event()
-    done = []
-
-    def blocking_worker():
-        started.set()
-        release.wait(5)
-        done.append(1)
-
-    monkeypatch.setattr(claude, "_refresh_worker", blocking_worker)
-
-    assert claude._spawn_refresh_thread() is True
-    assert started.wait(5)
-    assert claude._spawn_refresh_thread() is False  # 同時に 1 本だけ
-    release.set()
-    thread = claude._refresh_thread
-    thread.join(5)
-    assert done == [1]
-    assert claude._spawn_refresh_thread() is True  # 終わればまた立てられる
-    claude._refresh_thread.join(5)
+    assert_single_refresh_thread(monkeypatch, claude, REAL_SPAWN)
 
 
 def test_spawn_does_nothing_when_off(monkeypatch):
@@ -796,16 +716,7 @@ def test_unset_mode_waits_for_run(monkeypatch, clock, sync_refresh):
 # --------------------------------------------- 子プロセスの後始末 (atexit / off)
 
 def test_atexit_register_is_executed_on_import():
-    """import 時の `atexit.register(_kill_running_child)` を隔離 subprocess で
-    確かめる (register 行が消えたら赤くなる)。"""
-    name = "quotacanvas.providers.claude"
-    proc = subprocess.run([sys.executable, "-c", _ATEXIT_SPY, name],
-                          capture_output=True, text=True,
-                          env=dict(os.environ, PYTHONPATH=str(_SRC_ROOT)), timeout=120)
-    assert proc.returncode == 0, proc.stderr
-    report = json.loads(proc.stdout.splitlines()[-1])
-    assert name + ":_kill_running_child" in report["registered"]  # 登録されている
-    assert report["target_index"]     # 登録されたのは本体の _kill_running_child そのもの
+    assert_atexit_registration(claude, "quotacanvas.providers.claude")
 
 
 def test_kill_running_child_via_atexit_handler(monkeypatch, clock):

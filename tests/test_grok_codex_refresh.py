@@ -11,24 +11,26 @@ grok / codex CLI・auth.json・ネットワークには絶対に触れない (au
 
 from __future__ import annotations
 
-import json
-import logging
-import os
 import signal
 import subprocess
-import sys
 import tempfile
-import textwrap
-import threading
 import types
 import urllib.error
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 
 from quotacanvas import refresh as refresh_mod
 from quotacanvas.providers import codex, grok
+
+from test_refresh_support import (
+    FakeClock,
+    assert_atexit_registration,
+    assert_previous_child_blocks_refresh,
+    assert_restricted_launch_options,
+    assert_single_refresh_thread,
+    set_launch_env,
+)
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=timezone.utc)
 EXPIRED = NOW - timedelta(minutes=10)
@@ -45,33 +47,6 @@ CODEX_PAYLOAD = {"rate_limit": {
 }}
 
 MODULES = (grok, codex)
-
-# import 時の atexit.register を確認する隔離 subprocess 用スクリプト:
-# atexit.register を spy に差し替えてからモジュールを import し、登録された
-# 関数の一覧と「_kill_running_child そのものが登録されたか」を JSON で出力する。
-# (in-process の importlib.reload は他テストと共有するモジュール状態を汚すので使わない)
-_ATEXIT_SPY = textwrap.dedent("""
-    import atexit, json, sys
-    registered = []
-    real_register = atexit.register
-    def spy(func=None, *args, **kwargs):
-        registered.append(func)
-        return func
-    atexit.register = spy
-    try:
-        mod = __import__(sys.argv[1], fromlist=["*"])
-    finally:
-        atexit.register = real_register
-    print(json.dumps({
-        "registered": [str(getattr(f, "__module__", None)) + ":"
-                       + str(getattr(f, "__qualname__", repr(f)))
-                       for f in registered],
-        "target_index": [i for i, f in enumerate(registered)
-                         if f is getattr(mod, "_kill_running_child", None)],
-    }))
-""")
-
-_SRC_ROOT = Path(codex.__file__).resolve().parents[2]
 
 # autouse fixture が差し替える前の本物の実装 (単フライトのテストで使う)
 REAL_SPAWN = {mod: mod._spawn_refresh_thread for mod in MODULES}
@@ -96,23 +71,6 @@ def fresh_state(mod):
 @pytest.fixture(params=MODULES, ids=["grok", "codex"])
 def mod(request):
     return request.param
-
-
-class FakeClock:
-    """<module>.time の差し替え。sleep は実際には待たずに記録するだけ。"""
-
-    def __init__(self, start=1000.0):
-        self.now = start
-        self.sleeps = []
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.sleeps.append(seconds)
-
-    def advance(self, seconds):
-        self.now += seconds
 
 
 class RunningProc:
@@ -594,15 +552,7 @@ def test_next_refresh_skips_launch_while_previous_child_alive(
     monkeypatch.setattr(mod.os, "getpgid", lambda pid: pid + 1)
     monkeypatch.setattr(mod.os, "killpg", lambda pgid, sig: None)
 
-    assert mod._refresh_via_cli() is False   # 1 回目: タイムアウトして止められない
-    assert len(cli[mod].popens) == 1
-    clock.advance(mod.CLI_REFRESH_COOLDOWN + 1.0)
-
-    with caplog.at_level(logging.WARNING, logger=mod.log.name):
-        assert mod._refresh_via_cli() is False  # 2 回目: 止め直しにも失敗
-    assert len(cli[mod].popens) == 1            # 並走させない
-    assert mod._child is cli[mod].procs[0]
-    assert any("見送る" in record.getMessage() for record in caplog.records)
+    assert_previous_child_blocks_refresh(mod, clock, cli[mod], caplog, logger=mod.log.name)
 
 
 def test_off_retries_kill_until_child_is_gone(monkeypatch, mod, clock):
@@ -631,14 +581,9 @@ def test_off_retries_kill_until_child_is_gone(monkeypatch, mod, clock):
     assert mod._child is None  # 終了を確認できたので手放す
 
 
-def test_launch_env_is_restricted_and_args_match(monkeypatch, mod, clock, cli):
+def test_launch_env_is_restricted_and_args_match(monkeypatch, mod, clock, cli, tmp_path):
     """子プロセスの env は 7 変数だけ、PATH は前付け + 元 PATH + バイナリの dir。"""
-    for key, value in (("HOME", "/home/tester"), ("USER", "tester"),
-                       ("LOGNAME", "tester"), ("TMPDIR", "/tmp"),
-                       ("LANG", "ja_JP.UTF-8"), ("SHELL", "/bin/zsh")):
-        monkeypatch.setenv(key, value)
-    monkeypatch.setenv("PATH", "/usr/original/bin:/usr/bin")
-    monkeypatch.setenv("QUOTA_CANVAS_SECRET", "leak-me")  # 漏れてはいけない
+    set_launch_env(monkeypatch, str(tmp_path / "home"))
     monkeypatch.delenv("GROK_HOME", raising=False)  # grok は設定されていれば渡す (別テスト)
     FakeStates(monkeypatch, mod, [stale_state(mod), fresh_state(mod)])
     cli[mod].configure({"exit": 0})
@@ -652,16 +597,8 @@ def test_launch_env_is_restricted_and_args_match(monkeypatch, mod, clock, cli):
         assert argv == ["/fake/bin/codex", "exec", "--skip-git-repo-check",
                         "--sandbox", "read-only", "--ephemeral",
                         "-C", tempfile.gettempdir(), "ok"]
-    env = kwargs["env"]
-    assert set(env) == {"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "PATH", "SHELL"}
-    assert "leak-me" not in env.values()
-    parts = env["PATH"].split(":")
-    assert parts[:4] == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-    assert "/usr/original/bin" in parts and "/usr/bin" in parts
-    assert parts[-1] == "/fake/bin"  # 見つけたバイナリのディレクトリも足す
-    assert kwargs["start_new_session"] is True
+    assert_restricted_launch_options(kwargs)
     assert kwargs["cwd"] == tempfile.gettempdir()
-    assert kwargs["stdin"] == kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
     assert mod._child is None  # 成功後も子の記録は片付く
 
 
@@ -691,27 +628,7 @@ def test_cli_not_found_returns_false_without_cooldown(
 # --------------------------------------------------- スレッドの同時 1 本制御
 
 def test_spawn_runs_at_most_one_thread(monkeypatch, mod):
-    """走っている更新スレッドがあるあいだは次を立てない (実スレッドで確認)。"""
-    monkeypatch.setattr(mod, "_spawn_refresh_thread", REAL_SPAWN[mod])
-    started, release = threading.Event(), threading.Event()
-    done = []
-
-    def blocking_worker():
-        started.set()
-        release.wait(5)
-        done.append(1)
-
-    monkeypatch.setattr(mod, "_refresh_worker", blocking_worker)
-
-    assert mod._spawn_refresh_thread() is True
-    assert started.wait(5)
-    assert mod._spawn_refresh_thread() is False  # 同時に 1 本だけ
-    release.set()
-    thread = mod._refresh_thread
-    thread.join(5)
-    assert done == [1]
-    assert mod._spawn_refresh_thread() is True  # 終わればまた立てられる
-    mod._refresh_thread.join(5)
+    assert_single_refresh_thread(monkeypatch, mod, REAL_SPAWN[mod])
 
 
 def test_spawn_does_nothing_when_off(monkeypatch, mod):
@@ -734,16 +651,8 @@ def test_worker_skips_when_mode_turned_off(monkeypatch, mod, clock, cli):
                           ("quotacanvas.providers.codex", codex)],
                          ids=["grok", "codex"])
 def test_atexit_register_is_executed_on_import(name, mod2):
-    """import 時の `atexit.register(_kill_running_child)` を隔離 subprocess で
-    確かめる (register 行が消えたら赤くなる)。"""
     assert callable(mod2._kill_running_child)
-    proc = subprocess.run([sys.executable, "-c", _ATEXIT_SPY, name],
-                          capture_output=True, text=True,
-                          env=dict(os.environ, PYTHONPATH=str(_SRC_ROOT)), timeout=120)
-    assert proc.returncode == 0, proc.stderr
-    report = json.loads(proc.stdout.splitlines()[-1])
-    assert name + ":_kill_running_child" in report["registered"]  # 登録されている
-    assert report["target_index"]     # 登録されたのは本体の _kill_running_child そのもの
+    assert_atexit_registration(mod2, name)
 
 
 def test_kill_running_child_via_atexit_handler(monkeypatch, mod, clock):
