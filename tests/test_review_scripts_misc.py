@@ -314,26 +314,24 @@ def test_watch_commit_wins_race_with_timeout(env, monkeypatch):
     starter_parked = threading.Event()
     release_starter = threading.Event()
 
-    class TimeoutEvent:
-        """ready の代わり。wait は開始側を駐車させて必ずタイムアウト扱い。"""
+    ready_events = []
+    wait_timeouts = []
+
+    class TimeoutEvent(threading.Event):
+        """開始側の ready.wait だけを駐車し、タイムアウトを再現する。"""
 
         def __init__(self):
-            self._flag = False
-
-        def set(self):
-            self._flag = True
-
-        def is_set(self):
-            return self._flag
-
-        def clear(self):
-            self._flag = False
+            super().__init__()
+            ready_events.append(self)
 
         def wait(self, timeout=None):
+            wait_timeouts.append(timeout)
             starter_parked.set()
-            return release_starter.wait(5) and False  # 常にタイムアウト
+            assert release_starter.wait(5)
+            return False
 
-    monkeypatch.setattr(macpower.threading, "Event", TimeoutEvent)
+    monkeypatch.setattr(macpower, "threading", SimpleNamespace(
+        Event=TimeoutEvent, Thread=threading.Thread, Lock=threading.Lock))
 
     result = {}
 
@@ -342,24 +340,32 @@ def test_watch_commit_wins_race_with_timeout(env, monkeypatch):
 
     caller = threading.Thread(target=call_start)
     caller.start()
-    assert starter_parked.wait(5)   # 開始側はタイムアウト、確定待ちで駐車
-    assert env.cf.running.wait(5)   # スレッドは監視開始を確定し RunLoop に入った
-    release_starter.set()           # 開始側のキャンセル判定を進める
-    caller.join(5)
-    assert not caller.is_alive()
+    try:
+        assert starter_parked.wait(5)   # 開始側の ready.wait に到達
+        assert wait_timeouts == [macpower._START_TIMEOUT]
+        assert env.cf.running.wait(5)   # 監視開始が確定し RunLoop に入った
+        assert len(ready_events) == 1 and ready_events[0].is_set()
+        release_starter.set()           # 開始側のキャンセル判定を進める
+        caller.join(5)
+        assert not caller.is_alive()
 
-    assert result["value"] is True  # 開始が先に確定したので成功として扱う
-    assert macpower._watching is True
-    assert env.iokit.deregistered == []  # 生きている監視は解除しない
-    assert env.iokit.closed == []
-    assert env.iokit.destroyed == []
-    assert env.cf.removed == []
+        assert result["value"] is True  # 開始が先に確定したので成功として扱う
+        assert macpower._watching is True
+        assert env.iokit.deregistered == []  # 生きている監視は解除しない
+        assert env.iokit.closed == []
+        assert env.iokit.destroyed == []
+        assert env.cf.removed == []
 
-    env.stop.set()
-    assert _wait_until(lambda: macpower._watching is False)
-    assert env.iokit.deregistered == [NOTIFIER]  # 停止時に 1 回だけ解除
-    assert env.iokit.closed == [ROOT_PORT]
-    assert env.iokit.destroyed == [PORT]
+        env.stop.set()
+        assert _wait_until(lambda: macpower._watching is False)
+        assert env.iokit.deregistered == [NOTIFIER]  # 停止時に 1 回だけ解除
+        assert env.iokit.closed == [ROOT_PORT]
+        assert env.iokit.destroyed == [PORT]
+        assert env.cf.removed == [(LOOP, SOURCE, MODE)]
+    finally:
+        release_starter.set()
+        env.stop.set()
+        caller.join(5)
 
 
 def test_libs_declare_sdk_pointer_contract(monkeypatch):
