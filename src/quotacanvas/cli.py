@@ -1915,17 +1915,39 @@ def _routing_status_paths(args) -> Tuple[Path, Optional[Path]]:
     return Path(primary).expanduser(), Path(fallback).expanduser() if fallback else None
 
 
+def _primary_first_fetch_empty(data: dict, cfg: Config) -> bool:
+    """主の status が初回取得前の空のままか。
+
+    明示的な windows=[] で、停止・取得記録・エラー・カード・残高などの
+    取得実績が一切なく、取得するサービスが 1 つでも有効なときだけ True。
+    古い形式 (windows キーなし) や少しでも値があれば False にして置換しない。
+    """
+    if (data.get("windows") != [] or data.get("paused")
+            or "provider_fetches" in data):
+        return False
+    if any(data.get(key) for key in (
+            "cards", "balances", "errors", "reset_credits", "recommendation")):
+        return False
+    return bool(cfg.providers.enabled()) or any(
+        entry.enabled for entry in cfg.providers.local.values())
+
+
 def _load_gate_status(args, cfg: Config) -> Tuple[str, Optional[dict], str, Path]:
     """routing 用に status.json を読む。主が無いか stale_minutes より古いときは
     予備 (--fallback-status / QUOTA_STATUS_FALLBACK) を使う (動いている別の Mac
-    からのコピーに切り替えるため)。どちらもだめなら主の結果を返す。"""
+    からのコピーに切り替えるため)。主が新鮮でも初回取得前の空 status なら、
+    新鮮で窓のある予備を使う。どちらもだめなら主の結果を返す。"""
     primary, fallback = _routing_status_paths(args)
     now = gate.now_local()
-    state, data, detail = gate.load_status(primary, cfg.routing.stale_minutes, now)
-    if state != "ok" and fallback is not None:
-        f_state, f_data, f_detail = gate.load_status(fallback, cfg.routing.stale_minutes, now)
-        if f_state == "ok":
-            return f_state, f_data, f_detail, fallback
+    stale_minutes = cfg.routing.stale_minutes
+    state, data, detail = gate.load_status(primary, stale_minutes, now)
+    if fallback is None:
+        return state, data, detail, primary
+    if state == "ok" and not _primary_first_fetch_empty(data, cfg):
+        return state, data, detail, primary
+    f_state, f_data, f_detail = gate.load_status(fallback, stale_minutes, now)
+    if f_state == "ok" and (state != "ok" or gate.status_windows(f_data)):
+        return f_state, f_data, f_detail, fallback
     return state, data, detail, primary
 
 

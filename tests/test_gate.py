@@ -3016,6 +3016,93 @@ def test_fifo_primary_uses_fallback(tmp_path, monkeypatch):
     assert data['windows'][0]['id'] == 'codex:weekly'
 
 
+def _write_status_json(path, payload):
+    path.write_text(json.dumps(payload))
+    return path
+
+
+_SPARE_WINDOW = win('codex:weekly', 'codex', 'spare', 50)
+
+
+def _spare_status(**kw):
+    return status(_SPARE_WINDOW, **kw)
+
+
+@pytest.mark.parametrize('via_env', [False, True])
+def test_first_fetch_empty_primary_uses_fresh_fallback_for_pick(
+        tmp_path, monkeypatch, capsys, via_env):
+    from quotacanvas import cli
+    from quotacanvas.status import build_status
+    settings = _engine_cfg(
+        tmp_path, '[routing]\nenabled = true\n[routing.models.first]\n'
+        'workers = ["codex"]\nroles = ["review"]\n'
+        '[routing.prefer]\ngroup = ["first"]\n')
+    primary = _write_status_json(tmp_path / 'primary', build_status(settings, [], [], NOW))
+    fallback = _write_status_json(tmp_path / 'fallback', _spare_status())
+    monkeypatch.setattr(gate, 'now_local', lambda: NOW)
+    monkeypatch.setattr(gate, 'BURN_PATH', tmp_path / 'burn.json')
+    monkeypatch.setattr(gate, 'OFF_PATH', tmp_path / 'off.json')
+    if via_env:
+        monkeypatch.setenv('QUOTA_STATUS_FALLBACK', str(fallback))
+    else:
+        monkeypatch.delenv('QUOTA_STATUS_FALLBACK', raising=False)
+    args = SimpleNamespace(status=primary, group='group',
+                           fallback_status=None if via_env else fallback)
+    state, data, _, selected = cli._load_gate_status(args, settings)
+    assert state == 'ok' and selected == fallback
+    assert [w['id'] for w in data['windows']] == ['codex:weekly']
+    assert cli._cmd_routing_pick(args, settings) == 0
+    assert capsys.readouterr().out == 'first\n'
+
+
+@pytest.mark.parametrize(('changes', 'all_off', 'fallback_kind'), [
+    ({'windows': [_SPARE_WINDOW]}, False, 'spare'),
+    ({'windows': [win('codex:weekly', 'codex', 'exhausted', 0)]}, False, 'spare'),
+    ({'windows': None, 'cards': [_SPARE_WINDOW]}, False, 'spare'),
+    ({'windows': None}, False, 'spare'),
+    ({'paused': True}, False, 'spare'),
+    ({'provider_fetches': {'codex': {'fetched_at': None}}}, False, 'spare'),
+    ({'provider_fetches': {}}, False, 'spare'),
+    ({'errors': [{'provider': 'codex', 'name': 'Codex', 'error': 'offline'}]}, False, 'spare'),
+    ({'cards': [_SPARE_WINDOW]}, False, 'spare'),
+    ({'balances': balance('codex')}, False, 'spare'),
+    ({'reset_credits': {'codex': [{'title': 'x'}]}}, False, 'spare'),
+    ({}, True, 'spare'),
+    ({}, False, 'none'),
+    ({}, False, 'old'),
+    ({}, False, 'empty'),
+])
+def test_non_empty_primary_or_unusable_fallback_keeps_primary(
+        tmp_path, monkeypatch, changes, all_off, fallback_kind):
+    from quotacanvas import cli
+    from quotacanvas.config import PROVIDERS
+    settings = _engine_cfg(tmp_path, '[routing]\nenabled = true\n')
+    for name in (PROVIDERS if all_off else ()):
+        setattr(settings.providers, name, False)
+    data = {'updated_at': NOW.isoformat(timespec='seconds'), 'paused': False,
+            'cards': [], 'windows': [], 'balances': [], 'errors': []}
+    for key, value in changes.items():
+        if value is None:
+            data.pop(key)
+        else:
+            data[key] = value
+    primary = _write_status_json(tmp_path / 'primary', data)
+    args = SimpleNamespace(status=primary)
+    if fallback_kind != 'none':
+        payload = {
+            'spare': _spare_status(),
+            'old': _spare_status(updated=NOW - timedelta(
+                minutes=settings.routing.stale_minutes + 1)),
+            'empty': status(),
+        }[fallback_kind]
+        args.fallback_status = _write_status_json(tmp_path / 'fallback', payload)
+    monkeypatch.setattr(gate, 'now_local', lambda: NOW)
+    monkeypatch.delenv('QUOTA_STATUS_FALLBACK', raising=False)
+    state, saved, detail, selected = cli._load_gate_status(args, settings)
+    assert state == 'ok' and selected == primary and detail == ''
+    assert saved == data
+
+
 @pytest.mark.parametrize('first', [True, False])
 def test_check_keeps_unrelated_stop_with_bad_window(tmp_path, monkeypatch, capsys, first):
     from quotacanvas import cli
