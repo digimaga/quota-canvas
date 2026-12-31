@@ -84,6 +84,11 @@ MODELS = {
                   "command-code-go", "deepseek/deepseek-v4.1-flash", {"effort": "high"}),
     "dsgo": Model("deepseek", "deepseek", 2, "opencode-run --go",
                   "opencode", "opencode-go/deepseek-v4.1-flash", {"variant": "high"}),
+    "vercel": Model("deepseek", "deepseek", 2, "",
+                    "vercel-deepseek", "vercel-deepseek/deepseek/deepseek-v4.1-flash-1214", {}),
+    "fireworks": Model("deepseek", "deepseek", 2, "",
+                       "fireworks-deepseek",
+                       "fireworks-deepseek/accounts/fireworks/models/deepseek-v4p1-flash-1214", {}),
     "odds": Model("deepseek", "deepseek", 2, "opencode-run --od",
                   "opendesign-go", "opendesign/deepseek-v4.1-flash-1214", {"variant": "high"}),
     "sonnet": Model("claude", "anthropic", 3, "claude-run --sonnet --effort high",
@@ -143,13 +148,14 @@ class Purpose:
     scope: str = ""
 
 
-DEEPSEEK = (("ccds", "dsgo"), ("odds",))
+DEEPSEEK = (("ccds", "dsgo", "vercel"), ("odds",))
+DEEPSEEK_IMPL = (("fireworks", *DEEPSEEK[0]), DEEPSEEK[1])
 PURPOSES = {
     # DeepSeek first: it answers in about a third of GLM's time (measured 2026-12-21).
     "investigate": Purpose("調査", (*DEEPSEEK, ("glm",), ("luna",), ("swe2f", "hy4f")), volume=True,
                            scope="短い確認・ログ要点・読解・原因調査"),
-    "impl_light": Purpose("軽実装", DEEPSEEK, write=True, volume=True, scope="局所的な軽実装"),
-    "impl_fixed": Purpose("中実装・仕様固定", DEEPSEEK, write=True, volume=True,
+    "impl_light": Purpose("軽実装", DEEPSEEK_IMPL, write=True, volume=True, scope="局所的な軽実装"),
+    "impl_fixed": Purpose("中実装・仕様固定", DEEPSEEK_IMPL, write=True, volume=True,
                           scope="親が対象・方針・検証コマンドを確定済み"),
     "impl_design": Purpose("中実装・設計あり", (("sonnet", "sol"), ("terra",)), write=True,
                            scope="設計判断を伴う中規模実装"),
@@ -348,11 +354,13 @@ def choose(key, args, state, now):
     if name == "astra" and key == "review_prod" and impl_names & {
             "opus", "opusimpl", "claude-opus-5-5", "claude-opus-5-6"}:
         why = "opus実装"
-    cli = "~/.claude/bin/" + model.cli
-    if purpose.write:
-        cli += " --write"
-    if why and model.family in ("claude", "codex"):
-        cli += " --why " + why
+    cli = None
+    if model.cli:
+        cli = "~/.claude/bin/" + model.cli
+        if purpose.write:
+            cli += " --write"
+        if why and model.family in ("claude", "codex"):
+            cli += " --why " + why
     prompt = COMMON
     if purpose.write:
         prompt += MEMO + CHECKS
@@ -417,7 +425,7 @@ def emit(args, state=None, reason="", now=None):
         print(json.dumps(result or {"name": None, "reason": reason}, ensure_ascii=False))
     elif result:
         print(f"{result['name']}  {result['reason']}")
-        print(result["cli"])
+        print(result["cli"] or "T3 専用")
         print("T3  " + (json.dumps(result["t3"], ensure_ascii=False) if result["t3"] else "CLI 専用"))
         if result["parent_note"]:
             print("親へ（依頼文には貼らない）: " + result["parent_note"])

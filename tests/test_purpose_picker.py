@@ -96,6 +96,20 @@ def test_investigation_prefers_deepseek_then_glm():
     assert choose("investigate", state)[0]["name"] == "swe2f"
 
 
+def test_token_pass_providers_follow_purpose_and_remaining_allowance():
+    state = snapshot(dsgo=slot(slack=2), vercel=slot(slack=8), fireworks=slot(slack=12))
+    research = choose("investigate", state)[0]
+    implementation = choose("impl_fixed", state)[0]
+    assert research["t3"]["providerInstanceId"] == "vercel-deepseek"
+    assert implementation["t3"]["providerInstanceId"] == "fireworks-deepseek"
+    assert research["cli"] is None and implementation["cli"] is None
+
+    state["models"]["fireworks"]["verdict"] = "stop"
+    assert choose("impl_light", state)[0]["name"] == "vercel"
+    state["models"]["vercel"]["verdict"] = "unknown"
+    assert choose("impl_fixed", state)[0]["name"] == "dsgo"
+
+
 def test_only_consultation_asks_for_an_independent_opinion():
     state = snapshot(astra=slot(), glm=slot())
     consult, _ = choose("consult", state)

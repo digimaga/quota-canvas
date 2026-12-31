@@ -46,7 +46,8 @@ if TYPE_CHECKING:  # 循環 import を避ける (実行時は duck typing)
     from .config import Routing
 
 # routing check の既定ワーカー名。表示専用のサービスは含めない。
-KNOWN_PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "opencode", "devin", "muse", "opendesign", "commandcode")
+KNOWN_PROVIDERS = ("claude", "codex", "glm", "grok", "gemini", "opencode", "devin",
+                   "muse", "opendesign", "commandcode", "vercel", "fireworks")
 NON_ROUTING_PROVIDERS = frozenset(("openrouter", "deepseek", "kimi", "kimicode"))
 CREDIT_SOON = timedelta(days=7)
 STATUS_MAX_BYTES = 16 * 1024 * 1024

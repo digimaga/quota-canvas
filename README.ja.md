@@ -37,6 +37,8 @@ Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / Kimi Code 
 | Muse | 週間の利用枠と追加トークン残量 | メニューバーアプリ内の muse.ai ログイン（WebKit セッション。アプリが 5 分ごとに取得） |
 | OpenDesign | 5 時間・7 日の利用枠と、取得できる場合は残高（USD） | OpenDesign CLI のログイン（`vela login`、`~/.amr/config.json`）または `VELA_CONTROL_KEY` |
 | Command Code | 5 時間・週間・月間（課金期間のクレジットのプール）の利用枠と、ある場合は追加購入・無料クレジットの残り | キーチェーン、環境変数 `COMMANDCODE_API_KEY`、または `cmd login` のログイン（`~/.commandcode/auth.json`） |
+| Vercel Token Pass | 課金期間ごとの月間枠と、対象プランの 5 時間枠 | キーチェーンの API キー、または `AI_GATEWAY_API_KEY` |
+| Fireworks Nexus | 契約に含まれる月間枠と 5 時間枠 | キーチェーンの Nexus API キー、または `FIREWORKS_API_KEY` |
 
 OpenRouter / DeepSeek / Kimi / Kimi Code は公開 API 仕様に基づく実装で、実アカウントでは未検証。詳しくは[認証情報](#認証情報)を参照。
 
@@ -145,6 +147,8 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 .venv/bin/quota-canvas set-key kimicode         # Kimi Code のキー
 .venv/bin/quota-canvas set-key opencode         # OpenCode Go の API キー
 .venv/bin/quota-canvas set-key devin            # Devin（Windsurf）の API キー
+.venv/bin/quota-canvas set-key vercel           # Vercel AI Gateway の API キー
+.venv/bin/quota-canvas set-key fireworks        # Fireworks Nexus の API キー
 .venv/bin/quota-canvas pick                     # 今使う先を 1 行で表示（--json も可）
 .venv/bin/quota-canvas export --output history.csv   # 保存済みの履歴を CSV で書き出す（--format json|csv）
 .venv/bin/quota-canvas summary                   # 直近 7 日の窓ごとの履歴サマリ（--days N、--json も可）
@@ -183,6 +187,10 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 
 設定の「振り分け」タブでは、判定の有効化、残量の下限とデータの鮮度の設定、現在の判定の確認、使い切りモードの切り替え、ワーカーと窓の編集・並べ替えができる。Claude Code / Codex 用プラグインのインストールコマンドもコピーできる。
 
+Vercel Token Pass と Fireworks Nexus の利用量を表示するには、サービス設定で有効にします。常駐エンジンだけを使う場合は、`[providers.vercel]` または `[providers.fireworks]` に `enabled = true` を指定します。
+
+振り分けでは、ワーカー `vercel` に `["vercel:*"]`、`fireworks` に `["fireworks:*"]` を割り当てます。モデル台帳も同じ名前で登録し、実装に使うモデルは編集可にします。用途別の候補は Vercel が調査と実装、Fireworks が実装です。どちらも T3 Code の DeepSeek V4.1 Flash 1214 接続を使います。
+
 #### 認証情報
 
 - Claude はキーチェーン `Claude Code-credentials`、Codex は `~/.codex/auth.json`、Grok は `~/.grok/auth.json` を読む。GLM はキーチェーン `quota-canvas/glm`（`set-key glm` またはアプリの設定で保存）か環境変数 `ZAI_API_KEY` を読む。キーチェーンのキーが最優先。
@@ -193,6 +201,8 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 - OpenRouter / DeepSeek / Kimi はそれぞれキーチェーン `quota-canvas/openrouter` / `quota-canvas/deepseek` / `quota-canvas/kimi` を優先し、次に環境変数 `OPENROUTER_API_KEY` / `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY` を読む。公開仕様に基づく実装で、実アカウントでは未検証。Kimi はグローバル版 USD API を使う。
 - Kimi Code は Kimi（Moonshot）とは別のサービス。`[providers.kimicode]` の `enabled = true` で有効にし、`region` を `"international"`（`api.kimi.ai`、既定）か `"china"`（`api.kimi.com`）から選ぶ。キーはキーチェーン `quota-canvas/kimicode`、次に `KIMI_CODE_API_KEY` を読む。
 - OpenCode Go はキーチェーン `quota-canvas/opencode`（`set-key opencode` で保存）を優先し、次に環境変数 `OPENCODE_API_KEY`、次に opencode CLI のログイン `~/.local/share/opencode/auth.json` の `opencode-go` エントリの `key` を読む。取得できる窓は `opencode:5h`（5 時間）、`opencode:weekly`（7 日）、`opencode:30d`（30 日）。401/403 はキーが無効か、アカウントに OpenCode Go の契約が無いことを示す。キーが正しいことと、アカウントが OpenCode Go を契約していることを確認する。判定専用の `opencode:free` は `~/.claude/run/opencode-free-exhausted`（環境変数 `QUOTA_CANVAS_OPENCODE_FREE_EXHAUSTED_FILE` で差し替え）を読み、無料枠の制限中は戻る時刻まで使用 100%、制限が無いときは使用 0%・リセットなしの窓になる（この窓だけに結んだワーカーも通常どおり判定される）。
+- Vercel Token Pass はキーチェーン `quota-canvas/vercel`、または `AI_GATEWAY_API_KEY` を使います。月間枠と、対象プランの 5 時間枠は、AI Gateway が返す使用量とリセット時刻で表示します。契約枠を使い切った時点で止める場合は Token Pass 専用キーで接続します。
+- Fireworks Nexus はキーチェーン `quota-canvas/fireworks`、または `FIREWORKS_API_KEY` を使います。そのキーから見えるアカウントとユーザーをそれぞれ 1 件に特定し、月間枠と 5 時間枠を読み取ります。Nexus の利用量画面と同じ読み取り専用 API を使い、提供元の仕様変更で取得できなくなる場合があります。
 - Devin はキーチェーン `quota-canvas/devin`（`set-key devin` で保存）を優先し、次に Devin CLI のログイン `~/.local/share/devin/credentials.toml` の `windsurf_api_key`（`api_server_url` が codeium.com・windsurf.com・devin.ai とそのサブドメインの `https://` のときだけ、そのホストを使う）、次に Devin デスクトップアプリの `state.vscdb` の `windsurfAuthStatus` エントリの `apiKey` を読む。取得できる窓は `devin:1d`（日次）と `devin:weekly`（7 日）。`hideDailyQuota` / `hideWeeklyQuota` が true なら対応する窓を出さず、`overageBalanceMicros` があれば追加利用残高（USD）として表示する。401/403 はキーが無効であることを示す。キーが Devin のアカウントのものか確認する。判定専用の `devin:free` は `~/.claude/run/devin-ratelimit`（環境変数 `QUOTA_CANVAS_DEVIN_FREE_LIMIT_FILE` で差し替え）を読み、無料モデルの制限中は戻る時刻まで使用 100%、制限が無いときは使用 0%・リセットなしの窓になる。
 - Muse はメニューバーアプリが必須。エンジンから muse.ai の `fetchSubscriptionAction` への POST は 403 で拒否されるため、アプリが専用 WebKit セッション（設定 → サービス → Muse の「muse.ai にログイン」）で同じ fetch を 5 分ごとに実行し、応答を `quota-canvas muse-ingest` に渡して `muse-usage.json` に書く（本文・Cookie は残さない）。fetch はそのファイルを読むだけ。ファイル無し・`logged_out`・20 分超で取得失敗。Action ID は `quota-canvas muse-action-id` がページの preload / script src の chunk を優先し、8 本ずつ並列に読んで探す（キャッシュ。POST が 401・403・429 以外の 4xx（404・409 など）なら `--refresh` で 1 回取り直す）。429 は従来どおり失敗だが、同じバッチで先に取得済みの ID は捨てない。窓は `muse:weekly`（7 日）。追加トークンは残高行（`追加のトークン 残り NN%`、`currency` は `TOKENS`）。
 - OpenDesign は公式 CLI のログインを読む。環境変数 `VELA_CONTROL_KEY` が最優先（apiUrl は `VELA_API_URL` か既定の `https://amr-api.open-design.ai`）、次に `{AMR_HOME または ~/.amr}/config.json` の `controlKey`（プロファイルは `AMR_PROFILE`、無ければ `"prod"`、それも無ければ唯一のエントリ）。CLI は `npm install -g @powerformer/vela-cli` で入れて `vela login` する。apiUrl は https のみ受け付ける。取得できる窓は `opendesign:5h`（5 時間）と `opendesign:weekly`（7 日）。`wallet.balanceUsd` があれば残高（USD）として表示する。401/403 はログイン切れなので `vela login` でログインし直す。
@@ -215,7 +225,7 @@ exec <<<"$input"
 #### API キーを使う追加アカウント
 
 `glm`、`opendesign`、`commandcode`、`opencode`、`devin`、`openrouter`、
-`deepseek`、`kimi` は `[providers.<provider>.accounts.<name>]` で追加アカウントを
+`deepseek`、`kimi`、`vercel`、`fireworks` は `[providers.<provider>.accounts.<name>]` で追加アカウントを
 設定できます。ID は `<provider>@<name>` です。たとえば
 `[providers.glm.accounts.work]` に `enabled = true` を設定し、
 `quota-canvas set-key glm@work` で専用キーをキーチェーンに保存します。

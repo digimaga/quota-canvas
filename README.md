@@ -37,6 +37,8 @@ Embedded in the desktop like wallpaper — your icons stay on top, and windows c
 | Muse | Weekly usage window and top-up token balance | muse.ai login inside the menu bar app (WebKit session; the app polls every 5 min) |
 | OpenDesign | 5-hour and 7-day usage windows, plus the USD wallet balance when reported | OpenDesign CLI login (`vela login`, `~/.amr/config.json`) or `VELA_CONTROL_KEY` |
 | Command Code | 5-hour, weekly, and monthly (billing-period credit pool) usage windows, plus purchased / free credits when present | API key in Keychain, `COMMANDCODE_API_KEY`, or the `cmd login` credentials (`~/.commandcode/auth.json`) |
+| Vercel Token Pass | Monthly billing-period allowance and a 5-hour window on eligible plans | API key in Keychain or `AI_GATEWAY_API_KEY` |
+| Fireworks Nexus | Monthly and 5-hour included usage | Nexus API key in Keychain or `FIREWORKS_API_KEY` |
 
 OpenRouter, DeepSeek, Kimi, and Kimi Code follow public API specifications and have not been verified with real accounts. See [Credentials](#credentials) for details.
 
@@ -145,6 +147,8 @@ QuotaCanvas fetches usage and shows whether the current pace will exhaust a quot
 .venv/bin/quota-canvas set-key kimicode         # Kimi Code key
 .venv/bin/quota-canvas set-key opencode         # OpenCode Go API key
 .venv/bin/quota-canvas set-key devin            # Devin (Windsurf) API key
+.venv/bin/quota-canvas set-key vercel           # Vercel AI Gateway API key
+.venv/bin/quota-canvas set-key fireworks        # Fireworks Nexus API key
 .venv/bin/quota-canvas pick                     # show a recommendation (--json is also available)
 .venv/bin/quota-canvas export --output history.csv   # export saved history as CSV (--format json|csv)
 .venv/bin/quota-canvas summary                   # last 7 days per window (--days N, --json too)
@@ -183,6 +187,14 @@ If the app quits unexpectedly — disappears during sleep, crashes, or is killed
 
 The Routing settings tab enables routing, sets the remaining quota floor and data freshness, shows current verdicts, toggles burn mode, and edits and reorders workers and their windows. It also provides copy buttons for the Claude Code / Codex plugin installation commands.
 
+To track Vercel Token Pass or Fireworks Nexus, enable it in Services settings.
+For a headless engine, set `enabled = true` under `[providers.vercel]` or `[providers.fireworks]`.
+For Vercel and Fireworks routing, map the `vercel` and `fireworks` workers to
+`["vercel:*"]` and `["fireworks:*"]` respectively. In the routing model catalog,
+use the same names and enable editing to make them candidates for implementation.
+The purpose picker offers Vercel for investigation and implementation, and
+Fireworks for implementation. Both use T3 Code connections for DeepSeek V4.1 Flash 1214.
+
 #### Credentials
 
 - Claude reads Keychain `Claude Code-credentials`, Codex reads `~/.codex/auth.json`, and Grok reads `~/.grok/auth.json`. GLM reads Keychain `quota-canvas/glm` (saved with `set-key glm` or in the app's settings) or the `ZAI_API_KEY` environment variable; the Keychain key takes priority.
@@ -193,6 +205,8 @@ The Routing settings tab enables routing, sets the remaining quota floor and dat
 - OpenRouter, DeepSeek, and Kimi read Keychain `quota-canvas/openrouter`, `quota-canvas/deepseek`, and `quota-canvas/kimi` first, then `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, and `MOONSHOT_API_KEY` respectively. These integrations follow public API specifications and have not been verified with real accounts. Kimi uses the global USD API.
 - Kimi Code is separate from Kimi (Moonshot). Enable it with `[providers.kimicode]` `enabled = true` and pick `region = "international"` (`api.kimi.ai`, default) or `"china"` (`api.kimi.com`). It reads Keychain `quota-canvas/kimicode`, then `KIMI_CODE_API_KEY`.
 - OpenCode Go reads Keychain `quota-canvas/opencode` (saved with `set-key opencode`), then `OPENCODE_API_KEY`, then the `opencode-go` entry's `key` in the opencode CLI login at `~/.local/share/opencode/auth.json`. The usage endpoint reports `opencode:5h` (5-hour rolling), `opencode:weekly` (7 days), and `opencode:30d` (30 days). A 401/403 means the key is invalid or the account has no OpenCode Go subscription; check that the key is correct and that the account subscribes to OpenCode Go. The routing-only `opencode:free` window reads `~/.claude/run/opencode-free-exhausted` (override `QUOTA_CANVAS_OPENCODE_FREE_EXHAUSTED_FILE`): 100% until that epoch while the free tier is limited, otherwise 0% with no reset, so a worker bound only to it is still judged normally.
+- Vercel Token Pass reads Keychain `quota-canvas/vercel` or `AI_GATEWAY_API_KEY`. The AI Gateway credits endpoint supplies the monthly Token Pass allowance and, on plans with a short limit, the 5-hour allowance. The chart uses the reset times returned for each window. Use a Token Pass-scoped key to stop inference when included usage runs out.
+- Fireworks Nexus reads Keychain `quota-canvas/fireworks` or `FIREWORKS_API_KEY`. It finds the single account and user visible to the key and reads their monthly and 5-hour plan usage from the read-only Nexus dashboard API. This endpoint is undocumented and may change. Use a Nexus key for the seat whose allowance you want to track.
 - Devin reads Keychain `quota-canvas/devin` (saved with `set-key devin`), then `windsurf_api_key` in the Devin CLI login at `~/.local/share/devin/credentials.toml` (using the host of its `api_server_url` only when it is `https://` on codeium.com, windsurf.com, or devin.ai or their subdomains), then the `windsurfAuthStatus` entry's `apiKey` in the Devin desktop app's `state.vscdb`. The windows are `devin:1d` (daily) and `devin:weekly` (7 days); `hideDailyQuota` / `hideWeeklyQuota` hides the corresponding window, and an optional `overageBalanceMicros` is shown as the extra usage balance (USD). A 401/403 means the key is invalid; check that the key belongs to a Devin account. The routing-only `devin:free` window reads `~/.claude/run/devin-ratelimit` (override `QUOTA_CANVAS_DEVIN_FREE_LIMIT_FILE`): 100% until that epoch while the free model limit is active, otherwise 0% with no reset.
 - Muse needs the menu bar app: the engine's POST to muse.ai's `fetchSubscriptionAction` Server Action is blocked (403 bot protection), so the app logs in to muse.ai inside its dedicated in-app WebKit session (Settings → Services → Muse → "Log in to muse.ai") and runs the same `fetch` every 5 minutes, piping the response to `quota-canvas muse-ingest`, which writes `muse-usage.json` (never the raw body or cookies). `fetch` reads that file only; missing file / `logged_out` / older than 20 minutes means a failed fetch. The Action ID comes from `quota-canvas muse-action-id`, which tries the chunks the page preloads or loads as scripts first and reads them 8 at a time, stopping at the first hit (cached; re-resolved once with `--refresh` when the POST returns a 4xx other than 401/403/429, such as 404 or 409). A 429 still fails the resolution, but IDs already fetched in the same batch are kept. The window is `muse:weekly` (7 days); top-up tokens show as a balance line (`Top-up tokens NN% left`, `currency: "TOKENS"` — not a money amount or a window).
 - OpenDesign reads the official CLI login: `VELA_CONTROL_KEY` first (with `VELA_API_URL` or the default `https://amr-api.open-design.ai`), then `controlKey` in `{AMR_HOME or ~/.amr}/config.json` (the profile is `AMR_PROFILE`, else `"prod"`, else the only entry). Install the CLI with `npm install -g @powerformer/vela-cli`, then run `vela login`. Only `https` apiUrl values are accepted. The windows are `opendesign:5h` (5 hours) and `opendesign:weekly` (7 days); an optional `wallet.balanceUsd` shows as the balance (USD). A 401/403 means the login expired; run `vela login` again.
@@ -215,7 +229,7 @@ For a manual setup, use `.venv/bin/quota-canvas` with its full path instead. The
 #### Additional API key accounts
 
 Configure an extra account for `glm`, `opendesign`, `commandcode`, `opencode`,
-`devin`, `openrouter`, `deepseek`, or `kimi` under
+`devin`, `openrouter`, `deepseek`, `kimi`, `vercel`, or `fireworks` under
 `[providers.<provider>.accounts.<name>]`. Its ID is `<provider>@<name>`. For
 example, add `[providers.glm.accounts.work]` with `enabled = true` and save its
 Keychain key with `quota-canvas set-key glm@work`. Each account has its own

@@ -647,7 +647,8 @@ output is the envelope so callers can judge freshness:
   `stop` → one stderr line, exit 3; `reserve` → one stderr note, exit 0; `unknown` → one
   stderr line (「判定できないためそのまま続行」), exit 0; `go`/`boost` → silent, exit 0.
   A name is valid when it is one of `KNOWN_PROVIDERS` (claude / codex / glm / grok /
-  gemini / opencode / devin / muse / opendesign / commandcode), a `[routing.workers]` key or a `[routing.models]` key (the model's verdict is
+  gemini / opencode / devin / muse / opendesign / commandcode / vercel / fireworks),
+  a `[routing.workers]` key or a `[routing.models]` key (the model's verdict is
   the worst of its workers; a worker name wins on collision) — anything else exits 2, regardless of what
   status.json contains. A `[routing.models]` key with `enabled = false` (and no colliding worker / provider name)
   exits 3 without reading status.json — one stderr line, or with `--json` a `stop` / `model_disabled` verdict;
