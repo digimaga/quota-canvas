@@ -30,7 +30,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from .stored_datetime import _as_utc, _parse_iso, _to_iso
 from .atomic import atomic_write, private_mode
-from .filecache import UNREAD, file_state, unchanged
+from .filecache import UNREAD, file_state, state_from_stat, unchanged
 from .platform_support.config_lock import history_lock
 from .platform_support.paths import data_dir
 from .models import Sample, Window
@@ -99,6 +99,22 @@ def decode_line(line: str) -> Optional[Sample]:
         )
     except (KeyError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
         return None
+
+
+def _decode_samples(raw: bytes) -> List[Sample]:
+    samples: List[Sample] = []
+    for raw_line in raw.splitlines():
+        try:
+            line = raw_line.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            continue
+        if not line:
+            continue
+        sample = decode_line(line)
+        if sample is not None:
+            samples.append(sample)
+    samples.sort(key=lambda s: (s.at, s.window_id))
+    return samples
 
 
 class History:
@@ -208,7 +224,6 @@ class History:
             return []  # An interrupted append can leave some data on disk.
         # Pruning must not discard the previous sample needed for a failed roll.
         if not retry_needed:
-            all_samples.extend(appended)
             self._prune_old(moment, all_samples)
         return appended
 
@@ -282,19 +297,7 @@ class History:
         except OSError as exc:
             log.warning("history.jsonl を読めません: %s", exc)
             return [], exc
-        samples: List[Sample] = []
-        for raw_line in raw.splitlines():
-            try:
-                line = raw_line.decode("utf-8").strip()
-            except UnicodeDecodeError:
-                continue
-            if not line:
-                continue
-            sample = decode_line(line)
-            if sample is not None:
-                samples.append(sample)
-        samples.sort(key=lambda s: (s.at, s.window_id))
-        return samples, None
+        return _decode_samples(raw), None
 
     def _save_closed(self, period: ClosedPeriod) -> bool:
         """閉じた期間か再試行用の保留が永続化できたら True。"""
@@ -431,19 +434,35 @@ class History:
         if self._last_prune is not None and (now - self._last_prune) < PRUNE_INTERVAL:
             return
         cutoff = now - timedelta(days=self.retention_days)
-        # Use the snapshot read under the write lock plus the successful append.
-        keep = [s for s in all_samples if s.at >= cutoff]
-        if len(keep) != len(all_samples):
-            keep.sort(key=lambda s: (s.at, s.window_id))
-            def write(handle):
-                for sample in keep:
-                    handle.write((encode_sample(sample) + "\n").encode("utf-8"))
+        if not all_samples or all_samples[0].at >= cutoff:
+            self._last_prune = now
+            return
 
-            try:
-                atomic_write(self.path, write, mode=private_mode(self.path))
-            except OSError as exc:
-                # 次回また試せるよう _last_prune を進めない。
-                log.warning("history.jsonl を整理できません: %s", exc)
-                return
-            self._invalidate()  # 書き換えたファイルを次回読み直す
+        try:
+            # Read the actual file after our append. The initial read only tells
+            # us whether to try pruning, since an external writer can bypass the lock.
+            with self.path.open("rb") as handle:
+                info = os.fstat(handle.fileno())
+                samples = _decode_samples(handle.read())
+            revision = state_from_stat(info)
+            keep = [sample for sample in samples if sample.at >= cutoff]
+
+            def check_revision() -> None:
+                if file_state(self.path) != revision:
+                    raise OSError("整理中に history.jsonl が更新されました")
+
+            if len(keep) == len(samples):
+                check_revision()
+            else:
+                def write(handle):
+                    for sample in keep:
+                        handle.write((encode_sample(sample) + "\n").encode("utf-8"))
+
+                atomic_write(self.path, write, mode=info.st_mode & 0o600,
+                             before_replace=check_revision)
+                self._invalidate()
+        except OSError as exc:
+            # Leave the pruning time unchanged so the next record can retry.
+            log.warning("history.jsonl を整理できません: %s", exc)
+            return
         self._last_prune = now

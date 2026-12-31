@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -140,6 +141,55 @@ def test_prune_drops_samples_older_than_retention(tmp_path):
 
     samples = history.samples("claude:5h")
     assert [s.used_percent for s in samples] == [2.0, 10.0]  # 9日前の行は消える
+
+
+@pytest.mark.parametrize("append_own_sample", [False, True])
+def test_prune_preserves_external_replacement(tmp_path, monkeypatch, append_own_sample):
+    path = tmp_path / "history.jsonl"
+    old = encode_line(T0 - timedelta(days=9), 11.0)
+    recent = encode_line(T0 - timedelta(hours=1), 22.0)
+    external = encode_line(T0 - timedelta(minutes=1), 33.0)
+    path.write_text(f"{old}\n{recent}\n", encoding="utf-8")
+    history = History(path, retention_days=8)
+    read_file = history._read_file
+    replacement = tmp_path / "external.jsonl"
+    replacement.write_text(f"{old}\n{recent}\n{external}\n", encoding="utf-8")
+
+    def read_then_replace():
+        result = read_file()
+        monkeypatch.setattr(history, "_read_file", read_file)
+        replacement.replace(path)
+        return result
+
+    monkeypatch.setattr(history, "_read_file", read_then_replace)
+    history.record([_win(used=44.0)] if append_own_sample else [], now=T0)
+    expected = [22.0, 33.0, 44.0] if append_own_sample else [22.0, 33.0]
+    assert [s.used_percent for s in History(path).all_samples() if s.used_percent != 11] == expected
+
+    history.record([], now=T0 + timedelta(seconds=1))
+    assert [s.used_percent for s in History(path).all_samples()] == expected
+
+
+def test_prune_retries_if_an_external_write_arrives_during_sync(tmp_path, monkeypatch):
+    path = tmp_path / "history.jsonl"
+    old = encode_line(T0 - timedelta(days=9), 11.0)
+    path.write_text(old + "\n", encoding="utf-8")
+    history = History(path, retention_days=8)
+    sync = os.fsync
+
+    def sync_then_append(fd):
+        sync(fd)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(encode_line(T0, 33.0) + "\n")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", sync_then_append)
+        history.record([], now=T0)
+    assert [s.used_percent for s in history.all_samples()] == [11.0, 33.0]
+    assert not list(tmp_path.glob(".history.jsonl.*.tmp"))
+
+    history.record([], now=T0 + timedelta(seconds=1))
+    assert [s.used_percent for s in history.all_samples()] == [33.0]
 
 
 def test_default_retention_keeps_samples_from_nine_days_ago(tmp_path):

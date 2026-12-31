@@ -365,7 +365,12 @@ bundled engine, falling back to `~/dev/quota-canvas/.venv/bin/quota-canvas` if a
   controls how many days are kept; rows older than that are dropped when the engine records
   (at most one rewrite per hour). Raising the value never rewrites existing rows. Read by
   `quota-canvas export` / `summary` and the engine's pace calculation; the app does not
-  read it directly.
+  read it directly. External writers must hold the same `history_lock` as the engine
+  (the sibling `.history-storage.lock`) throughout the read, update and replacement.
+  The engine checks for changes just before replacing a pruned file and retries on
+  the next recording if it detects a conflict. An unlocked write can still race
+  between that check and the replacement. An in-place edit that leaves the size,
+  modification time and status change time unchanged also escapes detection.
 
 - `periods.jsonl` — engine-internal log of closed window periods (one line =
   `{"window_id", "resets_at", "used", "closed_at"}`), the source of the cards'

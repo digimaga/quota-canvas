@@ -7,7 +7,17 @@ from pathlib import Path
 from typing import Callable
 
 
-def atomic_write(path: Path, write_body: Callable, *, mode: int | None = None) -> None:
+def atomic_write(
+    path: Path,
+    write_body: Callable,
+    *,
+    mode: int | None = None,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    """Write and sync a temporary file, then replace the destination.
+
+    If supplied, before_replace can raise to cancel the replacement.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     # O_EXCL ensures another writer cannot share this temporary file.  When the
     # caller fixed the destination mode (for example 0600 for a private ledger),
@@ -37,6 +47,8 @@ def atomic_write(path: Path, write_body: Callable, *, mode: int | None = None) -
             # Writing may clear set-ID bits; restore the complete mode afterward.
             os.fchmod(handle.fileno(), file_mode)
             os.fsync(handle.fileno())
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
