@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import keychain
+from ..account_scope import note_account_scope
 from ..i18n import t
 from ..models import Balance, ProviderUsage, Window
 from ._base import (
@@ -363,6 +364,8 @@ def _fallback_subscription(
 
 def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
     key = read_account_key(account) if account else read_commandcode_api_key()
+    if not account:
+        note_account_scope("commandcode", key)
     try:
         org_id = _org_id(_optional(WHOAMI_PATH + "?limits=1", key, None))
         credits = _get(CREDITS_PATH, key, org_id, TIMEOUT)

@@ -1,3 +1,4 @@
+import base64
 import json
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -221,6 +222,24 @@ def test_older_response_for_other_account_does_not_replace_current_baseline(monk
     assert codex.fetch(NOW).windows[0].used_percent == 30
     write_auth(tmp_path)
     assert codex.fetch(NOW + timedelta(minutes=2)).error_kind == "transient"
+
+
+def test_weekly_guard_uses_id_token_account_without_changing_headers(monkeypatch, tmp_path):
+    def write_id_token(account):
+        claims = {"https://api.openai.com/auth": {"chatgpt_account_id": account}}
+        payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        (tmp_path / "auth.json").write_text(json.dumps({
+            "tokens": {"access_token": TOKEN, "id_token": f"dummy.{payload}.dummy"},
+        }), encoding="utf-8")
+
+    write_id_token(ACCOUNT)
+    requests = usage_responses(monkeypatch, weekly(75), weekly(0), weekly(0))
+    assert codex.fetch(NOW).windows[0].used_percent == 75
+    assert codex.fetch(NOW + timedelta(minutes=1)).error_kind == "transient"
+
+    write_id_token("dummy-other-account")
+    assert codex.fetch(NOW + timedelta(minutes=2)).windows[0].used_percent == 0
+    assert requests and all(header == "" for _, header in requests)
 
 
 @pytest.mark.parametrize("previous, new", [(10, 1), (75, 2), (9.5, 0)])

@@ -32,7 +32,8 @@ from .history import History, _parse_iso
 from .hooks import HookRunner
 from .lastgood import LastGood
 from .cache_pruning import CachePruner, removed_keys, configured_keys
-from .models import ROUTING_ONLY_WINDOWS, Pace, PaceStatus, ProviderUsage, Window, monthly_base_map
+from .models import (CLAUDE_BASE_WINDOW_KEYS, ROUTING_ONLY_WINDOWS, Pace, PaceStatus,
+                     ProviderUsage, Window, monthly_base_map)
 from .notifications import is_auto_refresh_message
 from .platform_support.config_lock import file_lock
 from . import refresh as refresh_mod
@@ -403,6 +404,23 @@ def _last_good_expired(usage: ProviderUsage, now: datetime) -> bool:
                for w in usage.windows)
 
 
+def _preserve_claude_exhaustion(usage: ProviderUsage, previous: Optional[ProviderUsage],
+                                now: datetime) -> ProviderUsage:
+    """同じ契約で利用率が取れない間だけ、実測した枯渇の期限を引き継ぐ。"""
+    if (usage.provider.partition("@")[0] != "claude" or previous is None
+            or previous.name != usage.name):
+        return usage
+    old_resets = dict(previous.exhausted_window_resets)
+    old_resets.update({w.key: w.resets_at for w in previous.windows
+                       if w.key in CLAUDE_BASE_WINDOW_KEYS and w.used_percent >= 100
+                       and not w.reset_estimated and w.resets_at is not None})
+    measured = {w.key for w in usage.windows}
+    held = {key: reset for key, reset in old_resets.items()
+            if key not in measured and reset > now
+            and usage.missing_windows.get(key) in (None, reset)}
+    return replace(usage, exhausted_window_resets=held) if held else usage
+
+
 def _saved_backoff(path: Path, now: datetime) -> Dict[str, Tuple[datetime, int]]:
     """現在も有効な rate-limit.json の待ち時刻と回数を読む。"""
     try:
@@ -665,12 +683,25 @@ class Poller:
         minutes = max(1, round((until - now).total_seconds() / 60))
         log.warning("%s: HTTP 429、%d 分後に再取得します", pid, minutes)
 
-    def _deferred_usage(self, pid: str) -> ProviderUsage:
-        """バックオフ中の provider の代役: last_good があれば経過時間に関係なく
-        それ (失敗中であることを stale_error に入れて返す。本体は汚さない)、
-        無ければ直近の 429 エラー。"""
+    def _same_scope_last_good(self, pid: str,
+                              account_scope: Optional[str]) -> Optional[ProviderUsage]:
+        """Match a previous value to the current login."""
+        if account_scope is None and (pid in self.accounts or providers.REGISTRY[pid].needs_key):
+            return None  # A missing key fingerprint cannot match a legacy entry.
         good = self.last_good.get(pid)
+        return good if good is not None and good.account_scope == account_scope else None
+
+    def _deferred_usage(self, pid: str) -> ProviderUsage:
+        """バックオフ中は同じアカウントの前回値か、429 エラーを返す。"""
         err = self._last_429.get(pid)
+        if pid in self.accounts or providers.REGISTRY[pid].needs_key:
+            # 鍵は読み直さず、このプロセスが 429 を受けた取得時の識別子を使う。
+            scope = err.account_scope if err is not None else None
+        else:
+            scope = providers.local_account_scope(pid)
+        good = self._same_scope_last_good(pid, scope)
+        if err is not None and err.account_scope != scope:
+            err = None
         since = self._failure_since.get(pid)
         attempt = self._last_failure_attempt.get(pid)
         if good is not None:
@@ -683,7 +714,7 @@ class Poller:
         provider = providers.account_provider(entry) if entry else providers.REGISTRY[pid]
         return ProviderUsage(pid, provider.name, [], "HTTP 429",
                              fetched_at=attempt, error_kind="transient",
-                             failed_at=since, last_attempt_at=attempt)
+                             failed_at=since, last_attempt_at=attempt, account_scope=scope)
 
     # -------------------------------------------------------------- fetch
 
@@ -747,6 +778,11 @@ class Poller:
     def _apply_fetched(self, pid: str, u: ProviderUsage, now: datetime,
                        history_windows: list, *, from_retry: bool) -> Tuple[ProviderUsage, bool]:
         """取得 1 件の結果にエラー処理・last-good・履歴収集・再試行判定を適用する。"""
+        prev = self._same_scope_last_good(pid, u.account_scope)
+        if u.stale_error and not u.error:
+            # 表示用の補足値を成功履歴に保存したり、再取得の待機を解いたりしない。
+            self._record_transient_retry(pid, u.stale_error, u.error_kind, now, from_retry=from_retry)
+            return _preserve_claude_exhaustion(u, prev, now), False
         u = self._track_failure(u, now)
         raw_error, raw_kind = u.error, u.error_kind
         record_history = False
@@ -760,7 +796,6 @@ class Poller:
                 if self._last_logged_error.get(pid) != public_msg:
                     log.warning("%s: %s", u.provider, public_msg)
                     self._last_logged_error[pid] = public_msg
-            prev = self.last_good.get(u.provider)
             if (prev is not None
                     and u.error_kind in ("relogin", "unconfigured")
                     and _last_good_expired(prev, now)):
@@ -778,15 +813,18 @@ class Poller:
             self._clear_backoff(pid, now)
             if self._last_logged_error.pop(pid, None) is not None:
                 log.info("%s: recovered", u.provider)
+            u = _preserve_claude_exhaustion(u, prev, now)
             self.last_good[u.provider] = u
             if self.record:
+                reused = (prev.windows if pid == "claude" and prev is not None
+                          and u.fetched_at is not None and u.fetched_at == prev.fetched_at else ())
                 self.store.set(u)
                 self.last_good.update(self.store.data)
                 record_history = True
                 # 内訳窓 (part_of 付き) は親窓の表示の一部なので履歴は取らない。
                 # 判定専用の窓 (devin:free / opencode:free) もペースの材料ではないので取らない
                 history_windows.extend(w for w in u.windows if w.part_of is None
-                                       and w.id not in ROUTING_ONLY_WINDOWS)
+                                       and w.id not in ROUTING_ONLY_WINDOWS and w not in reused)
         self._record_transient_retry(pid, raw_error, raw_kind, now, from_retry=from_retry)
         return u, record_history
 

@@ -284,6 +284,12 @@ def _provider_fetches(usages: Sequence[ProviderUsage]) -> Dict[str, dict]:
             "retry_after": (usage.retry_after if _finite(usage.retry_after)
                             and usage.retry_after >= 0 else None),
         }
+        if usage.missing_windows:
+            out[usage.provider]["missing_windows"] = sorted(usage.missing_windows)
+        if usage.exhausted_window_resets:
+            out[usage.provider]["exhausted_window_resets"] = {
+                key: reset.isoformat() for key, reset in usage.exhausted_window_resets.items()
+            }
     return out
 
 

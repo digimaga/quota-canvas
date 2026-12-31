@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from ..account_scope import note_account_scope
 from ..i18n import t
 from ..models import ProviderUsage, Window
 from ._base import (
@@ -117,6 +118,7 @@ def fetch(now: datetime, *, region: Optional[str] = None) -> ProviderUsage:
         raise RuntimeError("Kimi Code is disabled")
     url = USAGE_URLS[region]
     key, _ = locate_api_key(ID, KEY_ENV)
+    note_account_scope(ID, key, region)
     data = http_get_json(url, {"Authorization": "Bearer " + key,
                                "Accept": "application/json", "User-Agent": USER_AGENT})
     return ProviderUsage(ID, NAME, parse_usage(data), None, now)

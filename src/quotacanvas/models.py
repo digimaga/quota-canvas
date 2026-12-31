@@ -13,6 +13,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 # display.windows で名指ししたときだけ表示する。
 ROUTING_ONLY_WINDOWS = frozenset({"devin:free", "opencode:free"})
 
+CLAUDE_BASE_WINDOW_KEYS = frozenset({"5h", "weekly"})
+
 #: この長さ (秒) 以上の独立した窓を「30 日リセットの枠」とみなす (暦の月 28〜31 日も含む)
 MONTHLY_MIN_SECONDS = 28 * 24 * 3600
 
@@ -142,6 +144,11 @@ class ProviderUsage:
     last_attempt_at: Optional[datetime] = field(default=None, kw_only=True)
     # 自動更新中の失敗だけが連続している期間の開始時刻。
     auto_refresh_started_at: Optional[datetime] = field(default=None, kw_only=True)
+    # 項目はあるが利用率を取得できなかった窓。値はその応答にあるリセット時刻。
+    missing_windows: Dict[str, Optional[datetime]] = field(default_factory=dict, kw_only=True)
+    # 今回は見えない窓で、前回の実測で枯渇したことが分かっている期限。
+    exhausted_window_resets: Dict[str, datetime] = field(default_factory=dict, kw_only=True)
+    account_scope: Optional[str] = field(default=None, kw_only=True, repr=False, compare=False)
     # 失敗の種類 (providers._base.ErrorKind の値の文字列)。status.json の
     # provider_fetches に診断用として載せる。last-good.json には保存しない。
     # 既存の位置引数を壊さないよう末尾に置く。

@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import keychain
+from ..account_scope import note_account_scope
 from ..i18n import t
 from ..models import Balance, ProviderUsage, ResetCredit, Window
 from ._base import (
@@ -350,6 +351,8 @@ def _headers(key: str) -> Dict[str, str]:
 
 def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
     key = read_account_key(account) if account else read_glm_api_key()
+    if not account:
+        note_account_scope("glm", key)
     data = http_get_json(GLM_USAGE_URL, _headers(key))
     if (isinstance(data, dict) and
             (data.get("success") is False or data.get("code", 200) != 200)):

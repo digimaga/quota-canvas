@@ -25,6 +25,7 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import keychain
+from ..account_scope import note_account_scope
 from ..i18n import t, translations
 from ..keychain import KeychainError
 from ..models import ProviderUsage
@@ -712,10 +713,13 @@ def locate_api_key(provider: str, variable: str) -> Tuple[str, str]:
     except keychain.KeychainError as exc:
         stored, keychain_error = None, exc
     if stored:
+        note_account_scope(provider, stored)
         return stored, t("providers.detect.keychain", provider=provider)
     value = os.environ.get(variable)
     if value and value.strip():
-        return value.strip(), t("providers.detect.env", variable=variable)
+        value = value.strip()
+        note_account_scope(provider, value)
+        return value, t("providers.detect.env", variable=variable)
     if keychain_error is not None:
         raise CredentialError(str(keychain_error))
     raise CredentialError(t("providers.api_key_not_set"))
@@ -726,6 +730,7 @@ def read_account_key(account: str) -> str:
     key = keychain.read_available(account)
     if not key:
         raise CredentialError(t("providers.api_key_not_set"))
+    note_account_scope(account, key)
     return key
 
 

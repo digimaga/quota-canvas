@@ -18,9 +18,10 @@ from typing import Any, Dict, Optional
 
 from .stored_datetime import _as_utc, _parse_iso, _to_iso
 from .atomic import atomic_write, private_mode
+from .account_scope import valid_account_scope
 from .platform_support.config_lock import file_lock
 from .platform_support.paths import data_dir
-from .models import Balance, ProviderUsage, ResetCredit, Window
+from .models import CLAUDE_BASE_WINDOW_KEYS, Balance, ProviderUsage, ResetCredit, Window
 
 log = logging.getLogger("quotacanvas")
 
@@ -33,10 +34,11 @@ MAX_WINDOW_LENGTH = timedelta(days=3660)
 
 
 def _encode_usage(usage: ProviderUsage) -> Dict[str, Any]:
-    return {
+    entry = {
         "name": usage.name,
         "error": usage.error,
         "fetched_at": _to_iso(usage.fetched_at),
+        **({"account_scope": usage.account_scope} if valid_account_scope(usage.account_scope) else {}),
         "retry_after": usage.retry_after,
         "windows": [
             {
@@ -61,6 +63,13 @@ def _encode_usage(usage: ProviderUsage) -> Dict[str, Any]:
             for c in usage.reset_credits
         ],
     }
+    if usage.missing_windows:
+        entry["missing_windows"] = {key: _to_iso(reset)
+                                    for key, reset in usage.missing_windows.items()}
+    if usage.exhausted_window_resets:
+        entry["exhausted_window_resets"] = {key: _to_iso(reset)
+                                            for key, reset in usage.exhausted_window_resets.items()}
+    return entry
 
 
 def _safe_repr(value: Any, limit: int = 40) -> str:
@@ -161,8 +170,17 @@ def _decode_balance(entry: Any) -> Optional[Balance]:
         return None
 
 
+def _decode_window_resets(raw: Any) -> Dict[str, Optional[datetime]]:
+    if not isinstance(raw, dict):
+        return {}
+    return {key: _parse_iso(raw[key]) for key in CLAUDE_BASE_WINDOW_KEYS if key in raw}
+
+
 def _decode_usage(provider: str, entry: Any) -> Optional[ProviderUsage]:
     if not isinstance(entry, dict):
+        return None
+    scope = entry.get("account_scope")
+    if scope is not None and not valid_account_scope(scope):
         return None
     try:
         fetched_at = _parse_iso(entry.get("fetched_at"))
@@ -193,8 +211,13 @@ def _decode_usage(provider: str, entry: Any) -> Optional[ProviderUsage]:
             reset_credits=[c for c in (_decode_credit(e) for e in entry.get("reset_credits") or [])
                            if c is not None],
             retry_after=retry_after,
+            account_scope=scope,
             balances=[b for b in (_decode_balance(e) for e in entry.get("balances") or [])
                       if b is not None],
+            missing_windows=_decode_window_resets(entry.get("missing_windows")),
+            exhausted_window_resets={key: reset for key, reset in
+                                     _decode_window_resets(entry.get("exhausted_window_resets")).items()
+                                     if reset is not None},
         )
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         # 窓・残高・クレジット単位の防御で拾えなかった壊れ方の最後の砦。
@@ -278,6 +301,8 @@ class LastGood:
     def _merge(current: Dict[str, ProviderUsage], updates: Dict[str, ProviderUsage]) -> bool:
         changed = False
         for pid, usage in updates.items():
+            if usage.account_scope is not None and not valid_account_scope(usage.account_scope):
+                continue
             previous = current.get(pid)
             if previous is not None and previous.fetched_at is not None and (
                 usage.fetched_at is None or _as_utc(usage.fetched_at) < _as_utc(previous.fetched_at)

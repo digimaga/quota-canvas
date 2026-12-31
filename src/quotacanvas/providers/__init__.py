@@ -11,13 +11,16 @@ reported as ProviderUsage.error and never leak exceptions (or secrets) outward.
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import math
 import urllib.error
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set
 
+from ..account_scope import account_scope, capture_account_scope
 from ..accounts import API_KEY_PROVIDERS, ApiAccount
 from ..i18n import t
 from ..models import ProviderUsage, Window  # noqa: F401  (re-export)
@@ -101,6 +104,27 @@ def _retry_after_seconds(exc: urllib.error.HTTPError, now: datetime) -> Optional
 MAX_FETCH_WORKERS = 3
 
 
+def local_account_scope(pid: str) -> Optional[str]:
+    """Identify the current login using local metadata without invoking Keychain."""
+    if pid == "codex":
+        try:
+            snapshot = codex._read_auth_snapshot(codex._codex_home())
+        except RecursionError:
+            return None
+        return account_scope(pid, snapshot.resolved_account_id)
+    if pid != "claude":
+        return None
+    try:
+        data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    oauth = data.get("oauthAccount") if isinstance(data, dict) else None
+    if not isinstance(oauth, dict):
+        return None
+    org = oauth.get("organizationUuid")
+    return account_scope(pid, oauth.get("accountUuid"), org if isinstance(org, str) else "")
+
+
 def _fetch_usage(pid: str, provider: Provider, moment: datetime) -> ProviderUsage:
     """provider.fetch() を 1 回だけ呼び、失敗も ProviderUsage に変換する。
 
@@ -108,17 +132,24 @@ def _fetch_usage(pid: str, provider: Provider, moment: datetime) -> ProviderUsag
     fetch_all 側の結果リストなどは共有しない (結果の並べ替えは呼び出し元の
     スレッドで行う)。例外をここで握るので、1 件の失敗が他の取得を止めない。
     """
-    try:
-        return provider.fetch(moment)
-    except urllib.error.HTTPError as exc:
-        usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
-                              error_kind=_classify(exc).value)
-        if exc.code == 429:
-            usage.retry_after = _retry_after_seconds(exc, moment)
-        return usage
-    except Exception as exc:  # noqa: BLE001 - 常に usage に変換する
-        return ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
-                             error_kind=_classify(exc).value)
+    # Claude's credential reader has a token and plan, while the stable ID is
+    # in its local metadata. Snapshot that before the provider runs.
+    claude_scope = local_account_scope(pid) if pid == "claude" else None
+    with capture_account_scope() as scopes:
+        try:
+            usage = provider.fetch(moment)
+        except urllib.error.HTTPError as exc:
+            usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
+                                  error_kind=_classify(exc).value)
+            if exc.code == 429:
+                usage.retry_after = _retry_after_seconds(exc, moment)
+        except Exception as exc:  # noqa: BLE001 - 常に usage に変換する
+            usage = ProviderUsage(pid, provider.name, [], _short_reason(exc), moment,
+                                  error_kind=_classify(exc).value)
+    scope = usage.account_scope or scopes.get(pid) or claude_scope
+    if scope is None and pid == "codex" and usage.error:
+        scope = local_account_scope(pid)
+    return replace(usage, account_scope=scope) if scope is not None else usage
 
 
 def fetch_all(now: Optional[datetime] = None,

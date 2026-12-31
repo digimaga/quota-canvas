@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .. import keychain
+from ..account_scope import note_account_scope
 from ..i18n import t
 from ..models import ProviderUsage, Window
 from . import _free_limit
@@ -177,6 +178,8 @@ def parse_opencode(data: Dict[str, Any], now: Optional[datetime] = None) -> Tupl
 
 def fetch(now: datetime, *, account: Optional[str] = None) -> ProviderUsage:
     key = read_account_key(account) if account else read_opencode_api_key()
+    if not account:
+        note_account_scope("opencode", key)
     data = http_get_json(OPENCODE_USAGE_URL, {
         "Authorization": "Bearer " + key,
         "User-Agent": USER_AGENT,

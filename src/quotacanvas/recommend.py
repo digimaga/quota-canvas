@@ -159,7 +159,8 @@ def recommend(usages: Sequence[ProviderUsage], history, now: datetime,
 
     candidates: List[Dict[str, Any]] = []
     for usage in usages:
-        if usage.error or account_identity(usage.provider):
+        if (usage.error or account_identity(usage.provider) or usage.missing_windows
+                or any(reset > now for reset in usage.exhausted_window_resets.values())):
             continue
         if exclude and usage.provider in exclude:
             continue  # 監視のみ: 残量は見せるが「使う先」には出さない

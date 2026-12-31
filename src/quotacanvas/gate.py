@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
 from .accounts import account_identity
 from .atomic import atomic_write, private_mode
-from .models import ROUTING_ONLY_WINDOWS, monthly_base_map
+from .models import CLAUDE_BASE_WINDOW_KEYS, ROUTING_ONLY_WINDOWS, monthly_base_map
 from .platform_support.paths import data_dir
 from .i18n import t
 
@@ -1095,6 +1095,52 @@ def burn_providers(routing_cfg: "Routing", burn: Optional[Any],
     return out
 
 
+def _incomplete_fetches(status: Optional[dict]) -> Dict[str, dict]:
+    fetches = status.get("provider_fetches") if isinstance(status, dict) else None
+    if not isinstance(fetches, dict):
+        return {}
+    return {provider: info for provider, info in fetches.items()
+            if isinstance(provider, str) and provider.partition("@")[0] == "claude"
+            and isinstance(info, dict)
+            and (info.get("missing_windows") or info.get("exhausted_window_resets"))}
+
+
+def _incomplete_worker(name: str, providers: Set[str], matched: List[dict], mine: List[dict],
+                       fetches: Dict[str, dict], now: datetime) -> Optional[WorkerResult]:
+    """利用率が欠けた共通枠は、他の窓や burn から利用可と判断しない。"""
+    if not fetches:
+        return None
+    relevant = providers | {w["provider"] for w in matched}
+    held = []
+    missing = set()
+    for provider in sorted(relevant & fetches.keys()):
+        info = fetches[provider]
+        keys = info.get("missing_windows")
+        if isinstance(keys, list) and any(key in keys for key in CLAUDE_BASE_WINDOW_KEYS):
+            missing.add(provider)
+        old = info.get("exhausted_window_resets")
+        if isinstance(old, dict):
+            for key in sorted(CLAUDE_BASE_WINDOW_KEYS):
+                reset = parse_dt(old.get(key))
+                if reset is not None and reset > now:
+                    held.append((reset, f"{provider}:{key}"))
+    ids = [w["id"] for w in matched]
+    if held:
+        reset, wid = max(held)
+        return WorkerResult(name, "stop", "exhausted", windows=[*ids, wid], window=wid,
+                            remaining=0, status="exhausted", resets_at=reset.isoformat(),
+                            provider=_one_provider(providers))
+    if not missing:
+        return None
+    exhausted = next((w for w in matched if norm_status(w.get("status")) == "exhausted"), None)
+    entry = exhausted or next((w for w in matched + mine if w["provider"] in missing), {})
+    return WorkerResult(name, "stop" if exhausted else "unknown",
+                        "exhausted" if exhausted else "missing", windows=ids,
+                        window=entry.get("id"), remaining=norm_remaining(entry.get("remaining")),
+                        resets_at=entry.get("resets_at") if isinstance(entry.get("resets_at"), str) else None,
+                        provider=_one_provider(providers))
+
+
 def default_workers(status: Optional[dict]) -> Dict[str, List[str]]:
     """[routing.workers] 未指定の既定: 取得できている provider ごとに、その
     provider 名で「その provider の独立窓 (part_of なし) すべて」。
@@ -1110,6 +1156,9 @@ def default_workers(status: Optional[dict]) -> Dict[str, List[str]]:
             present.append(p)
     for p in error_providers(status):
         if p in KNOWN_PROVIDERS and p not in present:
+            present.append(p)
+    for p in _incomplete_fetches(status):
+        if p not in present and safe_worker_name(p):
             present.append(p)
     ordered = [p for p in KNOWN_PROVIDERS if p in present] \
         + [p for p in present if p not in KNOWN_PROVIDERS]
@@ -1293,6 +1342,7 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
         except (TypeError, ValueError, OverflowError):
             invalid.append(w)
     errors = error_providers(status)
+    incomplete_fetches = _incomplete_fetches(status)
     floor = float(getattr(routing_cfg, "floor_percent", DEFAULT_FLOOR_PERCENT))
     floor_hours = float(getattr(routing_cfg, "floor_hours", DEFAULT_FLOOR_HOURS))
     stale_min = int(getattr(routing_cfg, "stale_minutes", DEFAULT_STALE_MINUTES))
@@ -1424,6 +1474,10 @@ def evaluate(status: Optional[dict], routing_cfg: "Routing",
         if not file_only and providers & errors:
             workers.append(WorkerResult(name=name, verdict="unknown", reason="error",
                                         provider=_one_provider(providers)))
+            continue
+        incomplete = _incomplete_worker(name, providers, matched, mine, incomplete_fetches, now)
+        if incomplete is not None:
+            workers.append(incomplete)
             continue
         # 名指しの窓が無いときは missing。ただし同じ provider の API の窓が取れていて、
         # その provider の独立窓がすべて指定に入っている (プラン変更で 5h 窓が

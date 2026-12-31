@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
+from ..account_scope import account_scope, capture_account_scope, note_account_scope
 from ..platform_support import process
 from ..platform_support.process import kill_group as _kill_process_group
 from ..i18n import t
@@ -123,6 +124,9 @@ def read_codex_credentials() -> Tuple[str, Optional[str]]:
     account_id = tokens.get("account_id")
     if not isinstance(token, str) or (account_id is not None and not isinstance(account_id, str)):
         raise CredentialError(t("providers.malformed"))
+    id_token = tokens.get("id_token")
+    note_account_scope("codex", account_id or _jwt_account_id(
+        id_token if isinstance(id_token, str) else None) or _jwt_account_id(token))
     return token, account_id
 
 
@@ -557,9 +561,13 @@ def _app_server_fallback(now: datetime, *, refresh_token: bool,
     if _refresh_mode != "cli":
         return None
     if usage is not None:
-        return _weekly_reset_guard.check(usage, expected_account_id)
+        note_account_scope("codex", expected_account_id)
+        return _weekly_reset_guard.check(usage, account_scope("codex", expected_account_id))
     if advanced and token is not None:
-        return _fetch_oauth(now, token, fresh_account_id)
+        resolved_id = after.resolved_account_id
+        note_account_scope("codex", resolved_id)
+        return _fetch_oauth(now, token, fresh_account_id,
+                            weekly_scope=account_scope("codex", resolved_id))
     return None
 
 
@@ -867,7 +875,8 @@ def _oauth_url(endpoint: str) -> str:
     return f"https://{parts.netloc.lower()}{path}/wham/{endpoint}"
 
 
-def _fetch_oauth(now: datetime, token: str, account_id: Optional[str]) -> ProviderUsage:
+def _fetch_oauth(now: datetime, token: str, account_id: Optional[str], *,
+                 weekly_scope: Optional[str] = None) -> ProviderUsage:
     data = http_get_json(_oauth_url("usage"), _headers(token, account_id))
     main_untimed: List[Balance] = []
     extra_untimed: List[Balance] = []
@@ -890,16 +899,21 @@ def _fetch_oauth(now: datetime, token: str, account_id: Optional[str]) -> Provid
     usage = ProviderUsage("codex", _usage_name(data.get("plan_type")), windows, fetched_at=now,
                           error=error,
                           balances=balances + extra_untimed + main_untimed)
-    checked = _weekly_reset_guard.check(usage, account_id or _jwt_account_id(token))
+    checked = _weekly_reset_guard.check(
+        usage, weekly_scope or account_scope("codex", account_id or _jwt_account_id(token)),
+    )
     # リセット権は付随情報。失敗しても利用量には影響しない。
     if checked is usage:
-        usage.reset_credits = fetch_reset_credits(now, token, account_id)
+        # A credential reread for credits must leave the usage fingerprint intact.
+        with capture_account_scope():
+            usage.reset_credits = fetch_reset_credits(now, token, account_id)
     return checked
 
 
 def fetch(now: datetime) -> ProviderUsage:
     try:
-        token, account_id = _read_credentials_for_fetch()
+        with capture_account_scope(propagate=True) as scopes:
+            token, account_id = _read_credentials_for_fetch()
     except _MissingCredentials:
         usage = _app_server_fallback(now, refresh_token=False)
         if usage is not None:
@@ -911,7 +925,7 @@ def fetch(now: datetime) -> ProviderUsage:
         expected_account_id = (snapshot.resolved_account_id if snapshot.access_token == token
                                else _jwt_account_id(token))
     try:
-        return _fetch_oauth(now, token, account_id)
+        return _fetch_oauth(now, token, account_id, weekly_scope=scopes.get("codex"))
     except urllib.error.HTTPError as exc:
         if exc.code not in (401, 403):
             raise

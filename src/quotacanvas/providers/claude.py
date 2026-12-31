@@ -956,24 +956,32 @@ def _scoped_weekly_windows(limits: Any) -> List[Window]:
 def parse_claude(data: Dict[str, Any], now: Optional[datetime] = None,
                  subscription_type: Optional[str] = None) -> Tuple[str, List[Window]]:
     """(name, windows) from the Anthropic OAuth usage response."""
+    name, windows, _ = _parse_claude_usage(data, subscription_type, strict=True)
+    return name, windows
+
+
+def _parse_claude_usage(data: Dict[str, Any], subscription_type: Optional[str],
+                        *, strict: bool = False
+                        ) -> Tuple[str, List[Window], Dict[str, Optional[datetime]]]:
     windows: List[Window] = []
-    for entry, key, label, length in (
-        (data.get("five_hour"), "5h", t("providers.window.five_hours"), timedelta(hours=5)),
-        (data.get("seven_day"), "weekly", t("providers.window.weekly"), _WEEK),
+    missing: Dict[str, Optional[datetime]] = {}
+    weekly_field = "seven_day" if "seven_day" in data else _WEEKLY_FALLBACK
+    for field, key, label, length in (
+        ("five_hour", "5h", t("providers.window.five_hours"), timedelta(hours=5)),
+        (weekly_field, "weekly", t("providers.window.weekly"), _WEEK),
     ):
-        if not isinstance(entry, dict) or entry.get("utilization") is None:
+        if field not in data:
             continue
-        windows.append(Window(
-            "claude", key, label, finite_number(entry["utilization"]),
-            _parse_iso(entry.get("resets_at")), length,
-        ))
-    if "seven_day" not in data:
-        entry = data.get(_WEEKLY_FALLBACK)
-        used = (_optional_nonnegative_number(entry.get("utilization"))
-                if isinstance(entry, dict) else None)
-        if used is not None:
-            windows.append(Window("claude", "weekly", t("providers.window.weekly"), used,
-                                  _optional_date(entry.get("resets_at")), _WEEK))
+        entry = data[field] if isinstance(data[field], dict) else {}
+        raw = entry.get("utilization")
+        # 公開の解析関数では不正な数値を従来どおり拒否する。取得時は他の実測枠を残す。
+        used = (finite_number(raw) if strict and field != _WEEKLY_FALLBACK and raw is not None
+                else _optional_nonnegative_number(raw))
+        reset = _optional_date(entry.get("resets_at"))
+        if used is None or used > 100:
+            missing[key] = reset
+        else:
+            windows.append(Window("claude", key, label, used, reset, length))
     scoped = _scoped_weekly_windows(data.get("limits"))
     windows.extend(scoped)
     scoped_keys = {window.key for window in scoped}
@@ -989,7 +997,7 @@ def parse_claude(data: Dict[str, Any], now: Optional[datetime] = None,
                 windows.append(window)
                 break
     suffix = str(subscription_type or "").strip().capitalize()
-    return ("Claude " + suffix).strip(), windows
+    return ("Claude " + suffix).strip(), windows, missing
 
 
 def _parse_reset_credits(entry: Any, now: datetime) -> List[ResetCredit]:
@@ -1075,16 +1083,18 @@ def _get_usage(token: str, subscription: Optional[str], now: datetime) -> Provid
         "anthropic-beta": "oauth-2025-04-20",
         "User-Agent": USER_AGENT,
     })
-    name, windows = parse_claude(data, now, subscription)
+    name, windows, missing = _parse_claude_usage(data, subscription)
     observed_at = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
     balances = [_extra_usage_balance(data.get("extra_usage")),
                 _cloud_credits_balance(data.get("iguana_necktie"), observed_at)]
     balances = [balance for balance in balances if balance is not None]
     return ProviderUsage(
-        "claude", name, windows, error=None if windows or balances else "Claude: no quota data",
+        "claude", name, windows,
+        error=None if windows or balances or missing else "Claude: no quota data",
         fetched_at=now,
         reset_credits=_parse_reset_credits(data.get("cedar_ember"), observed_at),
         balances=balances,
+        missing_windows=missing,
     )
 
 

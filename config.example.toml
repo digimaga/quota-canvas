@@ -246,6 +246,7 @@ enabled = true
 #   "cli" = `grok models`（モデルを呼ばないので枠を消費しない）を 1 回実行して
 #           Grok CLI 自身に更新させる（バックグラウンドで実行。30 分に 1 回まで。既定）
 #   "off" = 自動更新しない。期限切れは従来どおりのエラー、401 は HTTP エラーのまま
+# 明示した場合のみ、請求 API の応答を読めないとき Grok CLI 2 以降の usage --json も使う。
 # token_refresh = "cli"
 # color = "#E5E7EB"
 

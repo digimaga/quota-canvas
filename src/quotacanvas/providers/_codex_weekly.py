@@ -52,7 +52,7 @@ class WeeklyResetGuard:
         with self._lock:
             early_drop = _early_drop(self._trusted, reading, at)
             if self._latest_at is not None and at < self._latest_at:
-                return not early_drop  # Leave newer evidence intact.
+                return not early_drop
             self._latest_at = at
             pending_at = self._pending_at
             if early_drop:
@@ -61,7 +61,6 @@ class WeeklyResetGuard:
                     return False
                 if at == pending_at:
                     return False
-            # A different account or plan starts a new baseline.
             self._trusted = reading
             self._pending_at = None
             return True
