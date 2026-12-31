@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import calendar
 import http.client
 import json
 import math
@@ -144,20 +145,23 @@ def _window_identity(seconds: int) -> Tuple[str, str, timedelta]:
     return key, t("providers.window.hours", n="%g" % hours), timedelta(seconds=seconds)
 
 
+def as_utc(dt: datetime) -> datetime:
+    """naive datetime は UTC とみなし、aware datetime は UTC にそろえる。"""
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def month_length(reset: datetime, now: Optional[datetime] = None) -> timedelta:
     """月間窓の長さ。リセット時刻から暦の 1 か月前を開始とみなす。
 
     月末リセットのときは前月末を開始にするが、その開始が now 以降になる場合
     (28 日基準の 2 月末リセット序盤など) は、開始が未来や経過 0 にならない
     よう reset.day に合わせた日付を使う。naive datetime は UTC とみなす。"""
-    reset = (reset.replace(tzinfo=timezone.utc) if reset.tzinfo is None
-             else reset.astimezone(timezone.utc))
+    reset = as_utc(reset)
     if now is not None:
-        now = (now.replace(tzinfo=timezone.utc) if now.tzinfo is None
-               else now.astimezone(timezone.utc))
+        now = as_utc(now)
     last = reset.replace(day=1) - timedelta(days=1)
     start = last.replace(day=min(reset.day, last.day))
-    month_end = (reset + timedelta(days=1)).day == 1
+    month_end = reset.day == calendar.monthrange(reset.year, reset.month)[1]
     if month_end and (now is None or last < now):
         start = last
     return reset - start

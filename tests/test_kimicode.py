@@ -2,7 +2,7 @@
 
 import json
 import tomllib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from urllib.error import HTTPError
 
@@ -36,6 +36,26 @@ def test_modern_shared_monthly_and_code_breakdown():
     assert by_key["monthly"].resets_at == NOW.replace(year=2027, month=1)
     assert by_key["monthly_code"].used_percent == 50
     assert by_key["monthly_code"].part_of == "monthly"
+
+
+def test_monthly_length_follows_calendar_month_and_keeps_key():
+    response = {"usages": {
+        "limit_month_total": {"used_ratio": 0.5,
+                              "reset_time": "2027-01-01T00:00:00Z"},
+        "limit_month_code": {"used_ratio": 0.25},
+    }}
+    by_key = {w.key: w for w in kimicode.parse_usage(
+        response, datetime(2026, 12, 15, tzinfo=timezone.utc))}
+    assert set(by_key) == {"monthly", "monthly_code"}
+    assert by_key["monthly"].length == timedelta(days=31)
+    assert by_key["monthly_code"].length == timedelta(days=31)
+
+    response["usages"]["limit_month_total"]["reset_time"] = "2027-02-28T08:00:00Z"
+    by_key = {w.key: w for w in kimicode.parse_usage(
+        response, datetime(2027, 2, 1, tzinfo=timezone.utc))}
+    assert by_key["monthly"].key == "monthly"
+    assert by_key["monthly"].length == timedelta(days=28)
+    assert by_key["monthly_code"].length == timedelta(days=28)
 
 
 def test_modern_weekly_only_when_returned_and_valid():

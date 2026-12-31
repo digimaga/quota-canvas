@@ -33,7 +33,7 @@ import os
 import threading
 import urllib.error
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -44,7 +44,7 @@ from ..models import Balance, ProviderUsage, Window
 from ._base import (
     TIMEOUT, USER_AGENT, CredentialError, Detection, Provider,
     _from_epoch, _from_epoch_millis, _parse_iso, _window_identity,
-    finite_number, http_get_json,
+    as_utc, finite_number, http_get_json, month_length,
     read_account_key,
 )
 
@@ -213,6 +213,8 @@ def parse_commandcode(
     窓が 1 つも無いときだけ ValueError。"""
     if not isinstance(credits_data, dict):
         raise ValueError("invalid response")
+    if now is not None:
+        now = as_utc(now)
     credits = credits_data.get("credits")
     if credits is not None and not isinstance(credits, dict):
         raise ValueError("invalid credits")
@@ -245,9 +247,18 @@ def parse_commandcode(
         if pool > 0:
             value = min(100.0, max(0.0, (pool - remaining) / pool * 100.0))
             key, label, length = _window_identity(_MONTH)
+            resets_at = _parse_iso(sub.get("currentPeriodEnd"))
+            if resets_at is not None:
+                period_start = _parse_iso(sub.get("currentPeriodStart"))
+                period = (resets_at - period_start
+                          if period_start is not None else None)
+                if period is not None and (timedelta(days=28) <= period
+                                           <= timedelta(days=32)):
+                    length = period
+                else:
+                    length = month_length(resets_at, now)
             windows.append(Window(
-                "commandcode", key, label, value,
-                _parse_iso(sub.get("currentPeriodEnd")), length))
+                "commandcode", key, label, value, resets_at, length))
     if not windows:
         raise ValueError("no usage windows")
 
@@ -346,6 +357,7 @@ def _fallback_subscription(
     持っていないし、過去の reset 時刻を未来のリセットとして見せない)。
     請求期間の始まりが未来のとき (時計ずれ・壊れた値) も使わない。
     """
+    now = as_utc(now)
     with _subscription_lock:
         cached = _last_subscriptions.get(account)
     if not cached:

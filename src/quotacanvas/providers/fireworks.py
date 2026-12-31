@@ -18,7 +18,7 @@ from typing import Any, List, Optional
 from ..i18n import t
 from ..models import ProviderUsage, Window
 from ._base import (
-    USER_AGENT, Detection, Provider, _parse_iso, detect_api_key,
+    USER_AGENT, Detection, Provider, _parse_iso, as_utc, detect_api_key,
     finite_number, http_get_json, locate_api_key, read_account_key,
 )
 
@@ -118,6 +118,8 @@ def parse_plan_usage(data: Any, now: Optional[datetime] = None) -> List[Window]:
     end = _time(monthly.get("endTime"), "monthly end", required=True)
     if end <= start:
         raise ValueError("invalid Fireworks monthly period")
+    if now is not None:
+        now = as_utc(now)
     if now is not None and end <= now:
         raise ValueError("Fireworks returned an expired monthly allowance")
 

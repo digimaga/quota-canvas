@@ -64,6 +64,25 @@ def test_parse_opencode_windows():
     assert month.label == "30日"
     assert month.used_percent == pytest.approx(29.0)
     assert month.resets_at == datetime(2026, 11, 13, 9, 14, 35, tzinfo=UTC)
+    assert month.length == timedelta(days=31)
+
+
+def test_parse_opencode_monthly_length_follows_calendar_month():
+    data = {"usage": {"monthly": {
+        "percent": 10, "resetsAt": "2027-02-28T08:00:00Z",
+    }}}
+    _, windows = opencode.parse_opencode(data, datetime(2027, 2, 1, tzinfo=UTC))
+    month, = windows
+    assert month.key == "30d" and month.label == "30日"
+    assert month.length == timedelta(days=28)
+
+
+def test_parse_opencode_monthly_without_reset_keeps_30_day_fallback():
+    data = {"usage": {"monthly": {"percent": 10, "resetsAt": None}}}
+    _, windows = opencode.parse_opencode(data, NOW)
+    month, = windows
+    assert month.key == "30d" and month.label == "30日"
+    assert month.resets_at is None
     assert month.length == timedelta(days=30)
 
 

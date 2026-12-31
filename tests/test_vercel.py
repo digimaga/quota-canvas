@@ -101,6 +101,8 @@ def test_monthly_and_five_hours_are_separate_windows():
      datetime(2027, 1, 29, 0), 31),
     (datetime(2027, 2, 28, 8),
      datetime(2027, 2, 1, 0, tzinfo=UTC), 28),
+    (datetime(9999, 12, 31, 8, tzinfo=UTC),
+     datetime(9999, 12, 15, tzinfo=UTC), 31),
 ])
 def test_month_length_follows_calendar_month(reset, now, days):
     assert _base.month_length(reset, now) == timedelta(days=days)
@@ -196,6 +198,17 @@ def test_standard_balance_is_ignored_by_fetch(monkeypatch):
 def test_expired_monthly_period_is_rejected():
     with pytest.raises(ValueError, match="expired monthly allowance"):
         vercel.parse_credits(BOTH, datetime(2027, 1, 1, tzinfo=UTC))
+
+
+def test_naive_now_is_treated_as_utc():
+    monthly = vercel.parse_credits(BOTH, datetime(2026, 12, 31, 12, 0))[0]
+    assert monthly.key == "30d"
+    assert monthly.length == timedelta(days=31)
+
+
+def test_naive_now_detects_expired_monthly_period():
+    with pytest.raises(ValueError, match="expired monthly allowance"):
+        vercel.parse_credits(BOTH, datetime(2027, 1, 1, 0, 0))
 
 
 @pytest.mark.parametrize("data", [

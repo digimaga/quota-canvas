@@ -27,7 +27,7 @@ from ..models import ProviderUsage, Window
 from . import _free_limit
 from ._base import (
     USER_AGENT, CredentialError, Detection, Provider,
-    _parse_iso, _window_identity, http_get_json,
+    _parse_iso, _window_identity, http_get_json, month_length,
     read_account_key,
 )
 
@@ -165,9 +165,11 @@ def parse_opencode(data: Dict[str, Any], now: Optional[datetime] = None) -> Tupl
             value = 100.0
         value = min(100.0, max(0.0, value))
         key, label, length = _window_identity(seconds)
+        resets_at = _parse_iso(item.get("resetsAt"))
+        if meter == "monthly" and resets_at is not None:
+            length = month_length(resets_at, now)
         windows.append(Window(
-            "opencode", key, label, value,
-            _parse_iso(item.get("resetsAt")), length,
+            "opencode", key, label, value, resets_at, length,
         ))
     if not windows:
         raise ValueError("no usage meters")

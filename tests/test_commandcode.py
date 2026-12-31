@@ -138,6 +138,44 @@ def test_monthly_remaining_above_plan_total_extends_pool():
     assert {w.key: w for w in windows}["30d"].used_percent == 0.0
 
 
+def test_monthly_period_length_uses_measured_duration():
+    sub = {"success": True, "data": {
+        "status": "active", "planId": "individual-goat",
+        "currentPeriodStart": "2026-11-16T04:45:43.000Z",
+        "currentPeriodEnd": "2026-12-17T04:45:43.000Z",
+    }}
+    _, windows, _ = commandcode.parse_commandcode(CREDITS, sub, NOW)
+    month = {w.key: w for w in windows}["30d"]
+    assert month.key == "30d"
+    assert month.length == timedelta(days=31)
+
+
+def test_monthly_period_without_start_falls_back_to_calendar_month():
+    sub = {"success": True, "data": {
+        "status": "active", "planId": "individual-goat",
+        "currentPeriodEnd": "2027-01-01T00:00:00Z",
+    }}
+    now = datetime(2026, 12, 15, tzinfo=UTC)
+    _, windows, _ = commandcode.parse_commandcode(CREDITS, sub, now)
+    month = {w.key: w for w in windows}["30d"]
+    assert month.key == "30d"
+    assert month.length == timedelta(days=31)
+
+
+def test_naive_now_is_accepted_by_parser_and_fallback():
+    naive_now = datetime(2026, 11, 17, 12, 0, 0)
+    _, windows, _ = commandcode.parse_commandcode(CREDITS, SUBSCRIPTION, naive_now)
+    month = {w.key: w for w in windows}["30d"]
+    assert month.resets_at == datetime(2026, 12, 17, 4, 45, 43, tzinfo=UTC)
+
+    commandcode._remember_subscription(SUBSCRIPTION, "dummy-key", None, None)
+    fallback = commandcode._fallback_subscription(naive_now, "dummy-key", None, None)
+    assert fallback is not None
+    expired = commandcode._fallback_subscription(
+        datetime(2026, 12, 18, 0, 0), "dummy-key", None, None)
+    assert expired is None
+
+
 def test_plan_prefix_matching_prefers_longest():
     assert commandcode._plan_prefix("individual-pro-v1") == "individual-pro-v1"
     assert commandcode._plan_prefix("individual_pro") == "individual-pro"

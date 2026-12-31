@@ -8,7 +8,7 @@ from ..i18n import t
 from ..models import ProviderUsage, Window
 from ._base import (
     USER_AGENT, Detection, Provider, _parse_iso, detect_api_key, finite_number,
-    http_get_json, locate_api_key,
+    http_get_json, locate_api_key, month_length,
 )
 
 ID = "kimicode"
@@ -86,7 +86,7 @@ def _legacy_details(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return details
 
 
-def parse_usage(response: Any) -> List[Window]:
+def parse_usage(response: Any, now: Optional[datetime] = None) -> List[Window]:
     data = _object(response)
     usages = _object(data.get("usages"))
     legacy = _legacy_details(data)
@@ -100,13 +100,18 @@ def parse_usage(response: Any) -> List[Window]:
         if ratio is None:
             continue
         reset = _parse_iso(entry.get("reset_time", entry.get("resetTime")))
-        window = Window(ID, key, t(f"providers.window.{label}"), ratio * 100, reset, length)
+        window_length = (
+            month_length(reset, now)
+            if key == "monthly" and reset is not None else length
+        )
+        window = Window(ID, key, t(f"providers.window.{label}"), ratio * 100,
+                        reset, window_length)
         windows.append(window)
         if key == "monthly":
             code = _ratio(_object(usages.get("limit_month_code")))
             if code is not None and code <= ratio:
-                windows.append(Window(ID, "monthly_code", NAME, code * 100, reset, length,
-                                      part_of=key))
+                windows.append(Window(ID, "monthly_code", NAME, code * 100,
+                                      reset, window_length, part_of=key))
     if not windows:
         raise ValueError("no valid Kimi Code quota windows")
     return windows
@@ -124,7 +129,7 @@ def fetch(now: datetime, *, region: Optional[str] = None) -> ProviderUsage:
     note_account_scope(ID, key, region)
     data = http_get_json(url, {"Authorization": "Bearer " + key,
                                "Accept": "application/json", "User-Agent": USER_AGENT})
-    return ProviderUsage(ID, NAME, parse_usage(data), None, now)
+    return ProviderUsage(ID, NAME, parse_usage(data, now), None, now)
 
 
 PROVIDER = Provider(ID, NAME, True, detect, fetch, recommendable=False)

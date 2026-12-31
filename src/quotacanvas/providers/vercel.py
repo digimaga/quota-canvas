@@ -18,7 +18,7 @@ from typing import Any, List, Optional
 from ..i18n import t
 from ..models import ProviderUsage, Window
 from ._base import (
-    USER_AGENT, Detection, Provider, _parse_iso, detect_api_key,
+    USER_AGENT, Detection, Provider, _parse_iso, as_utc, detect_api_key,
     finite_number, http_get_json, locate_api_key, month_length,
     read_account_key,
 )
@@ -72,6 +72,8 @@ def parse_credits(data: Any, now: Optional[datetime] = None) -> List[Window]:
         raise ValueError("invalid Vercel granted")
     monthly_used = min(100.0, max(0.0, (granted - remaining) / granted * 100.0))
     monthly_reset = _optional_time(token_pass.get("resets_at"), "resets_at")
+    if now is not None:
+        now = as_utc(now)
     if now is not None and monthly_reset is not None and monthly_reset <= now:
         raise ValueError("Vercel returned an expired monthly allowance")
     monthly_length = (

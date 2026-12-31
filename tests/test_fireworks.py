@@ -94,6 +94,16 @@ def test_expired_monthly_period_is_rejected():
         fireworks.parse_plan_usage(PLAN, datetime(2027, 1, 1, tzinfo=UTC))
 
 
+def test_naive_now_is_treated_as_utc():
+    windows = fireworks.parse_plan_usage(PLAN, datetime(2026, 12, 31, 12, 0))
+    assert [w.key for w in windows] == ["30d", "5h"]
+
+
+def test_naive_now_detects_expired_monthly_period():
+    with pytest.raises(ValueError, match="expired monthly allowance"):
+        fireworks.parse_plan_usage(PLAN, datetime(2027, 1, 1, 0, 0))
+
+
 def test_exactly_28_day_monthly_period_uses_measured_length():
     data = _plan()
     data["monthly"].update({
