@@ -1377,7 +1377,7 @@ def format_toml(cfg: Config) -> str:
         '# second_bar = small パネルの下に 2 本目のバー（5 時間・日次などの短い窓）を出すか。'
         'true | false。省略で自動（OpenCode Go・OpenDesign Go・Gemini・Devin だけ出す）。large では無視',
         '# second_window = 2 本目のバーに出す窓 ID（同じサービスの窓。省略で自動）',
-        '# 上限: 列は最大 5 つ（全部 small なら最大 10 枚）。',
+        '# 上限: 列は最大 6 つ（全部 small なら最大 12 枚）。',
     ]
     if cfg.layout.panels:
         for p in cfg.layout.panels:

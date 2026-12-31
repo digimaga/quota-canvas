@@ -1,7 +1,7 @@
 """列の組み立て (render.group_columns) と auto_layout / 描画のテスト。
 
 新しい仕様: small 2 段の列は右端に限らずどの位置にも置ける
-(5 列すべて 2 段なら最大 10 枚)。main = "" の small は空き枠として
+(6 列すべて 2 段なら最大 12 枚)。main = "" の small は空き枠として
 位置を保ち、解決できない large 列と両段空の small 列だけが消える。
 """
 
@@ -212,21 +212,21 @@ def test_render_fully_empty_small_column_disappears(monkeypatch):
     assert [(b[0], b[2]) for b in boxes] == [(MARGIN, CANVAS_W - MARGIN)]
 
 
-def test_render_five_columns_is_allowed(monkeypatch):
-    # 手動配置は 5 列まで描ける
-    boxes = _spy_draw(monkeypatch, "_draw_large_column")
-    cards = _cards(5)
-    layout = [_spec("p%d:weekly" % i) for i in range(5)]
-    img = render(cards, NOW.astimezone(), layout=layout)
-    assert img.size == (1920, 462)
-    assert len(boxes) == 5
-
-
-def test_render_more_than_five_columns_is_capped(monkeypatch):
-    # 直接 render を呼んで 6 列以上を渡しても列は最大 5 に抑えられる
+def test_render_six_columns_is_allowed(monkeypatch):
+    # 手動配置は 6 列まで描ける
     boxes = _spy_draw(monkeypatch, "_draw_large_column")
     cards = _cards(6)
     layout = [_spec("p%d:weekly" % i) for i in range(6)]
     img = render(cards, NOW.astimezone(), layout=layout)
     assert img.size == (1920, 462)
-    assert len(boxes) == 5
+    assert len(boxes) == 6
+
+
+def test_render_more_than_six_columns_is_capped(monkeypatch):
+    # 直接 render を呼んで 7 列以上を渡しても列は最大 6 に抑えられる
+    boxes = _spy_draw(monkeypatch, "_draw_large_column")
+    cards = _cards(7)
+    layout = [_spec("p%d:weekly" % i) for i in range(7)]
+    img = render(cards, NOW.astimezone(), layout=layout)
+    assert img.size == (1920, 462)
+    assert len(boxes) == 6
