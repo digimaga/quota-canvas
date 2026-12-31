@@ -250,7 +250,7 @@ def _serve(handler):
 @pytest.mark.parametrize("method", ["get", "post"])
 def test_http_json_rejects_oversized_body(monkeypatch, method):
     response = _FakeResponse(b"x" * (_base.READ_LIMIT + 1))
-    monkeypatch.setattr(_base._OPENER, "open", lambda request, timeout: response)
+    monkeypatch.setattr(_base._opener(), "open", lambda request, timeout: response)
     call = _base.http_get_json if method == "get" else \
         (lambda url, headers, timeout=_base.TIMEOUT:
          _base.http_post_json(url, headers, {}, timeout))
@@ -271,7 +271,7 @@ def test_read_bounded_times_out_on_endless_trickle(monkeypatch):
 
 def test_http_get_json_reads_body_normally(monkeypatch):
     response = _FakeResponse(b'{"ok": true}')
-    monkeypatch.setattr(_base._OPENER, "open", lambda request, timeout: response)
+    monkeypatch.setattr(_base._opener(), "open", lambda request, timeout: response)
     assert _base.http_get_json("https://example.invalid/x", {}) == {"ok": True}
 
 
@@ -305,7 +305,7 @@ def test_fetch_all_turns_bounded_read_failure_into_error(monkeypatch):
     """http_get_json の打ち切りは fetch_all で ProviderUsage.error になる。"""
     monkeypatch.setattr(_base, "READ_LIMIT", 1)
     response = _FakeResponse(b"{}")
-    monkeypatch.setattr(_base._OPENER, "open", lambda request, timeout: response)
+    monkeypatch.setattr(_base._opener(), "open", lambda request, timeout: response)
     monkeypatch.setattr(openrouter, "locate_api_key",
                         lambda provider, variable: ("dummy", "test"))
     usage = providers.fetch_all(NOW, enabled={"openrouter"})[0]

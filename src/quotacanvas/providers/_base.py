@@ -13,6 +13,7 @@ import os
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -226,11 +227,21 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().http_error_308(req, self._discard_fp(req, fp), code, msg, headers)
 
 
-_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler())
+_OPENER: Optional[urllib.request.OpenerDirector] = None
+_OPENER_LOCK = threading.Lock()
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    global _OPENER
+    if _OPENER is None:
+        with _OPENER_LOCK:
+            if _OPENER is None:
+                _OPENER = urllib.request.build_opener(_SameOriginRedirectHandler())
+    return _OPENER
 
 
 def _open(request: urllib.request.Request, timeout: float) -> Any:
-    return _OPENER.open(request, timeout=timeout)
+    return _opener().open(request, timeout=timeout)
 
 
 # ------------------------------------------------------------ HTTP retry

@@ -512,7 +512,7 @@ class _FakeResponse:
 
 
 def test_http_get_text_uses_guarded_opener_with_read_limit(monkeypatch):
-    """/metrics の取得も _base._OPENER (同一 origin リダイレクトしか許さない
+    """/metrics の取得も _base._opener() (同一 origin リダイレクトしか許さない
     opener) を通り、本文は 1 MiB 上限で読む。"""
     from quotacanvas.providers import _base
     from quotacanvas.providers.local import MAX_METRICS_BYTES
@@ -523,7 +523,7 @@ def test_http_get_text_uses_guarded_opener_with_read_limit(monkeypatch):
         calls.append((request, timeout))
         return _FakeResponse(b"m 1\n")
 
-    monkeypatch.setattr(_base._OPENER, "open", open_request)
+    monkeypatch.setattr(_base._opener(), "open", open_request)
     text = providers.local._http_get_text(
         "http://localhost:8000/metrics",
         {"Authorization": "Bearer k", "x-api-key": "k"}, timeout=2.5)
@@ -545,7 +545,7 @@ def test_http_get_text_read_limit_is_one_mib(monkeypatch):
     def open_request(request, timeout):
         return response
 
-    monkeypatch.setattr(_base._OPENER, "open", open_request)
+    monkeypatch.setattr(_base._opener(), "open", open_request)
     providers.local._http_get_text("http://localhost:8000/metrics", {}, 3.0)
     # 上限 + 1 バイト読んで、超えていたら失敗にできるようにしている
     assert response.read_sizes == [MAX_METRICS_BYTES + 1]
@@ -560,7 +560,7 @@ def test_http_get_text_oversized_body_fails(monkeypatch):
     def open_request(request, timeout):
         return _FakeResponse(b"m 1\n" + b"x" * MAX_METRICS_BYTES)
 
-    monkeypatch.setattr(_base._OPENER, "open", open_request)
+    monkeypatch.setattr(_base._opener(), "open", open_request)
     with pytest.raises(MetricsError):
         providers.local._http_get_text("http://localhost:8000/metrics", {}, 3.0)
 
