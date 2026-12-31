@@ -15,6 +15,13 @@
   従来どおり HTTP エラー。
 - 未設定 (None): run 以外 (once / detect など)。CLI は起動せず "off" と同じ。
 
+billing API の応答を使えないときの代替 (_grok_usage.py):
+- 設定ファイルに token_refresh = "cli" と書いてあるときだけ、`grok usage --json`
+  (Grok CLI 2.x) を 1 回試す。省略 (既定の "cli") では `grok models` の更新だけを行う。
+- 対象: 本文を JSON として読めない・大きすぎる、形が違う、窓を 1 つも作れない、
+  HTTP 404 / 410 / 426。401 / 403 / 429 / 5xx / 通信エラーでは使わない。
+- 代替でも値を得られなければ、元の失敗 (例外・エラー表示) をそのまま返す。
+
 応答の使い方:
 - 使用率 (`creditUsagePercent`) や内訳 (`productUsage[].usagePercent`) が欠けた
   応答は、本当の 0% (proto3 が 0 の項目を省く) と区別する。内訳が使用量を報告
@@ -45,8 +52,9 @@ from ..platform_support import process
 from ..platform_support.process import kill_group as _kill_process_group
 from ..i18n import t
 from ..models import ProviderUsage, Window
+from . import _grok_usage
 from ._base import (
-    USER_AGENT, CredentialError, Detection, Provider,
+    USER_AGENT, CredentialError, Detection, Provider, ResponseTooLarge,
     _parse_iso, _utc_now, _window_identity, finite_number, http_get_json,
 )
 
@@ -62,11 +70,16 @@ CLI_RETRY_SOON_MAX = 3             # 5 分での再試行が続いてよい回�
 
 TOKEN_REFRESH_MODES = ("cli", "off")  # providers.grok.token_refresh の値
 
+_INCOMPATIBLE_STATUS = (404, 410, 426)
+_UNREADABLE_BODY = (json.JSONDecodeError, UnicodeDecodeError, ResponseTooLarge)
+_BAD_SHAPE = (ValueError, TypeError, AttributeError, OverflowError)
+
 # grok 実行ファイルのフォールバック候補 (which("grok") で見つからないとき)。
 # LaunchAgent は PATH が最小限なため ~ 配下も明示する。
 _GROK_FALLBACKS = process.GROK_PATHS
 
 _refresh_mode: Optional[str] = None        # None = 未設定 (run 以外は触らない)
+_usage_opted_in = False                    # token_refresh が設定ファイルに書かれているか
 _cooldown_until: Optional[float] = None    # 次に grok を起動してよい monotonic 時刻
 _last_not_found: Optional[float] = None    # 最後に「CLI が見つからない」警告を出した時刻
 _soon_retries = 0                          # 続けて 5 分再試行にした回数
@@ -123,27 +136,30 @@ def read_grok_credentials(now: Optional[datetime] = None) -> str:
 
 # ---------------------------------------------- refresh via Grok CLI
 
-def set_token_refresh(mode: str) -> None:
+def set_token_refresh(mode: str, *, explicit: bool = False) -> None:
     """トークン自動更新の設定を反映する ("cli" = CLI に更新させる / "off" = しない)。
 
     "off" への切り替えのとき、走っている grok 子プロセスがいれば kill して
-    更新スレッドの待ちを解く。
+    更新スレッドの待ちを解く。explicit は利用者が設定ファイルに値を書いたか。
+    `grok usage --json` は explicit な "cli" のときだけ使う。
     """
-    global _refresh_mode
+    global _refresh_mode, _usage_opted_in
     if mode not in TOKEN_REFRESH_MODES:
         raise ValueError("token_refresh は %s のいずれか" % (TOKEN_REFRESH_MODES,))
     _refresh_mode = mode
+    _usage_opted_in = explicit
     if mode == "off":
         _kill_running_child()
 
 
 def _kill_running_child() -> None:
-    """起動中 (または前回止められなかった) 子プロセス (grok models) がいれば killpg する。
+    """起動中 (または前回止められなかった) 子プロセス (grok models / usage) を killpg する。
 
     終了を確認できたときだけ _child を手放す。確認できないときは残して、
     atexit の次の呼び出しや、次回起動前の _stop_previous_child で再試行する。
     """
     global _child
+    _grok_usage.stop_child()
     proc = _child
     if proc is not None and proc.poll() is None and _kill_process_group(proc):
         _child = None
@@ -286,7 +302,10 @@ def _refresh_worker() -> None:
     if _refresh_mode != "cli":
         return
     try:
-        ok = _refresh_via_cli()
+        with _grok_usage.CLI_LOCK:
+            if not _grok_usage.stop_child():
+                return
+            ok = _refresh_via_cli()
     except Exception as exc:  # スレッドの外へ出さない。メッセージは型名だけ (秘密を含みうるため)
         log.warning("grok CLI によるトークン更新でエラー (%s)", type(exc).__name__)
         return
@@ -414,6 +433,21 @@ def parse_grok(data: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[st
 
 # ---------------------------------------------------------------- fetch
 
+def _usage_from_cli(token: str, now: datetime) -> Optional[ProviderUsage]:
+    """`grok usage --json` の値。使えなければ None (呼び出し側は元の失敗を返す)。"""
+    try:
+        window = _grok_usage.read_usage(
+            _grok_home(), token, _find_grok_cli,
+            lambda: _refresh_mode == "cli" and _usage_opted_in, _stop_previous_child)
+    except Exception as exc:  # 元の失敗を隠さない。型名だけ記録する (秘密を含みうるため)
+        log.warning("grok CLI からの利用枠の取得でエラー (%s)", type(exc).__name__)
+        return None
+    if window is None:
+        return None
+    log.info("billing API の応答を使えないため grok usage --json の値を使う")
+    return ProviderUsage("grok", "Grok", [window], None, now)
+
+
 def fetch(now: datetime) -> ProviderUsage:
     try:
         token, expires = _read_entry(now)
@@ -433,17 +467,31 @@ def fetch(now: datetime) -> ProviderUsage:
             "User-Agent": USER_AGENT,
         })
     except urllib.error.HTTPError as exc:
-        if exc.code not in (401, 403):
+        if exc.code in (401, 403) and _refresh_mode == "cli":
+            _spawn_refresh_thread()
+            raise CredentialError(t("providers.login_expired_refreshing")) from None
+        usage = (_usage_from_cli(token, now)
+                 if exc.code in _INCOMPATIBLE_STATUS else None)
+        if usage is None:
+            raise  # "off" と未設定 (run 以外) の 401 / 403 も従来どおり HTTP エラー
+        return usage
+    except _UNREADABLE_BODY:
+        usage = _usage_from_cli(token, now)
+        if usage is None:
             raise
-        if _refresh_mode != "cli":
-            raise  # "off" と未設定 (run 以外): 従来どおり HTTP エラー
-        _spawn_refresh_thread()
-        raise CredentialError(t("providers.login_expired_refreshing")) from None
-    name, windows = parse_grok(data, now)
+        return usage
+    try:
+        name, windows = parse_grok(data, now)
+    except _BAD_SHAPE:
+        usage = _usage_from_cli(token, now)
+        if usage is None:
+            raise
+        return usage
     if not windows:
         # 識別できる窓が 1 つも無い 200 応答: 成功 (窓 0 個) にせず取得失敗にする
         # (呼び出し側が前回の正常値を空で上書きしないように)。
-        return ProviderUsage("grok", name, [], t("providers.gemini.no_quota"), now)
+        return (_usage_from_cli(token, now)
+                or ProviderUsage("grok", name, [], t("providers.gemini.no_quota"), now))
     return ProviderUsage("grok", name, windows, None, now)
 
 

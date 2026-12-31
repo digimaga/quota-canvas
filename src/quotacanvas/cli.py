@@ -2587,6 +2587,22 @@ def _sigterm_system_exit(signum, frame) -> None:
     raise SystemExit(128 + signum)
 
 
+def cmd_claude_statusline() -> int:
+    """Claude Code のステータスラインの JSON を stdin で受け取り、利用枠だけを残す。
+
+    ステータスラインの表示を乱さないよう、stdout には何も出さない (結果は stderr)。
+    """
+    try:
+        raw = sys.stdin.buffer.read(1024 * 1024 + 1)
+        result = providers.claude.ingest_statusline(raw, datetime.now(timezone.utc))
+    except providers.CredentialError as exc:
+        result = str(exc)
+    except (ValueError, OSError, RecursionError) as exc:  # 入力の中身は出さない
+        result = type(exc).__name__
+    print("claude-statusline: %s" % result, file=sys.stderr)
+    return 0 if result in ("saved", "unchanged", "stale", "no-data") else 1
+
+
 def main(argv=None) -> int:
     set_language(_early_language(argv))  # 本読みの前に argv の --config だけ拾う
     parser = argparse.ArgumentParser(prog="quota-canvas", description="AI quota pacing on the TURZX screen")
@@ -2637,6 +2653,8 @@ def main(argv=None) -> int:
     p_key.add_argument("provider", metavar="PROVIDER", help="service id, e.g. glm")
     p_key.add_argument("--delete", action="store_true", help="remove the stored key")
     p_key.add_argument("--json", action="store_true", help="print the result as JSON")
+    sub.add_parser("claude-statusline",
+                   help="read Claude Code status line JSON from stdin and keep its rate_limits")
     p_mid = sub.add_parser("muse-action-id", help=t("cli.help.muse_action_id"))
     p_mid.add_argument("--refresh", action="store_true",
                        help="re-resolve the id instead of using the cache")
@@ -2728,6 +2746,8 @@ def main(argv=None) -> int:
         return _cmd_set_key(args)
     if args.command == "muse-action-id":
         return _cmd_muse_action_id(args)
+    if args.command == "claude-statusline":
+        return cmd_claude_statusline()
     if args.command == "muse-ingest":
         return _cmd_muse_ingest(args)
     if args.command == "refresh":
@@ -2873,7 +2893,8 @@ def main(argv=None) -> int:
 
     providers.claude.set_token_refresh(cfg.providers.claude_token_refresh)
     providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
-    providers.grok.set_token_refresh(cfg.providers.grok_token_refresh)
+    providers.grok.set_token_refresh(cfg.providers.grok_token_refresh,
+                                     explicit=cfg.providers.grok_token_refresh_explicit)
     providers.gemini.set_token_refresh(cfg.providers.gemini_token_refresh)
     previous_sigterm = None
     if threading.current_thread() is threading.main_thread():
@@ -2904,7 +2925,8 @@ def main(argv=None) -> int:
                 _apply_history_settings(poller.history, cfg)
                 providers.claude.set_token_refresh(cfg.providers.claude_token_refresh)
                 providers.codex.set_token_refresh(cfg.providers.codex_token_refresh)
-                providers.grok.set_token_refresh(cfg.providers.grok_token_refresh)
+                providers.grok.set_token_refresh(cfg.providers.grok_token_refresh,
+                                                 explicit=cfg.providers.grok_token_refresh_explicit)
                 providers.gemini.set_token_refresh(cfg.providers.gemini_token_refresh)
             current["cfg"] = cfg
             app_watchdog.check()  # 予期せず終了したメニューバーアプリの起動し直し (macOS のみ、失敗しても止まらない)

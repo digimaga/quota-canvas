@@ -377,6 +377,8 @@ class Providers:
     claude_token_refresh: str = "cli"  # "cli" = 期限切れ時に CLI の /status で更新 / "exec" = `claude -p` / "off" = しない
     codex_token_refresh: str = "cli"   # "cli" = 401/403 時に app-server で更新 / "exec" = `codex exec` / "off" = しない
     grok_token_refresh: str = "cli"    # "cli" = 期限切れ時に `grok models` で更新 / "off" = しない
+    # token_refresh が書かれているか。`grok usage --json` は明示した "cli" だけで使う
+    grok_token_refresh_explicit: bool = False
     gemini_token_refresh: str = "cli"  # (互換) 受け付けるが使わない。トークンの更新は agy 自身が行う
     windows: Dict[str, List[str]] = field(default_factory=dict)  # provider → 窓 key 一覧。空 = 全部
     colors: Dict[str, str] = field(default_factory=dict)  # provider → テーマ色 ("#RRGGBB")。省略可
@@ -670,6 +672,8 @@ def _build(data: Dict[str, Any], path: Path,
                     if key in TOKEN_REFRESH_PROVIDERS:
                         setattr(cfg.providers, key + "_token_refresh", _token_refresh(
                             sub_value, sub_key + ".token_refresh", path, key))
+                        if key == "grok":
+                            cfg.providers.grok_token_refresh_explicit = True
                     else:
                         _unknown(path, "%s.%s" % (sub_key, sub))
                 elif sub == "windows":
@@ -1834,6 +1838,23 @@ def _backup_config(target: Path, original: bytes) -> Path:
     return backup
 
 
+# [providers.grok] 節にある既定の token_refresh の行
+_GROK_DEFAULT_REFRESH = re.compile(
+    r'^(\[providers\.grok\]\n(?:(?!\[).*\n)*?)(token_refresh = "cli")$', re.MULTILINE)
+
+
+def _toml_to_save(cfg: Config, file_declares: bool) -> str:
+    """保存する TOML。`grok usage --json` は token_refresh を書いた利用者だけに許すので、
+    元のファイルに無い既定の "cli" はコメントにする (画面から届く JSON は省略した値も含む)。
+    """
+    text = format_toml(cfg)
+    providers = cfg.providers
+    if providers.grok_token_refresh != "cli" or (
+            file_declares and providers.grok_token_refresh_explicit):
+        return text
+    return _GROK_DEFAULT_REFRESH.sub(r"\1# \2", text, count=1)
+
+
 def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accept_loss: Union[bool, str] = False, removed: Optional[List[str]] = None) -> Path:
     """format_toml の内容を設定ファイルに原子的に書き込む（一時ファイル → rename）。
 
@@ -1844,6 +1865,7 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accep
         original = target.read_bytes()
     except FileNotFoundError:
         original = None
+    file_declares = False
     if original is not None:
         try:
             text = original.decode("utf-8")
@@ -1854,7 +1876,8 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accep
             raise ConfigError(t("config.syntax_error", path=target,
                                 detail=_syntax_location(exc, text)), path=target) from None
         baseline = _build(data, target)
-        lost = detect_config_loss(text, format_toml(baseline))
+        file_declares = baseline.providers.grok_token_refresh_explicit
+        lost = detect_config_loss(text, _toml_to_save(baseline, file_declares))
         lost["unknown_keys"] = [key for key in lost["unknown_keys"]
                                 if not any(key == item or key.startswith(item + ".") or
                                            key.startswith(item + "[") for item in (removed or []))]
@@ -1871,7 +1894,7 @@ def _save_config_unlocked(cfg: Config, path: Optional[PathLike] = None, *, accep
                                          prefix="." + target.name + ".", suffix=".tmp",
                                          delete=False) as file:
             tmp = Path(file.name)
-            file.write(format_toml(cfg))
+            file.write(_toml_to_save(cfg, file_declares))
             file.flush()
             os.fsync(file.fileno())
         load_config(tmp)  # 書式・値の両方を読み戻してから元ファイルを置換する

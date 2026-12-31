@@ -16,11 +16,24 @@
 - "exec": 従来どおり `claude -p` を軽く 1 回実行する (利用枠をわずかに使う)。
 - "off": CLI は呼ばない。401/403 は「claude を一度起動してください」のエラー。
 - 未設定 (None): run 以外 (once / detect など)。CLI は起動せず "off" と同じ。
+
+API で利用量を読めないときの予備 (値の条件は _claude_fallback):
+1. /usage: API が 404/410/426・応答が JSON の object でない・枠が 1 つも無いときだけ、
+   "cli" / "exec" なら /status と同じ PTY の仕組みで開いて読む (別スレッドで 10 分に
+   1 回まで。/status の更新と同時には走らない)。読めた直後の取り直しでは、失敗した
+   API をもう一度呼ばない。画面に無い 5h / weekly は missing_windows にする。画面の値を
+   読んだあとに、API で分かっている同じログインの reset を過ぎた窓も出さない。
+2. 利用者がステータスラインから渡した直近の rate_limits: 直前に成功した API と同じ
+   ログイン・同じ reset の窓だけを重ね、stale_error を付けた表示の候補にする
+   (振り分けには使わせない。CLI は起動しない)。
+ログイン情報を読めない・401/403 では予備を使わない。ほかの失敗 (400・429・5xx・接続
+失敗・想定外の例外) では、読み取り済みの 1 か 2 があれば使うだけで CLI は起動しない。
 """
 
 from __future__ import annotations
 
 import atexit
+import email.message
 import fcntl
 import json
 import logging
@@ -37,6 +50,7 @@ import time
 import unicodedata
 import urllib.error
 from datetime import datetime, timedelta, timezone
+from dataclasses import replace
 from shutil import rmtree
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -50,13 +64,14 @@ from ..i18n import t
 from ..models import Balance, ProviderUsage, ResetCredit, Window
 from ._base import (
     TIMEOUT, USER_AGENT, CredentialError, Detection, Provider,
-    _from_epoch_millis, _parse_iso, finite_number, http_get_json,
+    _classify, _from_epoch_millis, _parse_iso, _short_reason, finite_number, http_get_json,
 )
-from . import _pty_screen
+from . import _claude_fallback, _pty_screen
 
 log = logging.getLogger("quotacanvas.claude")
 
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+_ENDPOINT_GONE = (404, 410, 426)
 
 CLI_REFRESH_TIMEOUT = 120.0        # claude -p 1 回の上限 (秒)
 CLI_REFRESH_COOLDOWN = 30 * 60.0   # claude -p を起動してよい最小間隔 (秒)
@@ -87,6 +102,8 @@ STATUS_MAX_OUTPUT = 1024 * 1024    # 読み取る出力の上限 (バイト)
 STATUS_ROWS, STATUS_COLS = 50, 160  # PTY の画面サイズ
 _ENTER_CHECKS = 3                  # Enter 直前に新しい出力が届いていたとき、待ち直す回数の上限
 _STATUS_DIR_NAME = "claude-status"  # /status 用の固定の空ディレクトリ名
+USAGE_ROWS = 200                   # /usage の長いパネルが流れて消えない高さ
+USAGE_COOLDOWN = _claude_fallback.MAX_AGE.total_seconds()
 
 _TOUCH_OK = "ok"
 _TOUCH_FAILED = "failed"
@@ -118,6 +135,13 @@ _soon_retries = 0                          # 続けて 5 分再試行にした�
 _refresh_lock = threading.Lock()           # 同時に走る更新スレッドは 1 本まで
 _refresh_thread: Optional[threading.Thread] = None
 _refresh_started_at: Optional[float] = None  # 更新スレッドの開始時刻 (反映要求の待ちに使う)
+_primary_ok_at: Optional[datetime] = None  # API で最後に読めた時刻 (これ以前の予備は使わない)
+_usage_sample: Optional[_claude_fallback.Sample] = None  # /usage で読んだ値
+_usage_cooldown_until: Optional[float] = None  # 次に /usage を開いてよい monotonic 時刻
+_usage_handoff: Optional[str] = None       # このログインの次の取得は、/usage の値があれば API を省く
+_api_reading: Optional[Tuple[str, ProviderUsage]] = None  # 窓を読めた直近の (ログイン, API の値)
+_api_resets: Optional[Tuple[str, Dict[str, datetime]]] = None  # 直近に分かった (ログイン, 窓ごとの reset)
+_api_hold_until: Optional[float] = None  # 予備を返した 429 のあと API を呼ばない期限
 # exec の子と /status の画面の子。どちらも process.stop_group で停止を確認するまで
 # 手放さない。終了は process.wait_exit / exit_code で見て、回収は process の関数が
 # 「グループに生きた構成員が残っていない」と確かめたときだけ行う (未回収のあいだは
@@ -385,11 +409,11 @@ class _PtySession:
     残っていないと確かめてからしか回収しないので、回収前に pgid は再利用されない)。
     """
 
-    def __init__(self, fd: int, proc: subprocess.Popen) -> None:
+    def __init__(self, fd: int, proc: subprocess.Popen, rows: int = STATUS_ROWS) -> None:
         self.fd = fd
         self.proc = proc
         self.output = bytearray()
-        self.screen = _pty_screen.Screen(STATUS_ROWS, STATUS_COLS)
+        self.screen = _pty_screen.Screen(rows, STATUS_COLS)
         self.deadline = time.monotonic() + STATUS_TIMEOUT
         self.overflow = False
         self._raw_text: Tuple[int, str] = (0, "")  # (調べた出力の長さ, _screen_text)
@@ -539,7 +563,8 @@ def _give_up(session: _PtySession, typed: bool) -> str:
     return _TOUCH_BLOCKED if typed else _TOUCH_FAILED
 
 
-def _drive_status(session: _PtySession) -> str:
+def _drive_status(session: _PtySession,
+                  capture: Optional[Callable[[tuple], None]] = None) -> str:
     """入力欄を待つ → "/status" を入力 → 表示を確かめて Enter → 落ち着いたら /exit。
 
     Enter は confirm_enter が通ったとき (読み切った直後の画面で、打った文字だけの
@@ -547,8 +572,15 @@ def _drive_status(session: _PtySession) -> str:
     出た・入力欄を確認できないときは Escape だけ送る (Enter で許可しない)。モデル
     への質問は送らない。止めるのが "/status" を打つ前なら _TOUCH_FAILED、打った
     あとなら _TOUCH_BLOCKED。
+
+    capture があれば "/status" の代わりに "/usage" を送り、使用率が読める画面で
+    落ち着いたら、閉じる前にその値を capture へ渡す。
     """
-    status_line, exit_line = _input_line("/status"), _input_line("/exit")
+    command = "/status" if capture is None else "/usage"
+    status_line, exit_line = _input_line(command), _input_line("/exit")
+
+    def readings() -> tuple:
+        return _claude_fallback.parse_usage_screen(session.screen.lines())
 
     def ready(line: "re.Pattern[str]", only: bool) -> Callable[[], bool]:
         # 読みかけ (同期出力の途中を含む) のあいだの画面は、入力欄が見えても使わない
@@ -564,11 +596,16 @@ def _drive_status(session: _PtySession) -> str:
                 return False
         return False
 
+    result_wait = {"quiet": STATUS_QUIET, "min_wait": STATUS_MIN_HOLD}
+    if capture is not None:
+        result_wait["ready"] = lambda: session.blocked() or (
+            not session.screen.pending and bool(readings()))
     steps = (
         (None, {"quiet": STATUS_STARTUP_QUIET, "ready": ready(_PROMPT_LINE, False)}),
-        (b"/status", {"quiet": STATUS_INPUT_QUIET, "ready": ready(status_line, True)}),
-        (b"\r", {"quiet": STATUS_QUIET, "min_wait": STATUS_MIN_HOLD}),
-        (b"\x1b", {"quiet": STATUS_INPUT_QUIET}),  # /status の画面を閉じる
+        (command.encode(), {"quiet": STATUS_INPUT_QUIET,
+                            "ready": ready(status_line, True)}),
+        (b"\r", result_wait),
+        (b"\x1b", {"quiet": STATUS_INPUT_QUIET}),  # 開いた画面を閉じる
     )
     typed = submitted = False
     for data, wait in steps:
@@ -584,8 +621,10 @@ def _drive_status(session: _PtySession) -> str:
         if state == "exited" and submitted and process.exit_code(session.proc) == 0:
             return _TOUCH_OK
         if state is not None:
-            log.warning("claude CLI の /status が完了しなかった (%s)", state)
+            log.warning("claude CLI の %s が完了しなかった (%s)", command, state)
             return _TOUCH_FAILED
+        if data == b"\r" and capture is not None and not session.screen.pending:
+            capture(readings())
     session.deadline = time.monotonic() + STATUS_EXIT_GRACE
     session.send(b"/exit")
     state = session.settle(STATUS_INPUT_QUIET, ready=ready(exit_line, True))
@@ -617,11 +656,11 @@ def _prepare_status_dir(refresh_dir: str) -> str:
     return path
 
 
-def _open_status_pty() -> Tuple[int, int]:
+def _open_status_pty(rows: int = STATUS_ROWS) -> Tuple[int, int]:
     """(master, slave)。画面サイズを設定し、master は非ブロッキングにする。"""
     master, slave = os.openpty()
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", STATUS_ROWS, STATUS_COLS, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, STATUS_COLS, 0, 0))
         os.set_blocking(master, False)
     except OSError:
         os.close(master)
@@ -631,25 +670,32 @@ def _open_status_pty() -> Tuple[int, int]:
 
 
 def _touch_via_status(claude_cli: str, env: Dict[str, str], refresh_dir: str,
-                      now: float) -> str:
-    """claude の対話画面を 1 回だけ開いて /status を送る。戻り値は _TOUCH_*。
+                      now: float,
+                      capture: Optional[Callable[[tuple], None]] = None) -> str:
+    """claude の対話画面を 1 回だけ開いて /status (capture があれば /usage) を送る。
+    戻り値は _TOUCH_*。
 
     子は _status_child で追跡し、最後に process.stop_group でグループごと止める
     (止まったと確かめられなければ子をゾンビのまま追跡し続ける)。
     """
-    global _cooldown_until
+    global _cooldown_until, _usage_cooldown_until
     if _keychain_off_limits():  # CLI 自身にキーチェーンを読ませない (起動前の最終確認)
         log.info("キーチェーンを読めないため claude CLI は起動しない")
         return _TOUCH_FAILED
+    rows = STATUS_ROWS
+    env = dict(env, TERM="xterm-256color", DISABLE_AUTOUPDATER="1")
+    if capture is not None:
+        rows = USAGE_ROWS
+        env["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"] = "1"  # 差分描画で見出しが欠けないように
     try:
         cwd = _prepare_status_dir(refresh_dir)
     except OSError:
         log.warning("claude CLI を起動できなかった")
         return _TOUCH_FAILED
     try:
-        master, slave = _open_status_pty()
+        master, slave = _open_status_pty(rows)
     except OSError:
-        log.warning("PTY を使えないため /status を送れない")
+        log.warning("PTY を使えないため claude の対話画面を開けない")
         return _TOUCH_FAILED
     proc = None
     try:
@@ -658,7 +704,7 @@ def _touch_via_status(claude_cli: str, env: Dict[str, str], refresh_dir: str,
                 subprocess.Popen,
                 [claude_cli, "--setting-sources", "project", "--strict-mcp-config"],
                 stdin=slave, stdout=slave, stderr=slave, cwd=cwd,
-                env=dict(env, TERM="xterm-256color", DISABLE_AUTOUPDATER="1"),
+                env=env,
             )
         except OSError:
             log.warning("claude CLI を起動できなかった")
@@ -666,11 +712,15 @@ def _touch_via_status(claude_cli: str, env: Dict[str, str], refresh_dir: str,
         finally:
             os.close(slave)
         enabled = _track(proc, status=True)  # start_new_session なので pgid = pid
-        _cooldown_until = now + CLI_REFRESH_COOLDOWN
+        if capture is None:
+            _cooldown_until = now + CLI_REFRESH_COOLDOWN
+        else:  # /usage は更新の冷却を消費しない
+            _usage_cooldown_until = now + USAGE_COOLDOWN
         if not enabled:  # 起動したあいだに off になった: 操作せず finally で止める
             log.info("トークン更新が off になったため claude CLI をすぐ止める")
             return _TOUCH_FAILED
-        return _drive_status(_PtySession(master, proc))
+        session = _PtySession(master, proc, rows)
+        return _drive_status(session) if capture is None else _drive_status(session, capture)
     finally:
         os.close(master)  # 先に閉じる (未読の出力が残ると終了できないことがある)
         # 親が自分で終了していても、同じグループに残った孫は止める
@@ -752,6 +802,24 @@ def _confirm_refreshed(before: Optional[datetime], now: float) -> bool:
     return _mark_refreshed()
 
 
+def _resolve_cli(now: float) -> Optional[Tuple[str, Dict[str, str]]]:
+    """(claude の実行ファイル, 子に渡す環境)。起動できない・してはいけなければ None。"""
+    global _last_not_found
+    env = process.limited_env()
+    claude_cli = _find_claude_cli(env["PATH"])
+    if not claude_cli:
+        if _last_not_found is None or now - _last_not_found >= CLI_REFRESH_COOLDOWN:
+            log.warning("claude CLI が見つからないため起動できない")
+            _last_not_found = now
+        return None
+    if _refresh_mode not in _REFRESH_ENABLED:  # 待っているあいだに off / 未設定になった
+        return None
+    bindir = os.path.dirname(claude_cli)
+    if bindir and bindir not in env["PATH"].split(os.pathsep):
+        env["PATH"] = env["PATH"] + os.pathsep + bindir  # 見つけたバイナリの仲間も使えるように
+    return claude_cli, env
+
+
 def _refresh_via_cli() -> bool:
     """(ブロッキング本体) claude CLI を起動し、CLI 自身にトークンを更新させる。
 
@@ -764,7 +832,6 @@ def _refresh_via_cli() -> bool:
     CLI_RETRY_SOON_MAX 回で 30 分に戻す (ログインが必要な状態で取得のたびに CLI を
     起動し続けない)。成功したら回数を数え直す。
     """
-    global _last_not_found
     now = time.monotonic()
     if not _stop_previous_child():  # 前回止められなかった子と並走させない
         return False
@@ -775,18 +842,10 @@ def _refresh_via_cli() -> bool:
     if _cooldown_until is not None and now < _cooldown_until:
         log.debug("claude CLI でのトークン更新はクールダウン中")
         return False
-    env = process.limited_env()
-    claude_cli = _find_claude_cli(env["PATH"])
-    if not claude_cli:
-        if _last_not_found is None or now - _last_not_found >= CLI_REFRESH_COOLDOWN:
-            log.warning("claude CLI が見つからないためトークンを自動更新できない")
-            _last_not_found = now
+    resolved = _resolve_cli(now)
+    if resolved is None:
         return False
-    if _refresh_mode not in _REFRESH_ENABLED:  # 待っているあいだに off / 未設定になった
-        return False
-    bindir = os.path.dirname(claude_cli)
-    if bindir and bindir not in env["PATH"].split(os.pathsep):
-        env["PATH"] = env["PATH"] + os.pathsep + bindir  # 見つけたバイナリの仲間も使えるように
+    claude_cli, env = resolved
     before = _current_expiry()
     # 上の読み出し (_current_expiry) 自体が失敗して冷却に入ることがある。また待って
     # いるあいだに停止スイッチが入ることもある。CLI は自分でキーチェーンを読むので、
@@ -833,19 +892,30 @@ def _refresh_worker() -> None:
     except Exception as exc:  # スレッドの外へ出さない。メッセージは型名だけ (秘密を含みうるため)
         log.warning("claude CLI によるトークン更新でエラー (%s)", type(exc).__name__)
         return
-    if not ok or _refresh_mode not in _REFRESH_ENABLED:  # 子が終わったあとに off になっていたら黙る
+    if ok:
+        _request_refetch("トークンが更新されたので利用量を取り直させる")
+
+
+def _request_refetch(message: str) -> None:
+    """run ループに利用量を取り直させる (子が終わったあとに off になっていたら黙る)。"""
+    if _refresh_mode not in _REFRESH_ENABLED:
         return
     try:
         from .. import refresh as refresh_mod  # 循環 import を避けるため関数内で
         _wait_for_refresh_gap(refresh_mod.REFRESH_MIN_GAP)
         refresh_mod.request_refresh()
-        log.info("トークンが更新されたので利用量を取り直させる")
+        log.info(message)
     except OSError as exc:
         log.warning("反映要求ファイルを作成できません (%s)", exc)
 
 
 def _spawn_refresh_thread() -> bool:
     """トークン更新を daemon スレッドで開始する。既に走っていれば何もしない。"""
+    return _spawn_claude_thread(_refresh_worker, "claude-token-refresh")
+
+
+def _spawn_claude_thread(target: Callable[..., None], name: str, *args: Any) -> bool:
+    """claude CLI を使う daemon スレッドを開始する (更新と /usage を合わせて 1 本まで)。"""
     global _refresh_thread, _refresh_started_at
     if _refresh_mode not in _REFRESH_ENABLED:
         return False
@@ -856,8 +926,7 @@ def _spawn_refresh_thread() -> bool:
         if thread is not None and thread.is_alive():
             return False  # 同時に 1 本だけ
         _refresh_started_at = time.monotonic()
-        thread = threading.Thread(target=_refresh_worker,
-                                  name="claude-token-refresh", daemon=True)
+        thread = threading.Thread(target=target, args=args, name=name, daemon=True)
         _refresh_thread = thread
         thread.start()
         return True
@@ -870,6 +939,159 @@ def _expires_soon(expires_at: Optional[datetime], now: datetime) -> bool:
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     return expires_at <= now + EXPIRY_MARGIN
+
+
+def ingest_statusline(raw: bytes, now: datetime) -> str:
+    """ステータスラインから渡された JSON を、今のログインの値として保存する。
+
+    戻り値は "saved" / "unchanged" / "stale" / "no-data" / "other-login"。
+    """
+    if any(os.environ.get(key) for key in _claude_fallback.OTHER_LOGIN_ENV):
+        return "other-login"
+    readings = _claude_fallback.parse_statusline(raw, now)
+    if not readings:
+        return "no-data"
+    return _claude_fallback.record_statusline(
+        readings, lambda: _claude_fallback.login_id(read_claude_credentials()[0]), now)
+
+
+def _current_login() -> Optional[str]:
+    try:
+        return _claude_fallback.login_id(read_claude_credentials()[0])
+    except CredentialError:
+        return None
+
+
+def _probe_usage(login: str) -> bool:
+    """(ブロッキング本体) /usage を開いて読む。前後で同じログインなら値を残して True。"""
+    global _usage_sample
+    now = time.monotonic()
+    if not _stop_previous_child() or _keychain_off_limits():
+        return False
+    resolved = _resolve_cli(now)
+    if resolved is None or _current_login() != login or _keychain_off_limits():
+        return False
+    try:
+        project_dir = process.claude_refresh_dir()
+    except OSError:
+        log.warning("claude CLI を起動できなかった")
+        return False
+    captured: List[_claude_fallback.Sample] = []
+
+    def capture(readings: tuple) -> None:
+        if readings:
+            captured.append(_claude_fallback.Sample(
+                login, datetime.now(timezone.utc), readings))
+
+    try:
+        _touch_via_status(*resolved, project_dir, now, capture)
+    finally:
+        rmtree(project_dir, ignore_errors=True)
+    if not captured or _current_login() != login:
+        return False
+    _usage_sample = captured[-1]
+    return True
+
+
+def _usage_worker(login: str) -> None:
+    if _refresh_mode not in _REFRESH_ENABLED:
+        return
+    try:
+        ok = _probe_usage(login)
+    except Exception as exc:  # メッセージは型名だけ (秘密を含みうるため)
+        log.warning("claude CLI の /usage でエラー (%s)", type(exc).__name__)
+        return
+    if ok:
+        _request_refetch("/usage で利用量を読めたので表示へ反映させる")
+
+
+def _spawn_usage_probe(login: str) -> bool:
+    if _usage_cooldown_until is not None and time.monotonic() < _usage_cooldown_until:
+        return False
+    return _spawn_claude_thread(_usage_worker, "claude-usage-probe", login)
+
+
+def _contract_lacks(login: str, key: str) -> bool:
+    """直近に成功した API から、この契約には key の窓が無いと分かるか (週のみのプランなど)。"""
+    if _api_reading is None or _api_reading[0] != login:
+        return False
+    usage = _api_reading[1]
+    return key not in usage.missing_windows and all(w.key != key for w in usage.windows)
+
+
+def _screen_usage(login: str, subscription: Optional[str],
+                  now: datetime) -> Optional[ProviderUsage]:
+    """読み取り済みの /usage の値。fetched_at は値を読んだ時刻。"""
+    resets = _api_resets[1] if _api_resets is not None and _api_resets[0] == login else None
+    sample = _claude_fallback.usable(_usage_sample, login, now, _primary_ok_at, resets)
+    if sample is None:
+        return None
+    windows = []
+    for key, used, resets_at in sample.windows:
+        if key == "5h":
+            label, length = t("providers.window.five_hours"), timedelta(hours=5)
+        elif key == "weekly":
+            label, length = t("providers.window.weekly"), _WEEK
+        else:
+            label = t("providers.claude.weekly_scoped", model=key[len("weekly_"):].capitalize())
+            length = _WEEK
+        windows.append(Window("claude", key, label, used, resets_at, length))
+    shown = {w.key for w in windows}
+    missing = {key: None for key in ("5h", "weekly")
+               if key not in shown and not _contract_lacks(login, key)}
+    name = parse_claude({}, now, subscription)[0]
+    return ProviderUsage("claude", name, windows, fetched_at=sample.observed_at,
+                         missing_windows=missing)
+
+
+def _statusline_usage(login: str, now: datetime,
+                      failure: Exception) -> Optional[ProviderUsage]:
+    """直近の API の値にステータスラインの値を重ねた、表示だけの候補。
+
+    stale_error を付けるので振り分けには使われない。fetched_at は API で読めた時刻の
+    まま (ステータスラインの値がいつのものかは分からない)。
+    """
+    if _api_reading is None or _api_reading[0] != login:
+        return None
+    sample = _claude_fallback.usable(
+        _claude_fallback.load_statusline(), login, now, _primary_ok_at)
+    if sample is None:
+        return None
+    usage = _api_reading[1]
+    windows = _claude_fallback.overlay(usage.windows, sample)
+    if windows is None:
+        return None
+    return replace(usage, windows=windows, stale_error=_short_reason(failure),
+                   error_kind=_classify(failure).value)
+
+
+def _probe_if_unread(login: str, subscription: Optional[str],
+                     now: datetime) -> Optional[ProviderUsage]:
+    """/usage の値。無ければ別スレッドで開き始める (今回は None)。"""
+    usage = _screen_usage(login, subscription, now)
+    if usage is None and not _expires_soon(_known_expiry(), now):
+        _spawn_usage_probe(login)
+    return usage
+
+
+def _after_failure(login: str, subscription: Optional[str], now: datetime,
+                   failure: Exception, *, probe: bool = False) -> Optional[ProviderUsage]:
+    """API が失敗したときの予備。probe は /usage を開いてよい失敗のときだけ True。"""
+    global _usage_handoff
+    if probe:
+        usage = _probe_if_unread(login, subscription, now)
+        if usage is None:
+            _usage_handoff = login
+    else:
+        usage = _screen_usage(login, subscription, now)
+    return usage or _statusline_usage(login, now, failure)
+
+
+def _hold_error(seconds: float) -> urllib.error.HTTPError:
+    """待機中であることを呼び出し側へ伝える 429 (API は呼んでいない)。"""
+    headers = email.message.Message()
+    headers["Retry-After"] = str(int(seconds) + 1)
+    return urllib.error.HTTPError(CLAUDE_USAGE_URL, 429, "Too Many Requests", headers, None)
 
 
 # ------------------------------------------------------------- detection
@@ -1083,6 +1305,8 @@ def _get_usage(token: str, subscription: Optional[str], now: datetime) -> Provid
         "anthropic-beta": "oauth-2025-04-20",
         "User-Agent": USER_AGENT,
     })
+    if not isinstance(data, dict):
+        raise json.JSONDecodeError("usage response is not an object", "", 0)
     name, windows, missing = _parse_claude_usage(data, subscription)
     observed_at = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
     balances = [_extra_usage_balance(data.get("extra_usage")),
@@ -1099,19 +1323,68 @@ def _get_usage(token: str, subscription: Optional[str], now: datetime) -> Provid
 
 
 def fetch(now: datetime) -> ProviderUsage:
+    global _primary_ok_at, _api_hold_until, _api_reading, _api_resets, _usage_handoff
     token, subscription = read_claude_credentials()
+    login = _claude_fallback.login_id(token)
+    observed_at = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
     if _refresh_mode in _REFRESH_ENABLED and _expires_soon(_known_expiry(), now):
         # 期限切れ間近: バックグラウンドで更新を開始し、今あるトークンでそのまま取得
         _spawn_refresh_thread()
+    if _api_hold_until is not None:
+        remaining = _api_hold_until - time.monotonic()
+        if remaining > 0:
+            held = _hold_error(remaining)
+            usage = _after_failure(login, subscription, observed_at, held)
+            if usage is None:
+                raise held
+            return usage
+        _api_hold_until = None
+    if _usage_handoff == login:
+        usage = _screen_usage(login, subscription, observed_at)
+        if usage is not None:
+            _usage_handoff = None
+            return usage
     try:
-        return _get_usage(token, subscription, now)
+        usage = _get_usage(token, subscription, now)
     except urllib.error.HTTPError as exc:
-        if exc.code not in (401, 403):
+        if exc.code in (401, 403):
+            if _refresh_mode not in _REFRESH_ENABLED:  # "off" と未設定 (run 以外) は CLI を起動しない
+                raise CredentialError(t("providers.token_expired_run_claude")) from None
+            _spawn_refresh_thread()  # 更新はバックグラウンドで。成功したら取り直される
+            raise CredentialError(t("providers.token_expired_refreshing")) from None
+        fallback = _after_failure(login, subscription, observed_at, exc,
+                                  probe=exc.code in _ENDPOINT_GONE)
+        if fallback is None:
             raise
-        if _refresh_mode not in _REFRESH_ENABLED:  # "off" と未設定 (run 以外) は CLI を起動しない
-            raise CredentialError(t("providers.token_expired_run_claude")) from None
-        _spawn_refresh_thread()  # 更新はバックグラウンドで。成功したら取り直される
-        raise CredentialError(t("providers.token_expired_refreshing")) from None
+        if exc.code == 429:
+            # 成功として返すと呼び出し側の待機が解けるので、ここで代わりに待つ
+            from . import _retry_after_seconds  # 循環 import を避けるため関数内で
+            wait = _retry_after_seconds(exc, now) or 300.0
+            _api_hold_until = time.monotonic() + min(max(wait, 120.0), 3600.0)
+        return fallback
+    except Exception as exc:
+        malformed = isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError))
+        fallback = _after_failure(login, subscription, observed_at, exc, probe=malformed)
+        if fallback is None:
+            raise
+        return fallback
+    _usage_handoff = None
+    if usage.windows:
+        _primary_ok_at = observed_at
+        _api_reading = (login, usage)
+        resets = {**usage.missing_windows, **{w.key: w.resets_at for w in usage.windows}}
+        _api_resets = (login, {key: at for key, at in resets.items() if at is not None})
+        return usage
+    _api_reading = None  # 枠の無い応答のあとは、以前の契約の値を使わない
+    fallback = _probe_if_unread(login, subscription, observed_at)
+    if fallback is None:
+        return usage
+    shown = {w.key for w in fallback.windows}
+    missing = {key: reset
+               for key, reset in {**fallback.missing_windows, **usage.missing_windows}.items()
+               if key not in shown}
+    return replace(usage, windows=fallback.windows, missing_windows=missing, error=None,
+                   fetched_at=fallback.fetched_at)
 
 
 PROVIDER = Provider(

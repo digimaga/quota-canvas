@@ -301,3 +301,13 @@ def _no_real_service_status(monkeypatch):
         raise urllib.error.URLError(OSError("network disabled in tests"))
 
     monkeypatch.setattr(service_status, "_open", blocked)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_claude_state(monkeypatch):
+    """前のテストの claude の更新設定や予備の状態を持ち越さない (実 CLI を起動させない)。"""
+    from quotacanvas.providers import claude
+
+    for name in ("_refresh_mode", "_primary_ok_at", "_usage_sample",
+                 "_usage_cooldown_until", "_api_hold_until", "_usage_handoff", "_api_reading", "_api_resets"):
+        monkeypatch.setattr(claude, name, None)
