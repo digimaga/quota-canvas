@@ -132,22 +132,46 @@ SCRIPT
 
     # Verify imports after removing build tools, using the Python shipped in the app.
     "$PYTHON" -I -B -c 'import turingscreencli.transport, PIL, usb, Crypto, quotacanvas.cli'
-
-    # Sign each bundled Mach-O before sealing the app.
-    while IFS= read -r -d '' file; do
-        if file -b "$file" | grep -q 'Mach-O'; then codesign --force -s - "$file"; fi
-    done < <(find "$ENGINE" -type f -print0)
+else
+    ENGINE=
 fi
 
-# Check every Mach-O slice against the minimum macOS version in Info.plist.
-/usr/bin/python3 - "$APP" <<'PY'
+# Identify Mach-O files once for engine signing and app-wide minimum OS checks.
+/usr/bin/python3 - "$APP" "$ENGINE" <<'PY'
+import os
 import pathlib
 import plistlib
 import re
 import subprocess
 import sys
 
+def mach_o_files(root):
+    paths = [path for path in root.rglob("*") if not path.is_symlink() and path.is_file()]
+    batch_size = 128
+    for start in range(0, len(paths), batch_size):
+        batch = paths[start:start + batch_size]
+        names = [os.fsencode(path) for path in batch]
+        result = subprocess.run(["/usr/bin/file", "-E", "-0", "-0", *names], check=True, stdout=subprocess.PIPE)
+        # With -0 twice, file emits path\0description\0 for each input.
+        fields = result.stdout.split(b"\0")
+        kinds = fields[1::2]
+        if (len(fields) != 2 * len(batch) + 1 or fields[-1]
+                or fields[:-1:2] != names or not all(kinds)):
+            raise SystemExit(f"Unexpected file output for batch starting at {batch[0]!s}")
+        for path, kind in zip(batch, kinds):
+            if b"Mach-O" in kind:
+                yield path
+
 app = pathlib.Path(sys.argv[1])
+engine = pathlib.Path(sys.argv[2]) if sys.argv[2] else None
+binaries = list(mach_o_files(app))
+
+# Sign each bundled engine Mach-O before checking slices and sealing the app.
+if engine is not None:
+    for path in binaries:
+        if engine in path.parents:
+            subprocess.run(["codesign", "--force", "-s", "-", str(path)], check=True)
+
 with (app / "Contents/Info.plist").open("rb") as f:
     minimum = plistlib.load(f)["LSMinimumSystemVersion"]
 
@@ -155,15 +179,8 @@ def version(value):
     parts = tuple(int(part) for part in value.split("."))
     return parts + (0,) * (3 - len(parts))
 
-checked = 0
 errors = []
-for path in app.rglob("*"):
-    if path.is_symlink() or not path.is_file():
-        continue
-    kind = subprocess.run(["/usr/bin/file", "-b", str(path)], check=True, capture_output=True, text=True).stdout
-    if "Mach-O" not in kind:
-        continue
-    checked += 1
+for path in binaries:
     architectures = subprocess.run(["/usr/bin/lipo", "-archs", str(path)], check=True, capture_output=True, text=True).stdout.split()
     for arch in architectures:
         result = subprocess.run(["/usr/bin/vtool", "-arch", arch, "-show-build", str(path)], capture_output=True, text=True)
@@ -181,12 +198,12 @@ for path in app.rglob("*"):
             errors.append(f"{path} ({arch}): missing or unreadable macOS minimum version")
         elif any(version(value) > version(minimum) for value in found):
             errors.append(f"{path} ({arch}): minimum {', '.join(found)} exceeds {minimum}")
-if not checked:
+if not binaries:
     errors.append("No Mach-O files found in app")
 if errors:
     print("\n".join(errors), file=sys.stderr)
     sys.exit(1)
-print(f"Checked {checked} Mach-O files: minimum macOS <= {minimum}")
+print(f"Checked {len(binaries)} Mach-O files: minimum macOS <= {minimum}")
 PY
 
 # The app is published; refuse to ship anything that names the builder's home directory.
