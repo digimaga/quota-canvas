@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
@@ -279,24 +280,26 @@ def opencode_win(wid, pace, remaining, *, resets_h, length_h, exhausts=None, pro
 OPENCODE_30D = dict(resets_h=6 * 24, length_h=30 * 24)
 
 
-def test_opencode_weekly_over_does_not_reserve_when_30d_is_spare():
+@pytest.mark.parametrize("provider", ["opencode", "commandcode"])
+def test_monthly_weekly_over_does_not_reserve_when_30d_is_spare(provider):
     # 週間枠が pace over でも、30 日枠 (base quota) に余裕があれば reserve にしない
+    window = partial(opencode_win, provider=provider)
     data = status(
-        opencode_win("opencode:5h", "spare", 70.0, resets_h=2, length_h=5),
-        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                     exhausts=NOW + timedelta(days=1)),
-        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        window(f"{provider}:5h", "spare", 70.0, resets_h=2, length_h=5),
+        window(f"{provider}:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+               exhausts=NOW + timedelta(days=1)),
+        window(f"{provider}:30d", "spare", 62.0, **OPENCODE_30D),
     )
-    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    result = evaluate(data, cfg(workers={provider: [f"{provider}:*"]}), {}, NOW)
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("boost", "spare")  # 30 日枠の既存 _judge の結果
     assert w.remaining == 62.0
-    assert w.windows == ["opencode:5h", "opencode:weekly", "opencode:30d"]
+    assert w.windows == [f"{provider}:5h", f"{provider}:weekly", f"{provider}:30d"]
     # 余りも 30 日枠基準 (週間の負の余りに引っ張られない)
     assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
     # 状態保持は全窓で続ける (代表でない週間の reserve hold も作る)
-    assert "opencode:weekly" in result.holds
-    assert "opencode:30d" in result.spare_holds
+    assert f"{provider}:weekly" in result.holds
+    assert f"{provider}:30d" in result.spare_holds
 
 
 def test_opencode_burst_on_weekly_alone_does_not_reserve():
@@ -314,42 +317,46 @@ def test_opencode_burst_on_weekly_alone_does_not_reserve():
     assert w.remaining == 62.0
 
 
-def test_opencode_exhausted_short_window_stops():
+@pytest.mark.parametrize("provider", ["opencode", "commandcode"])
+def test_monthly_exhausted_short_window_stops(provider):
     # 短期窓が使い切ったら stop (30 日枠に余裕があっても)
+    window = partial(opencode_win, provider=provider)
     data = status(
-        opencode_win("opencode:5h", "exhausted", 0.0, resets_h=2, length_h=5),
-        opencode_win("opencode:weekly", "spare", 40.0, resets_h=2 * 24, length_h=7 * 24),
-        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        window(f"{provider}:5h", "exhausted", 0.0, resets_h=2, length_h=5),
+        window(f"{provider}:weekly", "spare", 40.0, resets_h=2 * 24, length_h=7 * 24),
+        window(f"{provider}:30d", "spare", 62.0, **OPENCODE_30D),
     )
-    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    result = evaluate(data, cfg(workers={provider: [f"{provider}:*"]}), {}, NOW)
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("stop", "exhausted")
     assert w.remaining == 0.0
     # 代表が短期窓になったので余りもその窓のもの
     assert (w.slack, w.slack_window) == (-40, 5 * 3600)
 
-
-def test_opencode_short_below_floor_overrides_30d():
+@pytest.mark.parametrize("provider", ["opencode", "commandcode"])
+def test_monthly_short_below_floor_overrides_30d(provider):
     # 短期窓の下限割れ (リセットが floor_hours 以上先) も stop で上書きする
+    window = partial(opencode_win, provider=provider)
     data = status(
-        opencode_win("opencode:weekly", "spare", 4.0, resets_h=2 * 24, length_h=7 * 24),
-        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        window(f"{provider}:weekly", "spare", 4.0, resets_h=2 * 24, length_h=7 * 24),
+        window(f"{provider}:30d", "spare", 62.0, **OPENCODE_30D),
     )
-    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    result = evaluate(data, cfg(workers={provider: [f"{provider}:*"]}), {}, NOW)
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("stop", "below_floor")
     assert w.remaining == 4.0
     assert w.slack_window == 7 * 24 * 3600
 
-
-def test_opencode_without_30d_keeps_worst_of():
+@pytest.mark.parametrize("provider", ["opencode", "commandcode"])
+def test_monthly_without_30d_keeps_worst_of(provider):
     # 30 日枠が無ければ従来どおり worst-of (weekly の over が reserve になる)
+    window = partial(opencode_win, provider=provider)
     data = status(
-        opencode_win("opencode:5h", "spare", 70.0, resets_h=2, length_h=5),
-        opencode_win("opencode:weekly", "over", 85.0, resets_h=2 * 24, length_h=7 * 24,
-                     exhausts=NOW + timedelta(days=1)),
+        window(f"{provider}:5h", "spare", 70.0, resets_h=2, length_h=5),
+        window(f"{provider}:weekly", "over", 85.0, resets_h=2 * 24, length_h=7 * 24,
+               exhausts=NOW + timedelta(days=1)),
     )
-    result = evaluate(data, cfg(workers={"opencode": ["opencode:*"]}), {}, NOW)
+    result = evaluate(data, cfg(workers={provider: [f"{provider}:*"]}), {}, NOW)
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("reserve", "over")
     assert w.remaining == 85.0
@@ -403,16 +410,18 @@ def test_opencode_base_does_not_hide_named_free_window_stop():
     assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
 
 
-def test_opencode_extra_account_uses_its_own_30d_base():
-    # 追加アカウント (opencode@work) でも、同じアカウントの 30 日枠を base にする
+@pytest.mark.parametrize("provider", ["opencode", "commandcode"])
+def test_monthly_extra_account_uses_its_own_30d_base(provider):
+    # 追加アカウントでも、同じアカウントの 30 日枠を base にする
+    window = partial(opencode_win, provider=provider)
     data = status(
-        opencode_win("opencode@work:5h", "spare", 70.0, resets_h=2, length_h=5,
-                     provider="opencode@work"),
-        opencode_win("opencode@work:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                     exhausts=NOW + timedelta(days=1), provider="opencode@work"),
-        opencode_win("opencode@work:30d", "spare", 62.0, provider="opencode@work", **OPENCODE_30D),
+        window(f"{provider}@work:5h", "spare", 70.0, resets_h=2, length_h=5,
+               provider=f"{provider}@work"),
+        window(f"{provider}@work:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+               exhausts=NOW + timedelta(days=1), provider=f"{provider}@work"),
+        window(f"{provider}@work:30d", "spare", 62.0, provider=f"{provider}@work", **OPENCODE_30D),
     )
-    result = evaluate(data, cfg(workers={"opencode-work": ["opencode@work:*"]}), {}, NOW)
+    result = evaluate(data, cfg(workers={f"{provider}-work": [f"{provider}@work:*"]}), {}, NOW)
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("boost", "spare")
     assert w.remaining == 62.0
@@ -435,45 +444,51 @@ def test_opencode_base_applies_to_monitor_only_worker_display():
     assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
 
 
-def test_opencode_base_applies_to_default_worker():
+@pytest.mark.parametrize("provider", ["opencode", "commandcode"])
+def test_monthly_base_applies_to_default_worker(provider):
     # [routing.workers] を書かない既定ワーカーでも同じ例外を適用する
+    window = partial(opencode_win, provider=provider)
     data = status(
-        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                     exhausts=NOW + timedelta(days=1)),
-        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        window(f"{provider}:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+               exhausts=NOW + timedelta(days=1)),
+        window(f"{provider}:30d", "spare", 62.0, **OPENCODE_30D),
     )
     result = evaluate(data, cfg(), {}, NOW)
-    w = next(worker for worker in result.workers if worker.name == "opencode")
+    w = next(worker for worker in result.workers if worker.name == provider)
     assert (w.verdict, w.reason) == ("boost", "spare")
     assert w.remaining == 62.0
 
 
-def test_opencode_base_does_not_hide_other_provider_reserve():
-    # 混合ワーカーでは、OpenCode の base 判定が他 provider の reserve も隠さない
+@pytest.mark.parametrize("provider", ["opencode", "commandcode"])
+def test_monthly_base_does_not_hide_other_provider_reserve(provider):
+    # 混合ワーカーでは、base 判定が他 provider の reserve も隠さない
+    window = partial(opencode_win, provider=provider)
     claude = win("claude:weekly", "claude", "over", 85.0,
                  resets=NOW + timedelta(days=2), exhausts=NOW + timedelta(days=1))
     claude["length"] = 7 * 24 * 3600
     data = status(
-        opencode_win("opencode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                     exhausts=NOW + timedelta(days=1)),
-        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
+        window(f"{provider}:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+               exhausts=NOW + timedelta(days=1)),
+        window(f"{provider}:30d", "spare", 62.0, **OPENCODE_30D),
         claude,
     )
-    result = evaluate(data, cfg(workers={"mixed": ["opencode:*", "claude:weekly"]}), {}, NOW)
+    result = evaluate(data, cfg(workers={"mixed": [f"{provider}:*", "claude:weekly"]}), {}, NOW)
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("reserve", "over")
     assert w.remaining == 85.0
 
 
-def test_opencode_accounts_are_not_combined_for_base_exception():
+@pytest.mark.parametrize("provider", ["opencode", "commandcode"])
+def test_monthly_accounts_are_not_combined_for_base_exception(provider):
     # 既定アカウントの 30 日枠を、追加アカウントの短期窓の base に使わない
+    window = partial(opencode_win, provider=provider)
     data = status(
-        opencode_win("opencode:5h", "spare", 70.0, resets_h=2, length_h=5),
-        opencode_win("opencode:30d", "spare", 62.0, **OPENCODE_30D),
-        opencode_win("opencode@work:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                     exhausts=NOW + timedelta(days=1), provider="opencode@work"),
+        window(f"{provider}:5h", "spare", 70.0, resets_h=2, length_h=5),
+        window(f"{provider}:30d", "spare", 62.0, **OPENCODE_30D),
+        window(f"{provider}@work:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
+               exhausts=NOW + timedelta(days=1), provider=f"{provider}@work"),
     )
-    result = evaluate(data, cfg(workers={"opencode": ["opencode:*", "opencode@work:*"]}), {}, NOW)
+    result = evaluate(data, cfg(workers={provider: [f"{provider}:*", f"{provider}@work:*"]}), {}, NOW)
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("reserve", "over")
     assert w.remaining == 10.0
@@ -537,98 +552,6 @@ def test_monthly_base_map_rule():
                              ("opencode@work:30d", "opencode@work", None, 30 * day)]) == {}
 
 
-
-def test_commandcode_weekly_over_does_not_reserve_when_30d_is_spare():
-    # 週間枠が pace over でも、30 日枠 (base quota) に余裕があれば reserve にしない
-    data = status(
-        commandcode_win("commandcode:5h", "spare", 70.0, resets_h=2, length_h=5),
-        commandcode_win("commandcode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                        exhausts=NOW + timedelta(days=1)),
-        commandcode_win("commandcode:30d", "spare", 62.0, **COMMANDCODE_30D),
-    )
-    result = evaluate(data, cfg(workers={"commandcode": ["commandcode:*"]}), {}, NOW)
-    w = result.workers[0]
-    assert (w.verdict, w.reason) == ("boost", "spare")
-    assert w.remaining == 62.0
-    assert w.windows == ["commandcode:5h", "commandcode:weekly", "commandcode:30d"]
-    assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
-    # 状態保持は全窓で続ける (代表でない週間の reserve hold も作る)
-    assert "commandcode:weekly" in result.holds
-    assert "commandcode:30d" in result.spare_holds
-
-
-def test_commandcode_exhausted_short_window_stops():
-    # 短期窓が使い切ったら stop (30 日枠に余裕があっても)
-    data = status(
-        commandcode_win("commandcode:5h", "exhausted", 0.0, resets_h=2, length_h=5),
-        commandcode_win("commandcode:weekly", "spare", 40.0, resets_h=2 * 24, length_h=7 * 24),
-        commandcode_win("commandcode:30d", "spare", 62.0, **COMMANDCODE_30D),
-    )
-    result = evaluate(data, cfg(workers={"commandcode": ["commandcode:*"]}), {}, NOW)
-    w = result.workers[0]
-    assert (w.verdict, w.reason) == ("stop", "exhausted")
-    assert w.remaining == 0.0
-    assert (w.slack, w.slack_window) == (-40, 5 * 3600)
-
-
-def test_commandcode_short_below_floor_overrides_30d():
-    # 短期窓の下限割れ (リセットが floor_hours 以上先) も stop で上書きする
-    data = status(
-        commandcode_win("commandcode:weekly", "spare", 4.0, resets_h=2 * 24, length_h=7 * 24),
-        commandcode_win("commandcode:30d", "spare", 62.0, **COMMANDCODE_30D),
-    )
-    result = evaluate(data, cfg(workers={"commandcode": ["commandcode:*"]}), {}, NOW)
-    w = result.workers[0]
-    assert (w.verdict, w.reason) == ("stop", "below_floor")
-    assert w.remaining == 4.0
-    assert w.slack_window == 7 * 24 * 3600
-
-
-def test_commandcode_without_30d_keeps_worst_of():
-    # 30 日枠が無ければ従来どおり worst-of (weekly の over が reserve になる)
-    data = status(
-        commandcode_win("commandcode:5h", "spare", 70.0, resets_h=2, length_h=5),
-        commandcode_win("commandcode:weekly", "over", 85.0, resets_h=2 * 24, length_h=7 * 24,
-                        exhausts=NOW + timedelta(days=1)),
-    )
-    result = evaluate(data, cfg(workers={"commandcode": ["commandcode:*"]}), {}, NOW)
-    w = result.workers[0]
-    assert (w.verdict, w.reason) == ("reserve", "over")
-    assert w.remaining == 85.0
-
-
-def test_commandcode_extra_account_uses_its_own_30d_base():
-    # 追加アカウント (commandcode@work) でも、同じアカウントの 30 日枠を base にする
-    data = status(
-        commandcode_win("commandcode@work:5h", "spare", 70.0, resets_h=2, length_h=5,
-                        provider="commandcode@work"),
-        commandcode_win("commandcode@work:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                        exhausts=NOW + timedelta(days=1), provider="commandcode@work"),
-        commandcode_win("commandcode@work:30d", "spare", 62.0,
-                        provider="commandcode@work", **COMMANDCODE_30D),
-    )
-    result = evaluate(data, cfg(workers={"commandcode-work": ["commandcode@work:*"]}), {}, NOW)
-    w = result.workers[0]
-    assert (w.verdict, w.reason) == ("boost", "spare")
-    assert w.remaining == 62.0
-    assert (w.slack, w.slack_window) == (42, 30 * 24 * 3600)
-
-
-def test_commandcode_accounts_are_not_combined_for_base_exception():
-    # 既定アカウントの 30 日枠を、追加アカウントの短期窓の base に使わない
-    data = status(
-        commandcode_win("commandcode:5h", "spare", 70.0, resets_h=2, length_h=5),
-        commandcode_win("commandcode:30d", "spare", 62.0, **COMMANDCODE_30D),
-        commandcode_win("commandcode@work:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                        exhausts=NOW + timedelta(days=1), provider="commandcode@work"),
-    )
-    result = evaluate(data, cfg(workers={"commandcode": ["commandcode:*", "commandcode@work:*"]}),
-                      {}, NOW)
-    w = result.workers[0]
-    assert (w.verdict, w.reason) == ("reserve", "over")
-    assert w.remaining == 10.0
-
-
 def test_commandcode_base_does_not_hide_other_provider_stop():
     # 混合ワーカーでは、Command Code の base 判定が他 provider の stop を隠さない
     claude = win("claude:5h", "claude", "exhausted", 0.0)
@@ -643,36 +566,6 @@ def test_commandcode_base_does_not_hide_other_provider_stop():
     w = result.workers[0]
     assert (w.verdict, w.reason) == ("stop", "exhausted")
     assert w.remaining == 0.0
-
-
-def test_commandcode_base_does_not_hide_other_provider_reserve():
-    # 混合ワーカーでは、Command Code の base 判定が他 provider の reserve も隠さない
-    claude = win("claude:weekly", "claude", "over", 85.0,
-                 resets=NOW + timedelta(days=2), exhausts=NOW + timedelta(days=1))
-    claude["length"] = 7 * 24 * 3600
-    data = status(
-        commandcode_win("commandcode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                        exhausts=NOW + timedelta(days=1)),
-        commandcode_win("commandcode:30d", "spare", 62.0, **COMMANDCODE_30D),
-        claude,
-    )
-    result = evaluate(data, cfg(workers={"mixed": ["commandcode:*", "claude:weekly"]}), {}, NOW)
-    w = result.workers[0]
-    assert (w.verdict, w.reason) == ("reserve", "over")
-    assert w.remaining == 85.0
-
-
-def test_commandcode_base_applies_to_default_worker():
-    # [routing.workers] を書かない既定ワーカーでも同じ例外を適用する
-    data = status(
-        commandcode_win("commandcode:weekly", "over", 10.0, resets_h=2 * 24, length_h=7 * 24,
-                        exhausts=NOW + timedelta(days=1)),
-        commandcode_win("commandcode:30d", "spare", 62.0, **COMMANDCODE_30D),
-    )
-    result = evaluate(data, cfg(), {}, NOW)
-    w = next(worker for worker in result.workers if worker.name == "commandcode")
-    assert (w.verdict, w.reason) == ("boost", "spare")
-    assert w.remaining == 62.0
 
 
 def test_base_quota_applies_independently_to_mixed_opencode_commandcode_worker():

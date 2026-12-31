@@ -412,76 +412,38 @@ def test_fetch_one_broken_target_series_is_error(monkeypatch, body):
     assert usage.slots is None
 
 
-def test_fetch_one_waiting_zero_fetches_once(monkeypatch):
-    calls = _fake_http_sequence(monkeypatch, [_metrics(1, 0)])
-    usage = fetch_one("test-server", entry(), NOW)
-    assert usage.error is None
-    assert usage.slots == LocalSlots(running=1, waiting=0, capacity=4)
-    assert len(calls) == 1
-
-
-def test_fetch_one_refetch_stops_when_waiting_becomes_zero(monkeypatch):
+@pytest.mark.parametrize("samples,expected,expected_sleeps", [
+    pytest.param([(1, 0)], LocalSlots(running=1, waiting=0, capacity=4),
+                 None, id="waiting-zero"),
+    pytest.param([(2, 1), (3, 0)], LocalSlots(running=3, waiting=0, capacity=4),
+                 [2.0], id="refetch-until-zero"),
+    pytest.param([(1, 3), (2, 1), (4, 1)],
+                 LocalSlots(running=4, waiting=1, capacity=4), [2.0, 2.0],
+                 id="minimum-waiting-latest-tie"),
+    pytest.param([(2, 1), urllib.error.URLError("refused")],
+                 LocalSlots(running=2, waiting=1, capacity=4), [2.0],
+                 id="refetch-network-error"),
+    pytest.param([(1, 2), (2, 1), (3, 3)],
+                 LocalSlots(running=2, waiting=1, capacity=4), None,
+                 id="minimum-waiting-not-last"),
+    pytest.param([(2, 1), "something:else 1\n"],
+                 LocalSlots(running=2, waiting=1, capacity=4), None,
+                 id="refetch-missing-metric"),
+    pytest.param([(1, 2), (3, 1), urllib.error.URLError("refused")],
+                 LocalSlots(running=3, waiting=1, capacity=4), None,
+                 id="third-sample-network-error"),
+])
+def test_fetch_one_sampling(monkeypatch, samples, expected, expected_sleeps):
     sleeps = []
     monkeypatch.setattr(providers.local, "_sleep", sleeps.append)
-    calls = _fake_http_sequence(monkeypatch, [_metrics(2, 1), _metrics(3, 0)])
+    bodies = [_metrics(*sample) if isinstance(sample, tuple) else sample for sample in samples]
+    calls = _fake_http_sequence(monkeypatch, bodies)
     usage = fetch_one("test-server", entry(), NOW)
     assert usage.error is None
-    assert usage.slots == LocalSlots(running=3, waiting=0, capacity=4)
-    assert len(calls) == 2
-    assert sleeps == [pytest.approx(2.0)]
-
-
-def test_fetch_one_picks_min_waiting_within_sample_limit(monkeypatch):
-    # 3 回とも待ちあり → 最小の waiting (同値なら後の回) を採り、3 回で打ち切る
-    sleeps = []
-    monkeypatch.setattr(providers.local, "_sleep", sleeps.append)
-    calls = _fake_http_sequence(monkeypatch, [_metrics(1, 3), _metrics(2, 1),
-                                              _metrics(4, 1)])
-    usage = fetch_one("test-server", entry(), NOW)
-    assert usage.error is None
-    assert usage.slots == LocalSlots(running=4, waiting=1, capacity=4)
-    assert len(calls) == 3
-    assert sleeps == [pytest.approx(2.0), pytest.approx(2.0)]
-
-
-def test_fetch_one_refetch_error_keeps_first_sample(monkeypatch):
-    sleeps = []
-    monkeypatch.setattr(providers.local, "_sleep", sleeps.append)
-    calls = _fake_http_sequence(monkeypatch, [_metrics(2, 1),
-                                              urllib.error.URLError("refused")])
-    usage = fetch_one("test-server", entry(), NOW)
-    assert usage.error is None
-    assert usage.slots == LocalSlots(running=2, waiting=1, capacity=4)
-    assert len(calls) == 2
-    assert sleeps == [pytest.approx(2.0)]
-
-
-def test_fetch_one_keeps_smaller_waiting_not_last_sample(monkeypatch):
-    # waiting 2,1,3 → 2 回目 (1) が最小なので後の回 (3) は採らない
-    calls = _fake_http_sequence(monkeypatch, [_metrics(1, 2), _metrics(2, 1),
-                                              _metrics(3, 3)])
-    usage = fetch_one("test-server", entry(), NOW)
-    assert usage.error is None
-    assert usage.slots == LocalSlots(running=2, waiting=1, capacity=4)
-    assert len(calls) == 3
-
-
-def test_fetch_one_refetch_metrics_error_stops_with_earlier_sample(monkeypatch):
-    # 取り直しで指標欠落 (MetricsError) なら打ち切り、1 回目の値を採る
-    calls = _fake_http_sequence(monkeypatch, [_metrics(2, 1), "something:else 1\n"])
-    usage = fetch_one("test-server", entry(), NOW)
-    assert usage.error is None
-    assert usage.slots == LocalSlots(running=2, waiting=1, capacity=4)
-    assert len(calls) == 2
-
-
-def test_fetch_one_third_sample_failure_keeps_second_sample(monkeypatch):
-    calls = _fake_http_sequence(monkeypatch, [_metrics(1, 2), _metrics(3, 1),
-                                              urllib.error.URLError("refused")])
-    usage = fetch_one("test-server", entry(), NOW)
-    assert usage.error is None
-    assert usage.slots == LocalSlots(running=3, waiting=1, capacity=4)
-    assert len(calls) == 3
+    assert usage.slots == expected
+    assert len(calls) == len(samples)
+    if expected_sleeps is not None:
+        assert sleeps == pytest.approx(expected_sleeps)
 
 
 @pytest.mark.parametrize("configured,retry_timeout", [(5.0, 2.0), (1.5, 1.5)])

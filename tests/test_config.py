@@ -1172,66 +1172,41 @@ def test_explicit_empty_subs_stays_empty(tmp_path):
     assert load_config(p).layout.panels[0].subs == []
 
 
-# --- display.percent_colors (% の数字を利用状況の色にする) ------------------------
+# --- display settings -------------------------------------------------------------
 
 
-def test_percent_colors_defaults_to_true(tmp_path):
-    assert load_config(tmp_path / "none.toml").display.percent_colors is True
+@pytest.mark.parametrize("field", ["percent_colors", "sleep_with_mac"])
+def test_display_boolean_defaults_to_true(tmp_path, field):
+    assert getattr(load_config(tmp_path / "none.toml").display, field) is True
 
 
-def test_percent_colors_false_roundtrips(tmp_path):
-    cfg = load_config(write_cfg(tmp_path, "[display]\npercent_colors = false\n"))
-    assert cfg.display.percent_colors is False
+@pytest.mark.parametrize("field,toml_value,expected", [
+    ("percent_colors", "false", False),
+    ("separator", '" | "', " | "),
+    ("sleep_with_mac", "false", False),
+])
+def test_display_setting_roundtrips(tmp_path, field, toml_value, expected):
+    cfg = load_config(write_cfg(tmp_path, f"[display]\n{field} = {toml_value}\n"))
+    actual = getattr(cfg.display, field)
     parsed = tomllib.loads(format_toml(cfg))
-    assert parsed["display"]["percent_colors"] is False
-    assert config_to_dict(config_from_dict(parsed))["display"]["percent_colors"] is False
+    serialized = parsed["display"][field]
+    roundtripped = config_to_dict(config_from_dict(parsed))["display"][field]
+    for value in (actual, serialized, roundtripped):
+        assert value == expected
+        if isinstance(expected, bool):
+            assert value is expected
 
 
-def test_percent_colors_invalid_raises(tmp_path):
+@pytest.mark.parametrize("field,value", [
+    ("percent_colors", '"yes"'),
+    ("separator", "1"),
+    ("separator", '"too long sep"'),
+    ("sleep_with_mac", '"yes"'),
+])
+def test_display_setting_invalid_raises(tmp_path, field, value):
     with pytest.raises(ConfigError) as ei:
-        load_config(write_cfg(tmp_path, '[display]\npercent_colors = "yes"\n'))
-    assert "display.percent_colors" in str(ei.value)
-
-
-# --- display.separator (文の区切り) -------------------------------------------------
-
-
-def test_separator_roundtrips(tmp_path):
-    cfg = load_config(write_cfg(tmp_path, '[display]\nseparator = " | "\n'))
-    assert cfg.display.separator == " | "
-    parsed = tomllib.loads(format_toml(cfg))
-    assert parsed["display"]["separator"] == " | "
-    assert config_to_dict(config_from_dict(parsed))["display"]["separator"] == " | "
-
-
-@pytest.mark.parametrize("value", ["1", '"too long sep"'])
-def test_separator_invalid_raises(tmp_path, value):
-    with pytest.raises(ConfigError) as ei:
-        load_config(write_cfg(tmp_path, "[display]\nseparator = %s\n" % value))
-    assert "display.separator" in str(ei.value)
-
-
-# --- display.sleep_with_mac (Mac スリープで画面も消灯し、復帰で戻す) ---------------
-
-
-def test_sleep_with_mac_defaults_to_true(tmp_path):
-    cfg = load_config(tmp_path / "none.toml")
-    assert cfg.display.sleep_with_mac is True
-
-
-def test_sleep_with_mac_false_roundtrips(tmp_path):
-    p = write_cfg(tmp_path, "[display]\nsleep_with_mac = false\n")
-    cfg = load_config(p)
-    assert cfg.display.sleep_with_mac is False
-    parsed = tomllib.loads(format_toml(cfg))  # format_toml は load_config で読み戻せる
-    assert parsed["display"]["sleep_with_mac"] is False
-    assert config_to_dict(config_from_dict(parsed))["display"]["sleep_with_mac"] is False
-
-
-def test_sleep_with_mac_invalid_raises(tmp_path):
-    with pytest.raises(ConfigError) as ei:
-        load_config(write_cfg(tmp_path, '[display]\nsleep_with_mac = "yes"\n'))
-    assert "display.sleep_with_mac" in str(ei.value)
+        load_config(write_cfg(tmp_path, f"[display]\n{field} = {value}\n"))
+    assert f"display.{field}" in str(ei.value)
 
 
 def test_sleep_with_mac_set_json_roundtrip(tmp_path):
