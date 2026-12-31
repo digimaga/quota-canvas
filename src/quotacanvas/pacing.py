@@ -64,9 +64,10 @@ def _sleep_bands(a: datetime, b: datetime, sleep: Sleep, tz) -> List[Tuple[datet
 
 def _active_span(a: datetime, b: datetime, sleep: Optional[Sleep], tz) -> timedelta:
     """Elapsed awake time in [a, b), measured on the UTC timeline."""
+    if a.tzinfo is not None and b.tzinfo is not None:
+        a, b = a.astimezone(timezone.utc), b.astimezone(timezone.utc)
     if sleep is None:
         return b - a
-    a, b = a.astimezone(timezone.utc), b.astimezone(timezone.utc)
     if b <= a:
         return timedelta(0)
     out = b - a
@@ -75,9 +76,18 @@ def _active_span(a: datetime, b: datetime, sleep: Optional[Sleep], tz) -> timede
     return out
 
 
+def _before(a: datetime, b: datetime) -> bool:
+    """UTC タイムライン上で a < b か (同一地域ゾーンの fold 比較ずれを避ける)。"""
+    if a.tzinfo is not None and b.tzinfo is not None:
+        return a.astimezone(timezone.utc) < b.astimezone(timezone.utc)
+    return a < b
+
+
 def _advance_active(at: datetime, days: float, sleep: Optional[Sleep], tz) -> datetime:
     """Advance by awake time, skipping local sleep bands on the UTC timeline."""
     if sleep is None:
+        if at.tzinfo is not None:
+            return (at.astimezone(timezone.utc) + timedelta(days=days)).astimezone(at.tzinfo)
         return at + timedelta(days=days)
     zone = tz if tz is not None else _local_zone()
     remaining = timedelta(days=max(days, 0.0))
@@ -266,11 +276,11 @@ def _burst_fields(
             and burst_rate < 1.5 * baseline:
         burst_rate = None
     exhausts_at = None
-    limit = _as_days(resets - now) if available_days is None else available_days
+    limit = _as_days(_active_span(now, resets, None, None)) if available_days is None else available_days
     if burst_rate is not None and burst_rate > 0 and used < 100 and burst_rate * limit > 100.0 - used:
         days = (100.0 - used) / burst_rate
         reached = now + timedelta(days=days) if advance is None else advance(days)
-        if reached < resets:
+        if _before(reached, resets):
             exhausts_at = reached
     return burst_rate, exhausts_at
 
@@ -323,9 +333,20 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
 
     length = window.length
     # Window lengths are elapsed time, even when callers supply a regional zone.
-    start = resets.astimezone(timezone.utc) - length if sleep is not None else resets - length
+    start = resets.astimezone(timezone.utc) - length if resets.tzinfo is not None else resets - length
     active_len = span(start, resets)  # sleep が無ければ length と同じ
     elapsed = min(max(span(start, now), timedelta(0)), active_len)
+    if (sleep is not None and start < now
+            and elapsed.total_seconds() == 0
+            and (used > 0 or active_len.total_seconds() == 0)):
+        # 睡眠帯中に期間が始まり実際に消費が進んでいる、または窓全体が
+        # 睡眠帯に収まって起きている時間が 0 のときは、睡眠帯を挟むと
+        # 速度計算が不能になり甘く誤判定されるため、この回だけ壁時計で計算する。
+        return compute_pace(
+            window, samples, now, tz=tz,
+            early_tolerance=early_tolerance, end_tolerance=end_tolerance,
+            sleep=None, bedtime=False,
+        )
     # lookback (1h / 24h / 長い窓は 長さ÷7) の上限は壁時計の経過で clamp する
     # (表示や recent の「直近」の考えかたは壁時計どおり。割る分母だけ起きて
     # いる時間)。
@@ -393,7 +414,7 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
     if (rate is not None and rate > 0 and used < 100 and rate * t_days > 100.0 - used
             and not suppress_exhausts_at):
         reached = advance((100.0 - used) / rate)
-        if reached < resets:
+        if _before(reached, resets):
             exhausts_at = reached
 
     # 混合 rate が基準: 明らかに速い (1.5 倍以上) ときだけ加速とみなす。
@@ -411,7 +432,7 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
     # 日数で割る)。睡眠中に使わない分は自然と他の起きている時間に振られるので、
     # pacing.sleep 設定時は起きている時間基準の sustainable より小さくなる。
     # sleep 未設定なら壁時計 == 起きている時間なので sustainable と同じ値。
-    wall_days = _as_days(max(resets - now, timedelta(0)))
+    wall_days = _as_days(max(_active_span(now, resets, None, tz), timedelta(0)))
     allowance = (100.0 - used) / wall_days if wall_days > 0 else None
 
     leftover = 100.0 - projected
@@ -436,7 +457,7 @@ def compute_pace(window: Window, samples: List[Sample], now: datetime, tz=None,
                 used_hi, ideal, tolerance / 2, rate_hi, rate_win_hi, t_days)
         if rate_hi > 0 and rate_hi * t_days > 100.0 - used_hi and not suppress_hi:
             reached = advance((100.0 - used_hi) / rate_hi)
-            if reached < resets:
+            if _before(reached, resets):
                 cautious_exhausts_at = reached
 
     if used >= 100:

@@ -743,6 +743,69 @@ def test_sleep_across_dst_spring_forward():
     assert _advance_active(start, 34 / 24, sleep, zone).astimezone(UTC) == end.astimezone(UTC)
 
 
+# --- 睡眠帯中に開始し起きている経過が 0 になるケース --------------------------
+
+
+def test_long_window_started_in_sleep_with_used_falls_back_to_wall_clock():
+    # 30日窓が睡眠帯 (00:00-08:00) の 00:00 に始まり、now 02:00。
+    # 起きている経過は 0 だが used 6% と消費が進んでいるので、壁時計で
+    # 計算し直して OVER にする (睡眠帯のままだと ON_TRACK に誤判定される)。
+    start = datetime(2026, 10, 1, 0, 0, 0, tzinfo=UTC)
+    resets = start + timedelta(days=30)
+    now = start + timedelta(hours=2)
+    win = Window("demo", "30d", "30日", 6.0, resets, timedelta(days=30))
+    pace = compute_pace(win, [], now, tz=UTC, sleep=SLEEP)
+    assert pace.status is PaceStatus.OVER
+    assert pace.elapsed_fraction == pytest.approx(2 / (30 * 24))
+    assert pace.elapsed_fraction > 0
+
+
+def test_short_window_inside_sleep_with_used_falls_back_to_wall_clock():
+    # 5時間窓 (00:00-05:00) 全体が睡眠帯に収まり、起きている長さが 0 のケース。
+    # now 02:00・used 80% は壁時計で計算し直して OVER (従来は SPARE)。
+    resets = datetime(2026, 10, 1, 5, 0, 0, tzinfo=UTC)
+    now = datetime(2026, 10, 1, 2, 0, 0, tzinfo=UTC)
+    win = Window("demo", "5h", "5時間", 80.0, resets, timedelta(hours=5))
+    pace = compute_pace(win, [], now, tz=UTC, sleep=SLEEP)
+    assert pace.status is PaceStatus.OVER
+    assert pace.elapsed_fraction == pytest.approx(2 / 5)
+
+
+def test_short_window_inside_sleep_unused_falls_back_to_fresh():
+    # 同じ 5時間窓で now 00:05・used 0%: 壁時計の経過 5 分はまだ新しいので
+    # FRESH (従来は起きている長さ 0 のため SPARE になっていた)。
+    resets = datetime(2026, 10, 1, 5, 0, 0, tzinfo=UTC)
+    now = datetime(2026, 10, 1, 0, 5, 0, tzinfo=UTC)
+    win = Window("demo", "5h", "5時間", 0.0, resets, timedelta(hours=5))
+    pace = compute_pace(win, [], now, tz=UTC, sleep=SLEEP)
+    assert pace.status is PaceStatus.FRESH
+    assert pace.elapsed_fraction == pytest.approx(5 / (5 * 60))
+
+
+def test_long_window_started_in_sleep_unused_stays_fresh():
+    # 30日窓が睡眠帯の 00:00 に始まり now 02:00、まだ未使用 (used 0%)。
+    # active_len > 0 なのでフォールバックせず、従来どおり FRESH のまま。
+    start = datetime(2026, 10, 1, 0, 0, 0, tzinfo=UTC)
+    resets = start + timedelta(days=30)
+    now = start + timedelta(hours=2)
+    win = Window("demo", "30d", "30日", 0.0, resets, timedelta(days=30))
+    pace = compute_pace(win, [], now, tz=UTC, sleep=SLEEP)
+    assert pace.status is PaceStatus.FRESH
+    assert pace.elapsed_fraction == 0.0
+
+
+def test_future_start_does_not_fall_back_to_wall_clock():
+    # 開始時刻が now より未来 (start > now) の 5時間窓。睡眠帯の経路では
+    # 経過 0・起きている残り 1h・tolerance 2 のままなので SPARE になる。
+    # 壁時計フォールバックに入ると tolerance 10 になり ON_TRACK に変わる。
+    resets = datetime(2026, 10, 1, 5, 0, 0, tzinfo=UTC)
+    now = datetime(2026, 9, 30, 23, 0, 0, tzinfo=UTC)
+    win = Window("demo", "5h", "5時間", 94.0, resets, timedelta(hours=5))
+    pace = compute_pace(win, [], now, tz=UTC, sleep=SLEEP)
+    assert pace.status is PaceStatus.SPARE
+    assert pace.elapsed_fraction == 0.0
+
+
 def test_compute_pace_across_dst_fall_back_end_to_end():
     # DST 切替 (2026-11-01 の America/New_York 秋の巻き戻し) をまたぐ週間窓で
     # compute_pace 全体を通す。睡眠帯 00:00-08:00 の切替日 (11-01) だけは
@@ -770,3 +833,70 @@ def test_compute_pace_across_dst_fall_back_end_to_end():
     assert pace.exhausts_at is not None
     expected = datetime(2026, 11, 2, 13, 0, 0, tzinfo=UTC) + timedelta(hours=57 / 17)
     assert abs((pace.exhausts_at - expected).total_seconds()) < 1
+
+
+def test_sleep_zero_elapsed_fallback_across_dst_spring_forward():
+    # 2026-03-08 の America/New_York (02:00 EST -> 03:00 EDT) をまたぐ窓で、
+    # 睡眠帯 (00:00-08:00) から壁時計計算へ切り替えても、地域タイムゾーンの
+    # resets / now で開始時刻や枯渇予測が 1 時間ずれないこと。
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("America/New_York")
+    # 現地 04:00 EDT (= 08:00 UTC) リセットの 2 時間窓 -> 開始は 06:00 UTC (01:00 EST)。
+    resets_local = datetime(2026, 3, 8, 4, 0, tzinfo=zone)
+    now_utc = datetime(2026, 3, 8, 6, 30, tzinfo=UTC)
+    win_local = Window("demo", "2h", "2時間", 40.0, resets_local, timedelta(hours=2))
+    win_utc = Window("demo", "2h", "2時間", 40.0, resets_local.astimezone(UTC), timedelta(hours=2))
+    pace_local = compute_pace(win_local, [], now_utc, tz=zone, sleep=SLEEP)
+    pace_utc = compute_pace(win_utc, [], now_utc, tz=zone, sleep=SLEEP)
+    assert pace_local.status is PaceStatus.OVER
+    assert pace_local.elapsed_fraction == pytest.approx(0.25)
+    assert pace_local.projected_end_percent == pytest.approx(160.0)
+    assert pace_local.status is pace_utc.status
+    assert pace_local.elapsed_fraction == pytest.approx(pace_utc.elapsed_fraction)
+    assert pace_local.exhausts_at is not None and pace_utc.exhausts_at is not None
+    assert abs((pace_local.exhausts_at - pace_utc.exhausts_at).total_seconds()) < 1
+
+    # now も地域タイムゾーン (01:30 EST = 06:30 UTC) で 5 時間窓 (06:00-11:00 UTC)。
+    # 30 分で 40% 使用 -> 残り 60% は 45 分後の 07:15 UTC (= 03:15 EDT) に枯渇する。
+    resets_5h = datetime(2026, 3, 8, 11, 0, tzinfo=UTC)
+    now_local = datetime(2026, 3, 8, 1, 30, tzinfo=zone)
+    win_5h = Window("demo", "5h", "5時間", 40.0, resets_5h, timedelta(hours=5))
+    pace_5h = compute_pace(win_5h, [], now_local, tz=zone, sleep=SLEEP)
+    assert pace_5h.status is PaceStatus.OVER
+    assert pace_5h.exhausts_at is not None
+    expected_exhaust = datetime(2026, 3, 8, 7, 15, tzinfo=UTC)
+    assert abs((pace_5h.exhausts_at - expected_exhaust).total_seconds()) < 1
+
+
+def test_sleep_zero_elapsed_fallback_across_dst_fall_back_same_zone():
+    # 2026-11-01 の America/New_York (秋の巻き戻し: 01:59 EDT -> 01:00 EST) で、
+    # now (01:30 EDT = 05:30 UTC) と resets (02:00 EST = 07:00 UTC) が同じ
+    # ZoneInfo インスタンスの 2 時間窓 (開始 05:00 UTC = 01:00 EDT)。
+    # 経過 30 分・残り 90 分なので used 40% は最終 160% の OVER になる。
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("America/New_York")
+    now = datetime(2026, 11, 1, 1, 30, tzinfo=zone, fold=0)    # 05:30 UTC
+    resets = datetime(2026, 11, 1, 2, 0, tzinfo=zone)          # 07:00 UTC
+    win = Window("demo", "2h", "2時間", 40.0, resets, timedelta(hours=2))
+    pace = compute_pace(win, [], now, tz=zone, sleep=SLEEP)
+    assert pace.status is PaceStatus.OVER
+    assert pace.elapsed_fraction == pytest.approx(0.25)
+    assert pace.projected_end_percent == pytest.approx(160.0)
+    assert pace.exhausts_at is not None
+    expected_exhaust = datetime(2026, 11, 1, 6, 15, tzinfo=UTC)
+    assert abs((pace.exhausts_at - expected_exhaust).total_seconds()) < 1
+
+    # 巻き戻し後の 01 時台 (01:20 EST = 06:20 UTC) にリセットがある 2 時間窓
+    # (開始 04:20 UTC = 00:20 EDT)。now=01:10 EDT (05:10 UTC)・used 62.5% は
+    # 50 分で 62.5% なので 30 分後の 01:40 EDT (05:40 UTC) に枯渇する。
+    # 同一 ZoneInfo の壁時計比較だと 01:40 < 01:20 が偽になり exhausts_at が消える。
+    now_fold = datetime(2026, 11, 1, 1, 10, tzinfo=zone, fold=0)     # 05:10 UTC
+    resets_fold = datetime(2026, 11, 1, 1, 20, tzinfo=zone, fold=1)  # 06:20 UTC
+    win_fold = Window("demo", "2h", "2時間", 62.5, resets_fold, timedelta(hours=2))
+    pace_fold = compute_pace(win_fold, [], now_fold, tz=zone, sleep=SLEEP)
+    assert pace_fold.status is PaceStatus.OVER
+    assert pace_fold.exhausts_at is not None
+    expected_fold_exhaust = datetime(2026, 11, 1, 5, 40, tzinfo=UTC)
+    assert abs((pace_fold.exhausts_at - expected_fold_exhaust).total_seconds()) < 1
