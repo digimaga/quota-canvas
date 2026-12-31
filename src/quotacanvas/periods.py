@@ -101,8 +101,8 @@ def decode_line(line: str) -> Optional[ClosedPeriod]:
 class Periods:
     """Closed periods per window, kept as JSONL (latest MAX_PER_WINDOW per window).
 
-    読み取りは history.jsonl と同じく、ファイルの更新時刻・サイズ・inode を
-    キーにした解析キャッシュを通す (カード 1 枚ごとに previous_used を呼ぶ
+    読み取りは history.jsonl と同じく、ファイルの状態をキーにした
+    解析キャッシュを通す (カード 1 枚ごとに previous_used を呼ぶ
     ので、窓の数だけ同じファイルを読み直さない)。record_closed は取りこぼしを
     避けるため毎回読み直し、書き込みに成功したらキャッシュを捨てる。
     """

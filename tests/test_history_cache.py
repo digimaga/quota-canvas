@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -108,6 +110,24 @@ def test_external_write_is_picked_up_after_cache(tmp_path, monkeypatch):
         handle.write(_line(T0 + timedelta(minutes=10), 20.0) + "\n")
     assert [s.used_percent for s in history.all_samples()] == [10.0, 20.0]
     assert len(reads) == 2
+
+
+def test_same_size_rewrite_with_restored_mtime_invalidates_cache(tmp_path, monkeypatch):
+    path = _write_history(tmp_path, [_line(T0, 11.0)])
+    history = History(path)
+    reads = _count_history_reads(monkeypatch, history)
+    assert [s.used_percent for s in history.all_samples()] == [11.0]
+    original = path.stat()
+    path.write_text(_line(T0, 22.0) + "\n", encoding="utf-8")
+    assert path.stat().st_size == original.st_size
+    # ファイルシステムの時刻精度に依存せず、状態変更時刻だけを進める。
+    with patch.object(history, "path", wraps=path) as source:
+        source.stat.return_value = SimpleNamespace(
+            st_dev=original.st_dev, st_ino=original.st_ino, st_size=original.st_size,
+            st_mtime_ns=original.st_mtime_ns, st_ctime_ns=original.st_ctime_ns + 1,
+        )
+        assert [s.used_percent for s in history.all_samples()] == [22.0]
+        assert len(reads) == 2
 
 
 def test_atomic_replace_with_same_size_is_picked_up(tmp_path, monkeypatch):

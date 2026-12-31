@@ -11,8 +11,8 @@ resets_at differs from the previous one) and appends the previous period's
 final used % to periods.jsonl (see periods.py), which feeds the
 「前回 36% 余り」 display (Pace.previous_used).
 
-保持期間を延ばすとファイルが大きくなるので、読み取りはファイルの更新時刻・
-サイズ (と inode) をキーにした解析キャッシュを通す。1 回の run ループで
+保持期間を延ばすとファイルが大きくなるので、読み取りはファイルの状態を
+キーにした解析キャッシュを通す。1 回の run ループで
 build_cards・all_window_paces・recommend が同じファイルを何度も解析し直す
 ことはない。record() の追記・整理、外部からの書き換え、retention_days の
 変更のあとは、古い解析結果を使わずに読み直す。
@@ -114,8 +114,8 @@ class History:
             else Periods(self.path.with_name("periods.jsonl"))
         # 保持期間 (config の [history] retention_days)。None なら既定値。
         self._retention_days = float(DEFAULT_RETENTION_DAYS)
-        # 解析キャッシュ: ファイルの状態 (更新時刻・サイズ・inode) が変わったとき
-        # だけ読み直す。run ループの build_cards / all_window_paces / recommend が
+        # 解析キャッシュ: ファイルの状態が変わったときだけ読み直す。
+        # run ループの build_cards / all_window_paces / recommend が
         # 同じ history.jsonl を窓の数だけ解析し直さないようにするため。
         # all_samples() は (at, window_id) 順、_by_window は窓ごとの at 順。
         self._samples: List[Sample] = []
@@ -242,8 +242,8 @@ class History:
     def _ensure_samples(self) -> None:
         """ファイルが変わっていれば読み直し、解析結果をキャッシュする。
 
-        キーは (更新時刻, サイズ, inode)。record の追記・整理、外部からの
-        書き換え、retention_days の変更のあとは、古い解析結果を使わない。"""
+        record の追記・整理、外部からの書き換え、retention_days の変更の
+        あとは、古い解析結果を使わない。"""
         try:
             state = file_state(self.path)
         except OSError as exc:
