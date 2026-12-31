@@ -162,14 +162,7 @@ struct RoutingSettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: .engineArtifactsChanged)) { _ in
             Task { await reloadVerdicts() } // 設定保存 2 秒後などに判定を取り直す
         }
-        .alert("エラー", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(alertMessage ?? "")
-        }
+        .errorAlert($alertMessage)
     }
 
     // MARK: - 振り分け判定（[routing] の基本設定）

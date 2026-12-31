@@ -189,14 +189,7 @@ struct LayoutSettingsView: View {
         // 保存後の通知（2 秒後の 1 回）より描き直しが遅れても、status.json の
         // 新しい解決結果を拾う（StatusStore と同じ 10 秒間隔）。
         .onReceive(statusTick) { _ in refreshResolutionFromStatus() }
-        .alert("エラー", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(alertMessage ?? "")
-        }
+        .errorAlert($alertMessage)
     }
 
     // MARK: 上部のコントロール

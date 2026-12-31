@@ -58,14 +58,7 @@ struct ServiceSettingsView: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
         }
-        .alert("エラー", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(alertMessage ?? "")
-        }
+        .errorAlert($alertMessage)
     }
 
     private var list: some View {

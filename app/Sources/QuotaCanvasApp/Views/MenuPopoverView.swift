@@ -52,14 +52,7 @@ struct MenuPopoverView: View {
             confirmedPause = Self.nextPauseOverride(confirmed: confirmedPause, oldStatus: paused,
                                                      newStatus: paused, oldRevision: old, newRevision: new)
         }
-        .alert("エラー", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(alertMessage ?? "")
-        }
+        .errorAlert($alertMessage)
     }
 
     // MARK: header

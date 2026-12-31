@@ -38,14 +38,7 @@ struct EngineRefreshButton: View {
             }
         }
         .disabled(busy)
-        .alert("エラー", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(alertMessage ?? "")
-        }
+        .errorAlert($alertMessage)
     }
 
     private func refreshNow() async {

@@ -144,14 +144,7 @@ struct DisplaySettingsView: View {
             enginePathDraft = UserDefaults.standard.string(forKey: AppDefaults.enginePathKey) ?? ""
             await load()
         }
-        .alert("エラー", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(alertMessage ?? "")
-        }
+        .errorAlert($alertMessage)
     }
 
     // MARK: sections

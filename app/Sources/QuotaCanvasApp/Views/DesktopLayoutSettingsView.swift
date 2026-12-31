@@ -115,9 +115,7 @@ struct DesktopLayoutSettingsView: View {
         .task { await load() }
         .onReceive(tick) { _ in refreshStatus() }
         .onReceive(NotificationCenter.default.publisher(for: .engineArtifactsChanged)) { _ in refreshStatus() }
-        .alert("エラー", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK", role: .cancel) { }
-        } message: { Text(error ?? "") }
+        .errorAlert($error)
     }
 
     @ViewBuilder private func cell(_ index: Int) -> some View {
