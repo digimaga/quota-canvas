@@ -39,6 +39,7 @@ from ._base import (
     finite_number, http_get_json,
 )
 from ._codex_rpc import CodexRPC, CodexRPCError
+from ._codex_weekly import WeeklyResetGuard
 
 log = logging.getLogger("quotacanvas.codex")
 
@@ -52,6 +53,7 @@ CODEX_RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset
 # キャッシュは account_id ごとに有効 (アカウントが変わったら取り直す)。
 RESET_CREDITS_TTL = timedelta(minutes=15)
 _RESET_CACHE: Dict[str, Any] = {"at": None, "credits": None, "account_id": None}
+_weekly_reset_guard = WeeklyResetGuard()
 
 CLI_REFRESH_TIMEOUT = 120.0        # codex exec 1 回の上限 (秒)
 CLI_REFRESH_COOLDOWN = 30 * 60.0   # codex を起動してよい最小間隔 (秒)。codex exec は枠を使うので結果によらず守る
@@ -80,7 +82,11 @@ _app_child: Optional[subprocess.Popen] = None # stdin 終了から待つ app-ser
 
 # ----------------------------------------------------------- credentials
 
-class _MissingCredentials(CredentialError):
+class _RetryableCredentials(CredentialError):
+    """The credential file may be in the middle of being replaced."""
+
+
+class _MissingCredentials(_RetryableCredentials):
     """The CLI may have a login in a different credential store."""
 
 
@@ -97,13 +103,13 @@ def read_codex_credentials() -> Tuple[str, Optional[str]]:
     except FileNotFoundError:
         raise _MissingCredentials(t("providers.no_credentials")) from None
     except OSError:
-        raise CredentialError(t("providers.unreadable")) from None
+        raise _RetryableCredentials(t("providers.unreadable")) from None
     except UnicodeDecodeError:
-        raise CredentialError(t("providers.malformed")) from None
+        raise _RetryableCredentials(t("providers.malformed")) from None
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        raise CredentialError(t("providers.malformed")) from None
+        raise _RetryableCredentials(t("providers.malformed")) from None
     if not isinstance(data, dict):
         raise CredentialError(t("providers.malformed"))
     tokens = data.get("tokens")
@@ -118,6 +124,15 @@ def read_codex_credentials() -> Tuple[str, Optional[str]]:
     if not isinstance(token, str) or (account_id is not None and not isinstance(account_id, str)):
         raise CredentialError(t("providers.malformed"))
     return token, account_id
+
+
+def _read_credentials_for_fetch() -> Tuple[str, Optional[str]]:
+    for _ in range(2):
+        try:
+            return read_codex_credentials()
+        except _RetryableCredentials:
+            time.sleep(0.05)
+    return read_codex_credentials()
 
 
 # ------------------------------------------------- refresh via Codex CLI
@@ -541,9 +556,11 @@ def _app_server_fallback(now: datetime, *, refresh_token: bool,
         _cli_lock.release()
     if _refresh_mode != "cli":
         return None
-    if usage is None and advanced and token is not None:
+    if usage is not None:
+        return _weekly_reset_guard.check(usage, expected_account_id)
+    if advanced and token is not None:
         return _fetch_oauth(now, token, fresh_account_id)
-    return usage
+    return None
 
 
 # ------------------------------------------------------------- detection
@@ -873,14 +890,16 @@ def _fetch_oauth(now: datetime, token: str, account_id: Optional[str]) -> Provid
     usage = ProviderUsage("codex", _usage_name(data.get("plan_type")), windows, fetched_at=now,
                           error=error,
                           balances=balances + extra_untimed + main_untimed)
+    checked = _weekly_reset_guard.check(usage, account_id or _jwt_account_id(token))
     # リセット権は付随情報。失敗しても利用量には影響しない。
-    usage.reset_credits = fetch_reset_credits(now, token, account_id)
-    return usage
+    if checked is usage:
+        usage.reset_credits = fetch_reset_credits(now, token, account_id)
+    return checked
 
 
 def fetch(now: datetime) -> ProviderUsage:
     try:
-        token, account_id = read_codex_credentials()
+        token, account_id = _read_credentials_for_fetch()
     except _MissingCredentials:
         usage = _app_server_fallback(now, refresh_token=False)
         if usage is not None:
