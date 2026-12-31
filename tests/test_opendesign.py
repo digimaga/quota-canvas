@@ -33,6 +33,11 @@ SNAPSHOT = {
 }
 
 
+def _window(kind, remaining, limit="50000"):
+    return {"kind": kind, "resetsAt": None,
+            "remainingCredits": remaining, "limitCredits": limit}
+
+
 def _config_file(monkeypatch, tmp_path, payload):
     """Write payload as {AMR_HOME}/config.json and point AMR_HOME at it."""
     home = tmp_path / "amr-home"
@@ -83,8 +88,7 @@ def test_parse_opendesign_windows():
 
 def test_parse_opendesign_percent_from_credits():
     data = {"designPlanWindows": [
-        {"kind": "5h", "resetsAt": None,
-         "remainingCredits": "25000", "limitCredits": "50000"},
+        _window("5h", "25000"),
     ]}
     _, windows, balances = opendesign.parse_opendesign(data, NOW)
     assert windows[0].used_percent == pytest.approx(50.0)
@@ -109,8 +113,7 @@ def test_parse_opendesign_percent_is_clamped(remaining, limit, expected):
 def test_parse_opendesign_unknown_kind_is_ignored():
     data = {"designPlanWindows": [
         {"kind": "1m", "remainingCredits": "0", "limitCredits": "100"},
-        {"kind": "5h", "resetsAt": None,
-         "remainingCredits": "40000", "limitCredits": "50000"},
+        _window("5h", "40000"),
         {"kind": "monthly", "remainingCredits": "0", "limitCredits": "100"},
     ]}
     _, windows, _ = opendesign.parse_opendesign(data, NOW)
@@ -144,10 +147,7 @@ def test_parse_opendesign_no_windows_is_error(data):
 ])
 def test_parse_opendesign_invalid_credits_window_is_skipped(entry):
     """壊れた窓はその窓だけ飛ばす。有効な窓が残ればエラーにしない。"""
-    data = {"designPlanWindows": [entry, {
-        "kind": "7d", "resetsAt": None,
-        "remainingCredits": "100000", "limitCredits": "150000",
-    }]}
+    data = {"designPlanWindows": [entry, _window("7d", "100000", "150000")]}
     _, windows, _ = opendesign.parse_opendesign(data, NOW)
     assert [w.id for w in windows] == ["opendesign:weekly"]
 
@@ -163,12 +163,9 @@ def test_parse_opendesign_all_windows_invalid_is_error(entry):
 
 def test_parse_opendesign_duplicate_kind_keeps_first():
     data = {"designPlanWindows": [
-        {"kind": "5h", "resetsAt": None,
-         "remainingCredits": "40000", "limitCredits": "50000"},
-        {"kind": "5h", "resetsAt": None,
-         "remainingCredits": "0", "limitCredits": "50000"},
-        {"kind": "7d", "resetsAt": None,
-         "remainingCredits": "100000", "limitCredits": "150000"},
+        _window("5h", "40000"),
+        _window("5h", "0"),
+        _window("7d", "100000", "150000"),
     ]}
     _, windows, _ = opendesign.parse_opendesign(data, NOW)
     assert [w.id for w in windows] == ["opendesign:5h", "opendesign:weekly"]
@@ -179,8 +176,7 @@ def test_parse_opendesign_invalid_duplicate_does_not_block_valid():
     """先の壊れたエントリは飛ばし、あとの有効な同じ kind を採る。"""
     data = {"designPlanWindows": [
         {"kind": "5h", "remainingCredits": "abc", "limitCredits": "50000"},
-        {"kind": "5h", "resetsAt": None,
-         "remainingCredits": "40000", "limitCredits": "50000"},
+        _window("5h", "40000"),
     ]}
     _, windows, _ = opendesign.parse_opendesign(data, NOW)
     assert [w.id for w in windows] == ["opendesign:5h"]
@@ -190,8 +186,7 @@ def test_parse_opendesign_invalid_duplicate_does_not_block_valid():
 def test_parse_opendesign_non_dict_entry_is_skipped():
     data = {"designPlanWindows": [
         "junk",
-        {"kind": "5h", "resetsAt": None,
-         "remainingCredits": "50000", "limitCredits": "50000"},
+        _window("5h", "50000"),
     ]}
     _, windows, _ = opendesign.parse_opendesign(data, NOW)
     assert [w.key for w in windows] == ["5h"]
@@ -217,8 +212,7 @@ def test_parse_opendesign_null_resets_at():
 ])
 def test_parse_opendesign_plan_tier_names_the_plan(tier, name):
     data = {"plan": {"tier": tier}, "designPlanWindows": [
-        {"kind": "5h", "resetsAt": None,
-         "remainingCredits": "50000", "limitCredits": "50000"},
+        _window("5h", "50000"),
     ]}
     parsed, _, _ = opendesign.parse_opendesign(data, NOW)
     assert parsed == name
@@ -226,8 +220,7 @@ def test_parse_opendesign_plan_tier_names_the_plan(tier, name):
 
 def test_parse_opendesign_invalid_balance_is_dropped():
     data = {"wallet": {"balanceUsd": "not-a-number"}, "designPlanWindows": [
-        {"kind": "5h", "resetsAt": None,
-         "remainingCredits": "50000", "limitCredits": "50000"},
+        _window("5h", "50000"),
     ]}
     _, windows, balances = opendesign.parse_opendesign(data, NOW)
     assert len(windows) == 1
@@ -439,11 +432,7 @@ def test_fetch_requests_workspace_then_snapshot(monkeypatch):
 
     usage = opendesign.fetch(NOW)
 
-    assert calls[0]["url"] == (
-        "https://amr-api.open-design.ai/api/v1/workspaces/current")
-    assert calls[1]["url"] == (
-        "https://amr-api.open-design.ai/api/v1/workspaces/ws-dummy"
-        "/billing/snapshot")
+    assert [call["url"] for call in calls] == [CURRENT_URL, SNAPSHOT_URL]
     for call in calls:
         assert call["headers"]["Authorization"] == "Bearer env-dummy"
         assert call["headers"]["Accept"] == "application/json"
@@ -622,6 +611,12 @@ def _patch_open(monkeypatch, handler):
     return calls
 
 
+def _http_error(code, message="err"):
+    def handler(url, count):
+        return urllib.error.HTTPError(url, code, message, None, None)
+    return handler
+
+
 def _ok(url: str):
     return {"workspaceId": "ws-dummy"} if url.endswith("/workspaces/current") \
         else SNAPSHOT
@@ -668,10 +663,7 @@ def test_fetch_second_503_is_failure_without_extra_retry(monkeypatch):
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
     sleeps = _record_sleep(monkeypatch)
 
-    def handler(url, count):
-        return urllib.error.HTTPError(url, 503, "err", None, None)
-
-    calls = _patch_open(monkeypatch, handler)
+    calls = _patch_open(monkeypatch, _http_error(503))
     with pytest.raises(urllib.error.HTTPError) as excinfo:
         opendesign.fetch(NOW)
     assert excinfo.value.code == 503
@@ -684,10 +676,7 @@ def test_fetch_does_not_retry_401(monkeypatch):
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
     sleeps = _record_sleep(monkeypatch)
 
-    def handler(url, count):
-        return urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
-
-    calls = _patch_open(monkeypatch, handler)
+    calls = _patch_open(monkeypatch, _http_error(401, "Unauthorized"))
     with pytest.raises(CredentialError):
         opendesign.fetch(NOW)
     assert len(calls) == 1
@@ -699,10 +688,7 @@ def test_fetch_does_not_retry_other_4xx(monkeypatch, code):
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
     sleeps = _record_sleep(monkeypatch)
 
-    def handler(url, count):
-        return urllib.error.HTTPError(url, code, "err", None, None)
-
-    calls = _patch_open(monkeypatch, handler)
+    calls = _patch_open(monkeypatch, _http_error(code))
     with pytest.raises(urllib.error.HTTPError):
         opendesign.fetch(NOW)
     assert len(calls) == 1
@@ -752,10 +738,7 @@ def test_fetch_all_classifies_auth_failure_as_relogin(monkeypatch, code):
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
     _record_sleep(monkeypatch)
 
-    def handler(url, count):
-        return urllib.error.HTTPError(url, code, "Denied", None, None)
-
-    _patch_open(monkeypatch, handler)
+    _patch_open(monkeypatch, _http_error(code, "Denied"))
     usage = providers.fetch_all(NOW, enabled={"opendesign"})[0]
     assert usage.error_kind == _base.ErrorKind.RELOGIN.value
     assert "vela login" in usage.error       # 従来の短い理由のまま
@@ -767,10 +750,7 @@ def test_fetch_all_classifies_second_502_failure_as_transient(monkeypatch):
     monkeypatch.setenv("VELA_CONTROL_KEY", "env-dummy")
     _record_sleep(monkeypatch)
 
-    def handler(url, count):
-        return urllib.error.HTTPError(url, 502, "err", None, None)
-
-    _patch_open(monkeypatch, handler)
+    _patch_open(monkeypatch, _http_error(502))
     usage = providers.fetch_all(NOW, enabled={"opendesign"})[0]
     assert usage.error == "HTTP 502"          # 既存判定の互換
     assert usage.error_kind == _base.ErrorKind.TRANSIENT.value

@@ -569,7 +569,7 @@ def test_hooks_default_events_exclude_desktop_only_notifications(tmp_path):
     assert [payload["kind"] for payload in payloads] == ["status"]
 
 
-@pytest.mark.parametrize("change", ["argv", "events"])
+@pytest.mark.parametrize("change", ["argv", "events", "invalidate"])
 def test_config_change_discards_unstarted_previous_generation(tmp_path, monkeypatch, change):
     script = _write_executable(tmp_path / "hook.sh", "exit 0\n")
     replacement = _write_executable(tmp_path / "replacement.sh", "exit 0\n")
@@ -614,10 +614,14 @@ def test_config_change_discards_unstarted_previous_generation(tmp_path, monkeypa
 
         if change == "argv":
             cfg.hooks.argv = [str(replacement)]
-        else:
+        elif change == "events":
             cfg.hooks.events = ["reset"]
-        runner.handle_status(cfg, {"cards": [exhausted]}, {"cards": [exhausted]},
-                             NOW + timedelta(seconds=3))
+        else:
+            runner.invalidate()
+            assert len(runner.dispatcher._queue) == 0
+        if change != "invalidate":
+            runner.handle_status(cfg, {"cards": [exhausted]}, {"cards": [exhausted]},
+                                 NOW + timedelta(seconds=3))
         release_first.set()
         assert runner.dispatcher.wait_idle(3.0) is True
     finally:
@@ -747,59 +751,6 @@ def test_close_stops_running_hook(tmp_path):
         assert hooks_mod.process.exit_code(proc) is not None
     finally:
         dispatcher.close()
-
-
-def test_config_reload_invalidate_discards_unstarted_generation_immediately(monkeypatch, tmp_path):
-    script = _write_executable(tmp_path / "hook.sh", "exit 0\n")
-    cfg, runner = _runner(tmp_path, script)
-    started = []
-    release_first = threading.Event()
-
-    class FakeStdin:
-        def write(self, data):
-            pass
-
-        def close(self):
-            pass
-
-    class FakeProc:
-        def __init__(self, index):
-            self.index = index
-            self.stdin = FakeStdin()
-
-    def fake_start(popen, argv, **kwargs):
-        proc = FakeProc(len(started) + 1)
-        started.append((argv, proc))
-        return proc
-
-    def fake_wait_exit(proc, timeout):
-        if proc.index == 1:
-            assert release_first.wait(2.0)
-        return 0
-
-    monkeypatch.setattr(hooks_mod.process, "start", fake_start)
-    monkeypatch.setattr(hooks_mod.process, "wait_exit", fake_wait_exit)
-    exhausted = dict(OVER_CARD, status="exhausted")
-    try:
-        runner.handle_status(cfg, {"cards": [GO_CARD]}, {"cards": [GO_CARD]}, NOW)
-        assert runner.dispatcher.wait_idle(2.0) is True
-        runner.handle_status(cfg, {"cards": [GO_CARD]}, {"cards": [OVER_CARD]},
-                             NOW + timedelta(seconds=1))
-        assert _wait_until(lambda: len(started) == 1)
-        runner.handle_status(cfg, {"cards": [OVER_CARD]}, {"cards": [exhausted]},
-                             NOW + timedelta(seconds=2))
-        assert _wait_until(lambda: len(runner.dispatcher._queue) == 1)
-
-        # 設定ファイルの再読込を検知した時点 (次の status 保存前) に未開始分を捨てる。
-        runner.invalidate()
-        assert len(runner.dispatcher._queue) == 0
-        release_first.set()
-        assert runner.dispatcher.wait_idle(3.0) is True
-    finally:
-        release_first.set()
-        runner.close()
-
-    assert len(started) == 1  # 実行中だったものだけ。未開始の旧世代は起動しない
 
 
 def test_close_after_lock_before_start_never_starts_process(monkeypatch, tmp_path):

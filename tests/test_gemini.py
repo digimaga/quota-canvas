@@ -19,7 +19,6 @@ import shutil
 import signal
 import stat
 import subprocess
-import sys
 import tempfile
 import textwrap
 import time
@@ -33,6 +32,7 @@ import tomllib
 
 from quotacanvas import providers
 from quotacanvas.providers import gemini
+from test_refresh_support import assert_atexit_registration
 
 # conftest の autouse が _read_entry を塞ぐので、キーチェーンを使うテストでは
 # このモジュールで本物に戻す
@@ -1258,44 +1258,8 @@ def test_detect_all_reports_gemini(real_keychain, fake_agy, monkeypatch):
 # トークンの更新は agy 自身が行うが、"off" への切り替えと終了時 (atexit) には
 # 走っている agy を止め直す (claude / grok / codex と同じ形)。
 
-# import 時の atexit.register を確認する隔離 subprocess 用スクリプト (claude /
-# grok / codex のテストと同じもの): atexit.register を spy に差し替えてから
-# モジュールを import し、_kill_running_child が登録されたかを JSON で出力する。
-_ATEXIT_SPY = textwrap.dedent("""
-    import atexit, json, sys
-    registered = []
-    real_register = atexit.register
-    def spy(func=None, *args, **kwargs):
-        registered.append(func)
-        return func
-    atexit.register = spy
-    try:
-        mod = __import__(sys.argv[1], fromlist=["*"])
-    finally:
-        atexit.register = real_register
-    print(json.dumps({
-        "registered": [str(getattr(f, "__module__", None)) + ":"
-                       + str(getattr(f, "__qualname__", repr(f)))
-                       for f in registered],
-        "target_index": [i for i, f in enumerate(registered)
-                         if f is getattr(mod, "_kill_running_child", None)],
-    }))
-""")
-
-_SRC_ROOT = Path(gemini.__file__).resolve().parents[2]
-
-
 def test_atexit_register_is_executed_on_import():
-    """import 時の `atexit.register(_kill_running_child)` を隔離 subprocess で
-    確かめる (register 行が消えたら赤くなる)。"""
-    name = "quotacanvas.providers.gemini"
-    proc = subprocess.run([sys.executable, "-c", _ATEXIT_SPY, name],
-                          capture_output=True, text=True,
-                          env=dict(os.environ, PYTHONPATH=str(_SRC_ROOT)), timeout=120)
-    assert proc.returncode == 0, proc.stderr
-    report = json.loads(proc.stdout.splitlines()[-1])
-    assert name + ":_kill_running_child" in report["registered"]  # 登録されている
-    assert report["target_index"]  # 登録されたのは本体の _kill_running_child そのもの
+    assert_atexit_registration(gemini, "quotacanvas.providers.gemini")
 
 
 def test_kill_running_child_kills_alive_agy(monkeypatch):

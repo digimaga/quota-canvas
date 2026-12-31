@@ -57,23 +57,24 @@ def _fetch_result(now=None):
             ProviderUsage("grok", "Grok", [], "HTTP 401", now)]
 
 
-# --------------------------------------------------------- 新しい status.json
-
-def test_pick_uses_fresh_status_json(monkeypatch, capsys, tmp_path):
-    path = _status_file(tmp_path, NOW)
+def _fresh_status_without_fetch(monkeypatch, tmp_path, updated_at=NOW, recommendation=REC):
+    path = _status_file(tmp_path, updated_at, recommendation=recommendation)
     monkeypatch.setattr(cli, "STATUS_PATH", path)
     monkeypatch.setattr(providers, "fetch_all",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("取得しない")))
+
+
+# --------------------------------------------------------- 新しい status.json
+
+def test_pick_uses_fresh_status_json(monkeypatch, capsys, tmp_path):
+    _fresh_status_without_fetch(monkeypatch, tmp_path)
     rc, out = _run(monkeypatch, capsys, _argv(tmp_path))
     assert rc == 0
     assert out.strip() == REC["text"]
 
 
 def test_pick_json_prints_recommendation_as_is(monkeypatch, capsys, tmp_path):
-    path = _status_file(tmp_path, NOW)
-    monkeypatch.setattr(cli, "STATUS_PATH", path)
-    monkeypatch.setattr(providers, "fetch_all",
-                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("取得しない")))
+    _fresh_status_without_fetch(monkeypatch, tmp_path)
     rc, out = _run(monkeypatch, capsys, _argv(tmp_path, "--json"))
     assert rc == 0
     assert json.loads(out) == REC
@@ -130,10 +131,7 @@ def test_pick_refetches_when_status_is_stale(monkeypatch, capsys, tmp_path):
 def test_pick_accepts_status_just_under_20_minutes(monkeypatch, capsys, tmp_path):
     # NOW は読み込み時の時刻。全体実行で数分たつと 19 分前が 20 分を超えるので、
     # 判定に使う実時刻に近い今の時刻から数える。
-    path = _status_file(tmp_path, datetime.now(UTC) - timedelta(minutes=19))
-    monkeypatch.setattr(cli, "STATUS_PATH", path)
-    monkeypatch.setattr(providers, "fetch_all",
-                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("取得しない")))
+    _fresh_status_without_fetch(monkeypatch, tmp_path, datetime.now(UTC) - timedelta(minutes=19))
     rc, out = _run(monkeypatch, capsys, _argv(tmp_path))
     assert rc == 0
     assert out.strip() == REC["text"]
@@ -157,20 +155,14 @@ def test_status_recommendation_at_exactly_20_minutes_is_stale(tmp_path):
 
 def test_pick_json_none_when_nothing_usable(monkeypatch, capsys, tmp_path):
     # 新しい status.json に推奨が無ければ取得せず {"recommendation": null}
-    path = _status_file(tmp_path, NOW, recommendation=None)
-    monkeypatch.setattr(cli, "STATUS_PATH", path)
-    monkeypatch.setattr(providers, "fetch_all",
-                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("取得しない")))
+    _fresh_status_without_fetch(monkeypatch, tmp_path, recommendation=None)
     rc, out = _run(monkeypatch, capsys, _argv(tmp_path, "--json"))
     assert rc == 0
     assert json.loads(out) == {"recommendation": None}
 
 
 def test_pick_fresh_status_lacks_recommendation_without_refetch(monkeypatch, capsys, tmp_path):
-    path = _status_file(tmp_path, NOW, recommendation=None)
-    monkeypatch.setattr(cli, "STATUS_PATH", path)
-    monkeypatch.setattr(providers, "fetch_all",
-                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("取得しない")))
+    _fresh_status_without_fetch(monkeypatch, tmp_path, recommendation=None)
     rc, out = _run(monkeypatch, capsys, _argv(tmp_path))
     assert rc == 0
     assert out.strip() == "いまおすすめのサービスはありません"
