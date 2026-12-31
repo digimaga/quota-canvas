@@ -1,6 +1,6 @@
-"""Gemini: Antigravity CLI (agy) の /usage で Google AI Ultra などの利用枠を取得する。
+"""Gemini: Antigravity CLI (agy) で Google AI Ultra などの利用枠を取得する。
 
-`agy -p "/usage" --output-format json` はモデルを呼ばず (トークン 0) 枠の残量を
+1.5.22 以上では `agy usage --json`、それ未満では `agy -p "/usage" --output-format json` で枠の残量を
 1 つの JSON で返す (stdout。stderr にはログが出ることがある)。窓のバケットは
 グループ名ではなく bucket の id で識別する (名前は将来変わりうる。未知の id
 は無視):
@@ -75,6 +75,7 @@ PRINT_TIMEOUT = "90s"                # agy 自身に渡す印刷モードの上�
 # /usage を使える最小の版。これより古い版は、スラッシュコマンド指定をモデルへの
 # プロンプトに変えてしまうことがある (版が読めないときも実行しない)。
 MIN_USAGE_VERSION = (1, 1, 11)
+JSON_USAGE_VERSION = (1, 5, 22)
 # agy が認証切れのときにブラウザを開かないよう、PATH 先頭に置く失敗スタブ。
 BROWSER_STUBS = ("open", "xdg-open")
 # stdout はこのバイト数までしか読まない (壊れた応答でメモリを食い尽くさない)。
@@ -310,8 +311,7 @@ def _agy_version(agy: str, env: Dict[str, str]) -> Optional[Tuple[int, int, int]
 
 
 def _agy_usage(timeout: float = USAGE_TIMEOUT) -> Dict[str, Any]:
-    """`agy -p "/usage" --output-format json --print-timeout 90s` を実行し、
-    command.data を返す。
+    """版に応じて `agy usage --json` または従来の /usage を一度実行する。
 
     実行前に `agy --version` で版を確かめ、1.1.11 未満・不明なら /usage を
     実行しない (古い版はスラッシュコマンド指定をモデルへのプロンプトに変えて
@@ -342,10 +342,10 @@ def _agy_usage(timeout: float = USAGE_TIMEOUT) -> Dict[str, Any]:
         child_env["PATH"] = stub_dir + os.pathsep + env.get("PATH", "")
         child_env["BROWSER"] = os.path.join(stub_dir, "open")
         try:
-            stdout = _run_agy(
-                [agy, "-p", "/usage", "--output-format", "json",
-                 "--print-timeout", PRINT_TIMEOUT],
-                child_env, timeout)
+            argv = ([agy, "usage", "--json"] if version >= JSON_USAGE_VERSION else
+                    [agy, "-p", "/usage", "--output-format", "json",
+                     "--print-timeout", PRINT_TIMEOUT])
+            stdout = _run_agy(argv, child_env, timeout)
         except BaseException:
             if _child is not None:
                 # 子孫を止められたか確認できない (_child に残っている): スタブを
@@ -359,14 +359,20 @@ def _agy_usage(timeout: float = USAGE_TIMEOUT) -> Dict[str, Any]:
         data = json.loads(stdout.decode("utf-8", "replace"))
     except ValueError:
         raise CredentialError(t("providers.gemini.agy_invalid")) from None
-    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+    if not isinstance(data, dict):
         raise CredentialError(t("providers.gemini.agy_invalid"))
-    if data["status"] != "SUCCESS":
+    if "status" in data and data["status"] != "SUCCESS":
         log.info("agy /usage が成功しなかった")
         raise CredentialError(t("providers.gemini.agy_failed")) from None
     command = data.get("command")
-    payload = command.get("data") if isinstance(command, dict) else None
-    if not isinstance(payload, dict):
+    if "command" in data and (not isinstance(command, dict) or "status" not in data):
+        raise CredentialError(t("providers.gemini.agy_invalid"))
+    payload = command.get("data") if isinstance(command, dict) else data
+    if (isinstance(payload, dict) and
+            (payload.get("disabled") is True or
+             ("status" in payload and payload["status"] != "SUCCESS"))):
+        raise CredentialError(t("providers.gemini.agy_failed"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("groups"), list):
         raise CredentialError(t("providers.gemini.agy_invalid"))
     return payload
 
@@ -394,6 +400,24 @@ def _tier_name(assist: Dict[str, Any], key: str) -> Optional[str]:
     return name.strip()
 
 
+def _remaining_fraction(value: Any) -> Any:
+    """入れ子の残量から数値を探す。無効な枝の値は採用しない。"""
+    if not isinstance(value, dict) or value.get("disabled") is True:
+        return None
+    if "status" in value and value["status"] != "SUCCESS":
+        return None
+    for key in ("remaining_fraction", "remainingFraction"):
+        if key in value:
+            return value[key]
+    for key in ("remaining", "quota", "extra"):
+        child = value.get(key)
+        if isinstance(child, dict):
+            result = _remaining_fraction(child)
+            if result is not None:
+                return result
+    return None
+
+
 def parse_usage(payload: Dict[str, Any]) -> List[Window]:
     """窓のリスト (指定順) from the agy /usage command.data。
 
@@ -405,7 +429,8 @@ def parse_usage(payload: Dict[str, Any]) -> List[Window]:
     buckets: Dict[str, Dict[str, Any]] = {}
     groups = payload.get("groups") if isinstance(payload, dict) else None
     for group in groups or []:
-        if not isinstance(group, dict):
+        if (not isinstance(group, dict) or group.get("disabled") is True or
+                ("status" in group and group["status"] != "SUCCESS")):
             continue
         for bucket in group.get("buckets") or []:
             if not isinstance(bucket, dict):
@@ -431,14 +456,14 @@ def parse_usage(payload: Dict[str, Any]) -> List[Window]:
         bucket = buckets.get(bid)
         if bucket is None:
             continue  # 未知の id ではなく、この環境では出てこないバケット
-        remaining = bucket.get("remaining_fraction")
+        remaining = _remaining_fraction(bucket)
         if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
             continue
         remaining = finite_number(remaining)  # NaN / inf はクランプの前に弾く
         used = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
         label = t(msg_key) if msg_key else (literal or key)
         windows.append(Window("gemini", key, label, used,
-                              _parse_iso(bucket.get("reset_time")),
+                              _parse_iso(bucket.get("reset_time", bucket.get("resetTime"))),
                               timedelta(seconds=seconds)))
     return windows
 

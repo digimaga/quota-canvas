@@ -1379,3 +1379,64 @@ def test_gemini_refresh_documentation_describes_off_behavior():
         assert 'agy 自身' in section
         assert '"off"' in section
         assert '停止を試み' in section
+
+
+@pytest.mark.parametrize("version,expected", [
+    (b"1.5.21", ["-p", "/usage", "--output-format", "json", "--print-timeout", "90s"]),
+    (b"1.5.22", ["usage", "--json"]),
+    (b"1.6.0", ["usage", "--json"]),
+])
+def test_usage_command_depends_on_version(monkeypatch, fake_agy, version, expected):
+    fake = FakeAgy(monkeypatch, [json.dumps({"groups": USAGE_GROUPS}).encode()],
+                   version=version)
+    assert gemini._agy_usage()["groups"] == USAGE_GROUPS
+    assert len(fake.usage_calls) == 1
+    assert fake.usage_calls[0][0][1:] == expected
+    assert fake.usage_procs[0].comm_timeouts == [gemini.USAGE_TIMEOUT]
+
+
+@pytest.mark.parametrize("body", [
+    {"status": "ERROR", "groups": USAGE_GROUPS},
+    {"disabled": True, "groups": USAGE_GROUPS},
+    {"status": "SUCCESS", "command": {"data": {"status": "ERROR", "groups": USAGE_GROUPS}}},
+    {"status": "ERROR", "command": {"data": {"groups": USAGE_GROUPS}}},
+    {"command": {"data": {"groups": USAGE_GROUPS}}},
+])
+def test_new_usage_failure_never_retries(monkeypatch, fake_agy, body):
+    fake = FakeAgy(monkeypatch, [json.dumps(body).encode()], version=b"1.5.22")
+    with pytest.raises(gemini.CredentialError):
+        gemini._agy_usage()
+    assert len(fake.usage_calls) == 1
+
+
+def test_new_usage_wrapped_response(monkeypatch, fake_agy):
+    fake = FakeAgy(monkeypatch, [_agy_stdout()], version=b"1.5.22")
+    assert gemini._agy_usage()["groups"] == USAGE_GROUPS
+    assert fake.usage_calls[0][0][1:] == ["usage", "--json"]
+
+
+def test_parse_new_usage_nested_remaining_and_camel_reset():
+    groups = [{"buckets": [
+        {"id": "gemini-weekly", "metadata": {"remainingFraction": 1},
+         "extra": {"remaining": {"remainingFraction": 0}},
+         "resetTime": "2026-11-01T08:47:07Z"},
+        {"id": "gemini-5h", "remainingFraction": 0.5,
+         "reset_time": "2026-10-25T13:47:07Z"},
+        {"id": "3p-weekly", "disabled": True, "remainingFraction": 0.4},
+        {"id": "3p-5h", "remaining": {"disabled": True, "remainingFraction": 0.1}},
+    ]}]
+    weekly, five = gemini.parse_usage({"groups": groups})
+    assert (weekly.id, weekly.used_percent, weekly.resets_at) == ("gemini:weekly", 100.0, RESET_WEEKLY)
+    assert (five.id, five.used_percent, five.resets_at) == ("gemini:5h", 50.0, RESET_5H)
+
+
+def test_parse_new_usage_skips_disabled_failed_and_missing_values():
+    groups = [
+        {"disabled": True, "buckets": [{"id": "gemini-weekly", "remainingFraction": 0.1}]},
+        {"status": "ERROR", "buckets": [{"id": "gemini-5h", "remainingFraction": 0.1}]},
+        {"buckets": [
+            {"id": "3p-weekly", "status": "ERROR", "remainingFraction": 0.1},
+            {"id": "3p-5h", "remaining": {}},
+        ]},
+    ]
+    assert gemini.parse_usage({"groups": groups}) == []
