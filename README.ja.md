@@ -2,7 +2,7 @@
 
 [English](README.md) | 日本語
 
-Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / OpenCode Go / Devin / Muse / OpenDesign / Command Code の利用枠の残量とペースを、Mac のデスクトップやメニューバー、または任意の TURZX 9.2" USB 画面に表示する macOS アプリ。
+Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / Kimi Code / OpenCode Go / Devin / Muse / OpenDesign / Command Code の利用枠の残量とペースを、Mac のデスクトップやメニューバー、または任意の TURZX 9.2" USB 画面に表示する macOS アプリ。
 
 ![macOS のデスクトップに埋め込んだ QuotaCanvas のパネル](docs/images/desktop-ja.png)
 
@@ -16,7 +16,7 @@ Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / OpenCode G
 - 利用ペース、枯渇予測、履歴を表示する。
 - 公式 status ページ（Claude / OpenAI(Codex) / Gemini）の障害を、サービス名の横の小さな印で知らせる。情報提供だけで、振り分けや推薦の判定は変えない。
 - 手動配置にカレンダーパネル（≥ 1 日の窓のリセット日に印、週の始まりは日曜 / 月曜から選択）を置ける。
-- 2 段の小パネルに 2 本目の細いバーを出せる。レイアウト設定でパネルごとに表示の有無と窓を選べる（自動はメインより短い窓を選び、メインが 1 日未満なら最短の 1 日以上の窓＝週間など）。既定では OpenCode Go・OpenDesign Go・Gemini・Devin で表示。2 本目に長い窓を出していてその方が状態が悪いときは、カードのバッジもそちらに合わせる。
+- 2 段の小パネルに 2 本目の細いバーを出せる。レイアウト設定でパネルごとに表示の有無と窓を選べる（自動はメインより短い窓を選び、メインが 1 日未満なら最短の 1 日以上の窓＝週間など）。既定では OpenCode Go・OpenDesign Go・Gemini・Devin・Kimi Code で表示。2 本目に長い窓を出していてその方が状態が悪いときは、カードのバッジもそちらに合わせる。
 - Claude Code / Codex プラグインで、残量とペースに基づく AI ワーカーの振り分けを支援する（上級者向け）。
 
 ## 対応サービス
@@ -31,13 +31,14 @@ Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / OpenCode G
 | OpenRouter | API キーの利用枠または利用額 / 上限残額、取得できる場合はアカウントのクレジット残高 | キーチェーンの API キーまたは `OPENROUTER_API_KEY` |
 | DeepSeek | アカウント残高 | キーチェーンの API キーまたは `DEEPSEEK_API_KEY` |
 | Kimi | グローバル版 USD アカウント残高 | キーチェーンの Moonshot API キーまたは `MOONSHOT_API_KEY` |
+| Kimi Code | 5 時間枠と、会員全体で共有する月間枠。週間枠は API が値を返すときだけ（初期状態はオフ） | キーチェーンの Kimi Code API キーまたは `KIMI_CODE_API_KEY` |
 | OpenCode Go | 5 時間・週間・30 日の利用枠 | キーチェーンの API キー、`OPENCODE_API_KEY`、または opencode CLI のログイン（`~/.local/share/opencode/auth.json`） |
 | Devin | 日次・週間の利用枠と、取得できる場合は追加利用残高 | キーチェーンの API キー、Devin CLI のログイン（`~/.local/share/devin/credentials.toml`）、または Devin デスクトップアプリのログイン（`state.vscdb`） |
 | Muse | 週間の利用枠と追加トークン残量 | メニューバーアプリ内の muse.ai ログイン（WebKit セッション。アプリが 5 分ごとに取得） |
 | OpenDesign | 5 時間・7 日の利用枠と、取得できる場合は残高（USD） | OpenDesign CLI のログイン（`vela login`、`~/.amr/config.json`）または `VELA_CONTROL_KEY` |
 | Command Code | 5 時間・週間・月間（課金期間のクレジットのプール）の利用枠と、ある場合は追加購入・無料クレジットの残り | キーチェーン、環境変数 `COMMANDCODE_API_KEY`、または `cmd login` のログイン（`~/.commandcode/auth.json`） |
 
-OpenRouter / DeepSeek / Kimi は公開 API 仕様に基づく実装で、実アカウントでは未検証。詳しくは[認証情報](#認証情報)を参照。
+OpenRouter / DeepSeek / Kimi / Kimi Code は公開 API 仕様に基づく実装で、実アカウントでは未検証。詳しくは[認証情報](#認証情報)を参照。
 
 ## DMG からインストール
 
@@ -58,6 +59,15 @@ Apple Silicon、macOS 14 以上に対応。Homebrew や Python のインスト�
 DMG をビルドするには Swift Command Line Tools を用意し、`cd app && ./scripts/build.sh && ./scripts/make-dmg.sh` を実行する。成果物は `app/build/` に作られる。エンジンを同梱しない開発用ビルドは `./scripts/build.sh --no-engine`。
 
 アンインストールは、設定で「エンジンを常駐させる」をオフにしてからアプリを削除する。オフにせず削除した場合は `~/Library/LaunchAgents/com.digimaga.quota-canvas.app*.plist` の各ラベルを `launchctl bootout` で停止してから plist を削除する。
+
+### v0.5.2 の主な変更
+
+- Kimi Code の利用枠に対応した。5 時間枠と会員全体で共有する月間枠を表示し、週間枠は API が値を返すときだけ表示する。初期状態はオフ。設定の「サービス」でオンにして接続先の地域を選び、Kimi Code 専用のキー（Moonshot のキーとは別）を入れる。
+- Antigravity CLI 1.5.22 以上は `agy usage --json` で読み、それより古い対応版は従来の `/usage` を使う。
+- GLM の不正なリセット時刻や、あり得ないリセット時刻は表示しない。
+- Codex の週間使用率がリセット前に急に 0% 近くまで下がった場合は、測り直して確認できてから反映する。
+- 使用率が欠けた枠を 0% とみなさない。直前の正常な値は、別のアカウントへ引き継がない。
+- 応答を使えないとき、Grok は対応版の CLI に限り `grok usage --json` を予備に使える。Claude は API の応答が不整合な場合に限り、CLI の `/usage` を予備に使える。[ステータスライン](#claude-のステータスライン任意)から渡した値は参考表示に使う。
 
 ### v0.5.1 の主な変更
 
@@ -132,6 +142,7 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 .venv/bin/quota-canvas set-key openrouter       # OpenRouter の API キー
 .venv/bin/quota-canvas set-key deepseek         # DeepSeek の API キー
 .venv/bin/quota-canvas set-key kimi             # Moonshot の API キー
+.venv/bin/quota-canvas set-key kimicode         # Kimi Code のキー
 .venv/bin/quota-canvas set-key opencode         # OpenCode Go の API キー
 .venv/bin/quota-canvas set-key devin            # Devin（Windsurf）の API キー
 .venv/bin/quota-canvas pick                     # 今使う先を 1 行で表示（--json も可）
@@ -177,14 +188,29 @@ Screen().show(pil_image)   # 1920×462 の横長画像
 - Claude はキーチェーン `Claude Code-credentials`、Codex は `~/.codex/auth.json`、Grok は `~/.grok/auth.json` を読む。GLM はキーチェーン `quota-canvas/glm`（`set-key glm` またはアプリの設定で保存）か環境変数 `ZAI_API_KEY` を読む。キーチェーンのキーが最優先。
 - `QUOTA_CANVAS_DISABLE_KEYCHAIN=1` を設定すると、キーチェーンの読み出し・書き込み・削除を停止する。タイムアウトやアクセス失敗の後は、実行中のプロセスで該当項目の読み出しを 6 時間休止する。`security` コマンドを起動できない場合は全項目が対象。項目が見つからないだけなら休止しない。
 - トークンの更新は各 CLI に任せる。Claude は既定の `providers.claude.token_refresh = "cli"` で、期限切れ間近または HTTP 401/403 のとき CLI の `/status` を PTY で開く。モデルへは質問せず利用枠を使わない（通常は 30 分に 1 回まで。更新されずに終わったときだけ短い再試行あり）。PTY を使えない、または確認のダイアログが出たときは `claude -p` に切り替えず失敗する（ただし `/status` 送信後に expiresAt が進んでいれば成功）。`"exec"` を明示したときだけ従来の `claude -p` で更新する（利用枠をわずかに使う）。`"off"` なら自動更新せず、401/403 では Claude の起動を促す。Codex は既定の `providers.codex.token_refresh = "cli"` で、auth.json が無いときまたは OAuth が 401/403 のとき `codex app-server` の account/read と rateLimits/read へ退避し、モデルを呼ばない。`"exec"` を明示したときだけ従来の `codex exec … ok`（枠を少し使う）で、`"off"` なら CLI を起動しない。Grok の `providers.grok.token_refresh` は期限切れまたは HTTP 401/403 のとき枠を使わない `grok models` を実行する。Grok の応答で内訳が使用量を報告しているのに本体の `creditUsagePercent` が欠けているときは、0% と偽らず取得失敗として扱う。
+- Claude が CLI の `/usage` を PTY で開くことがあるのは、利用量 API の応答が不整合で、`token_refresh` が `"cli"` か `"exec"` の場合だけ。通信断、HTTP 429、5xx では `/usage` を起動しない。ステータスラインの値は参考表示で、自動の振り分けには使わない。Grok の billing の応答を使えないときは、`providers.grok.token_refresh = "cli"` と明記した場合に限り、Grok CLI 2.x の `grok usage --json` を 1 回試す。
 - Claude の OAuth 利用量には、Opus・Sonnet・scoped model などモデル別の週間窓も含まれることがあります。これらは使い切ると Claude の利用を止めるため、振り分けと「今使う先」の判定材料に残します。Routines の週間窓はカードに表示しますが、Claude Code のコーディング枠ではないため、既定ワーカー・`claude:*`・「今使う先」では使いません（`[routing.workers]` で `claude:weekly_routines` を明示したときだけ判定に使います）。`seven_day_oauth_apps` は `seven_day` 自体が無い応答のときだけ通常の週間窓の fallback で、独立した OAuth Apps 窓ではありません。追加利用分と利用可能な Cloud credits は、応答にあるとき残高として表示します。
 - OpenRouter / DeepSeek / Kimi はそれぞれキーチェーン `quota-canvas/openrouter` / `quota-canvas/deepseek` / `quota-canvas/kimi` を優先し、次に環境変数 `OPENROUTER_API_KEY` / `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY` を読む。公開仕様に基づく実装で、実アカウントでは未検証。Kimi はグローバル版 USD API を使う。
+- Kimi Code は Kimi（Moonshot）とは別のサービス。`[providers.kimicode]` の `enabled = true` で有効にし、`region` を `"international"`（`api.kimi.ai`、既定）か `"china"`（`api.kimi.com`）から選ぶ。キーはキーチェーン `quota-canvas/kimicode`、次に `KIMI_CODE_API_KEY` を読む。
 - OpenCode Go はキーチェーン `quota-canvas/opencode`（`set-key opencode` で保存）を優先し、次に環境変数 `OPENCODE_API_KEY`、次に opencode CLI のログイン `~/.local/share/opencode/auth.json` の `opencode-go` エントリの `key` を読む。取得できる窓は `opencode:5h`（5 時間）、`opencode:weekly`（7 日）、`opencode:30d`（30 日）。401/403 はキーが無効か、アカウントに OpenCode Go の契約が無いことを示す。キーが正しいことと、アカウントが OpenCode Go を契約していることを確認する。判定専用の `opencode:free` は `~/.claude/run/opencode-free-exhausted`（環境変数 `QUOTA_CANVAS_OPENCODE_FREE_EXHAUSTED_FILE` で差し替え）を読み、無料枠の制限中は戻る時刻まで使用 100%、制限が無いときは使用 0%・リセットなしの窓になる（この窓だけに結んだワーカーも通常どおり判定される）。
 - Devin はキーチェーン `quota-canvas/devin`（`set-key devin` で保存）を優先し、次に Devin CLI のログイン `~/.local/share/devin/credentials.toml` の `windsurf_api_key`（`api_server_url` が codeium.com・windsurf.com・devin.ai とそのサブドメインの `https://` のときだけ、そのホストを使う）、次に Devin デスクトップアプリの `state.vscdb` の `windsurfAuthStatus` エントリの `apiKey` を読む。取得できる窓は `devin:1d`（日次）と `devin:weekly`（7 日）。`hideDailyQuota` / `hideWeeklyQuota` が true なら対応する窓を出さず、`overageBalanceMicros` があれば追加利用残高（USD）として表示する。401/403 はキーが無効であることを示す。キーが Devin のアカウントのものか確認する。判定専用の `devin:free` は `~/.claude/run/devin-ratelimit`（環境変数 `QUOTA_CANVAS_DEVIN_FREE_LIMIT_FILE` で差し替え）を読み、無料モデルの制限中は戻る時刻まで使用 100%、制限が無いときは使用 0%・リセットなしの窓になる。
 - Muse はメニューバーアプリが必須。エンジンから muse.ai の `fetchSubscriptionAction` への POST は 403 で拒否されるため、アプリが専用 WebKit セッション（設定 → サービス → Muse の「muse.ai にログイン」）で同じ fetch を 5 分ごとに実行し、応答を `quota-canvas muse-ingest` に渡して `muse-usage.json` に書く（本文・Cookie は残さない）。fetch はそのファイルを読むだけ。ファイル無し・`logged_out`・20 分超で取得失敗。Action ID は `quota-canvas muse-action-id` がページの preload / script src の chunk を優先し、8 本ずつ並列に読んで探す（キャッシュ。POST が 401・403・429 以外の 4xx（404・409 など）なら `--refresh` で 1 回取り直す）。429 は従来どおり失敗だが、同じバッチで先に取得済みの ID は捨てない。窓は `muse:weekly`（7 日）。追加トークンは残高行（`追加のトークン 残り NN%`、`currency` は `TOKENS`）。
 - OpenDesign は公式 CLI のログインを読む。環境変数 `VELA_CONTROL_KEY` が最優先（apiUrl は `VELA_API_URL` か既定の `https://amr-api.open-design.ai`）、次に `{AMR_HOME または ~/.amr}/config.json` の `controlKey`（プロファイルは `AMR_PROFILE`、無ければ `"prod"`、それも無ければ唯一のエントリ）。CLI は `npm install -g @powerformer/vela-cli` で入れて `vela login` する。apiUrl は https のみ受け付ける。取得できる窓は `opendesign:5h`（5 時間）と `opendesign:weekly`（7 日）。`wallet.balanceUsd` があれば残高（USD）として表示する。401/403 はログイン切れなので `vela login` でログインし直す。
 - Command Code はキーチェーン `quota-canvas/commandcode`（`set-key commandcode` で保存）を優先し、次に環境変数 `COMMANDCODE_API_KEY`、次に `cmd login` のログイン `~/.commandcode/auth.json` の `apiKey` を読む。公式 CLI の `/usage` と同じ非公式の `alpha` エンドポイント（`/alpha/billing/credits` と `/alpha/billing/subscriptions`。変わる可能性がある）を使う。取得できる窓は `commandcode:5h`・`commandcode:weekly`（ドル建てクレジットの上限。最初のリクエストで開くので、それまでリセット時刻は空）と `commandcode:30d`（プランの月間クレジットを課金期間で使い切るプールとして）。subscriptions が一時的に失敗したときは、同じ API キー・org ですでに読んだ購読が同じ請求期間の途中ならそれだけを使って月間の窓を保つ。401/403 や解約では前回の購読を使わない。追加購入・無料クレジットは USD の残高として出す。401/403 はログイン切れ（`cmd login` し直し）。
-- Gemini は Antigravity CLI の `agy -p "/usage" --output-format json --print-timeout 90s` から取得する。実行前に `agy --version` を確かめ、1.1.11 未満や版を読めないときは `/usage` を実行しない（古い版はスラッシュコマンドをモデルへのプロンプトに変えてしまうことがある）。実行時は `open` / `xdg-open` の一時的な失敗スタブを PATH の先頭に置き、ログイン切れでブラウザが開かないようにする。モデルを呼ばず枠を消費せず、トークンも agy が更新する。`providers.gemini.token_refresh` は旧設定との互換用で現在は使われない。窓は `gemini:weekly`、`gemini:5h`、Antigravity 経由の Claude / GPT の `gemini:claude` と `gemini:claude_5h`、およびプランが返すモデル別の週間枠（`gemini-<モデル名>-wtu-weekly` の形のバケットは `gemini:<モデル名>` になり、`agy` が返したものだけ窓になる。たとえば Argon なら `gemini:argon`）。現在の Google AI Ultra の応答ではモデル別のバケットは返らず（2026-12-10 に確認）、上の窓だけが現れる。プランがモデル別のバケットを返せば、動的に窓として拾う。パネルに出るのは主枠＋サブ窓 3 行までなので、窓が多いときはレイアウト設定で表示する窓を選ぶ。プラン名はキーチェーン service `gemini` / account `antigravity` のトークンで取得できれば表示し、取れなければ「Gemini」とする。
+- Gemini は Antigravity CLI から取得する。1.5.22 以上は `agy usage --json`、それ未満は `agy -p "/usage" --output-format json --print-timeout 90s` を使う。実行前に `agy --version` を確かめ、1.1.11 未満や版を読めないときは利用量を取りに行かない（古い版はスラッシュコマンドをモデルへのプロンプトに変えてしまうことがある）。実行時は `open` / `xdg-open` の一時的な失敗スタブを PATH の先頭に置き、ログイン切れでブラウザが開かないようにする。モデルを呼ばず枠を消費せず、トークンも agy が更新する。`providers.gemini.token_refresh` は旧設定との互換用で現在は使われない。窓は `gemini:weekly`、`gemini:5h`、Antigravity 経由の Claude / GPT の `gemini:claude` と `gemini:claude_5h`、およびプランが返すモデル別の週間枠（`gemini-<モデル名>-wtu-weekly` の形のバケットは `gemini:<モデル名>` になり、`agy` が返したものだけ窓になる。たとえば Argon なら `gemini:argon`）。現在の Google AI Ultra の応答ではモデル別のバケットは返らず（2026-12-10 に確認）、上の窓だけが現れる。プランがモデル別のバケットを返せば、動的に窓として拾う。パネルに出るのは主枠＋サブ窓 3 行までなので、窓が多いときはレイアウト設定で表示する窓を選ぶ。プラン名はキーチェーン service `gemini` / account `antigravity` のトークンで取得できれば表示し、取れなければ「Gemini」とする。
+
+#### Claude のステータスライン（任意）
+
+Claude Code のステータスラインのスクリプトを使っている場合は、受け取った JSON を Quota Canvas にも渡せる。Quota Canvas は Claude Code の設定を変更しない。bash のスクリプトなら、先頭に次の行を足す。後ろの処理は同じ JSON を stdin から読めるので、書き換えなくてよい。
+
+```bash
+input=$(cat)
+printf '%s' "$input" | /Applications/QuotaCanvas.app/Contents/Resources/engine/bin/quota-canvas claude-statusline >/dev/null 2>&1 || true
+exec <<<"$input"
+# この下は今のステータスラインの処理のまま。
+```
+
+手動セットアップの場合は、代わりに `.venv/bin/quota-canvas` をフルパスで指定する。追加した行は何も表示しない。`$input` は端末やログに出さない。保存するのは 5 時間と週間の `rate_limits`、受け取った時刻、現在のログインの指紋だけ。入力には観測時刻もアカウント名も無いので、この値は短時間の参考表示にとどめ、自動の振り分けには使わない。
 
 #### API キーを使う追加アカウント
 

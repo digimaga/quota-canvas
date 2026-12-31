@@ -134,7 +134,11 @@ bundled engine, falling back to `~/dev/quota-canvas/.venv/bin/quota-canvas` if a
   engine carries it forward across restarts by reading the saved `provider_fetches`.
   `auto_refresh_started_at` tracks only consecutive failures reporting automatic refresh.
   The failure classification is saved only in `status.json`, not in `last-good.json`.
-  Routing continues to use `windows`.
+  Routing continues to use `windows`, except for the two optional Claude fields
+  `missing_windows` (keys of windows returned without a usage rate) and
+  `exhausted_window_resets` (window key → reset time of a window that is not visible
+  now but was last seen exhausted). Such a base window (`5h` / `weekly`) is not treated
+  as 0%: the worker is `unknown`, or `stop` while exhaustion is known.
 
 - `refresh_handled_at` — the time a fetch responding to a refresh request completed,
   in ISO 8601 with microseconds and a timezone. It is `null` until such a fetch has
@@ -488,6 +492,12 @@ success, and on failure exit non-zero with `{"error": "<日本語の短い説明
   Exit codes are 0 for a produced report even when providers failed, 1 for an output
   file error, and 2 for invalid configuration.
 
+- `quota-canvas claude-statusline` — reads Claude Code status line JSON on stdin and
+  keeps only the 5-hour and weekly `rate_limits`, the time received and a login
+  fingerprint. The values are for reference display only (the input has no observation
+  time or account name) and are not used for automatic routing. Prints nothing on stdout; a short result goes to stderr. Exit 0 for
+  `saved` / `unchanged` / `stale` / `no-data`, otherwise 1 (including `other-login`).
+
 - `quota-canvas detect --json` — which services are usable on this Mac (makes the usage
   request once per detected service to learn the plan and windows; no AI tokens used):
 
@@ -750,13 +760,33 @@ reports usage while the overall percentage is missing, the main window is
 unreadable: no 0% window is invented and the fetch counts as failed (last good
 data is kept).
 
-Gemini (`gemini`) runs `agy --version` before `/usage` and skips the usage
-request when the version is below 1.1.11 or cannot be parsed (older versions may
-turn the slash-command argument into a model prompt). It runs `agy -p "/usage"
---output-format json --print-timeout 90s` with a temporary directory holding
-failing `open` / `xdg-open` stubs first on `PATH` (and as `BROWSER`), so a
-logged-out CLI cannot open a browser; the child process group is stopped before
-the stubs are removed.
+Gemini (`gemini`) runs `agy --version` first and skips the usage request when the
+version is below 1.1.11 or cannot be parsed (older versions may turn the
+slash-command argument into a model prompt). It runs `agy usage --json` on 1.5.22
+or later, otherwise `agy -p "/usage" --output-format json --print-timeout 90s`,
+with a temporary directory holding failing `open` / `xdg-open` stubs first on
+`PATH` (and as `BROWSER`), so a logged-out CLI cannot open a browser; the child
+process group is stopped before the stubs are removed.
+
+Kimi Code (`kimicode`) is disabled by default and separate from Kimi (Moonshot
+balance). It uses its own key (Keychain `quota-canvas/kimicode`, then
+`KIMI_CODE_API_KEY`). The current plan has `kimicode:5h` and `kimicode:monthly`, a
+pool shared across the membership whose length follows the calendar month;
+`kimicode:weekly` appears only when the API returns it (for example in the older
+response format). `monthly_code` is a breakdown of the monthly window when reported.
+Kimi Code is not part of the “use now” recommendation.
+
+Reading safeguards: invalid GLM reset times, and 5-hour resets too far in the
+future, are omitted. A sudden drop of the Codex weekly usage to near zero before
+its reset is reported as a transient error until a second measurement confirms it.
+Last good data is not carried over to a different account.
+
+Fallbacks: Grok may run `grok usage --json` once when its billing response cannot
+be used (explicit `token_refresh = "cli"`, Grok CLI 2.x only). Claude may open the CLI's
+`/usage` in a PTY only when the usage API responds with inconsistent data and
+`token_refresh` is `"cli"` or `"exec"`; network failures, HTTP 429 and 5xx never
+start it, and `"off"` starts nothing. Claude status line values are for reference
+display only and are not used for automatic routing.
 
 Muse (`muse`, Meta's chatbot at https://muse.ai) needs the menu bar app: the
 engine's urllib POST to the `fetchSubscriptionAction` Next.js Server Action is
@@ -851,8 +881,9 @@ such as `glm-work = ["glm@work:*"]`.
 | `display.night` | `{start, end, brightness}` or absent | 表示: 夜間は暗くする toggle + times + slider |
 | `display.sleep_with_mac` | bool, default `true` | 表示: Mac のスリープに合わせる toggle。Mac がスリープしたら黒 1 枚 + 明るさ 0 で画面を消灯し、復帰したら明るさと表示を戻す |
 | `service_status.enabled` | bool（既定 `true`） | — (engine only; UI なし。`config.toml` に直接書く)。公式 status 源（Claude / OpenAI(Codex) / Gemini）の障害情報を画面のサービス名の横の小さな印と status.json の `service_status` に添える（情報提供だけ。routing / gate の判定は変えない）。`false` で取得も表示もしない。30 分ごと、失敗時は 5 分後に取り直す |
-| `layout.panels` | array of `{main, subs, size}`, `[]` = auto placement | 表示: 配置エディタ (placement). `main` = window id (`"claude:weekly"`) or provider id (`"gemini"`, engine picks the service's best window / shows a balance-only or error slot) or `"calendar"`（今日の属する月のカレンダーパネル。small/large とも可・サブなし（`subs` は無視）、印は ≥ 1 日の窓のリセット日、週の始まりは `display.week_start`）or `"local:<name>"`（ローカル LLM サーバー 1 枚、small/large とも可・サブなし）or `""` (small のみ可: その段は空き枠になり位置を保つ); `subs` = sub window ids (large panels only, ≤ 3). キー省略または `null` = 自動（主枠と同じサービスの残りの窓、最大 3、ほかのパネルで使った窓は除く。small パネルとローカル・カレンダーはサブなし）、`[]` = 明示的にサブなし。status.json の `layout[].subs` は解決後の配列; `size` = `"large"` \| `"small"`; optional `second_bar` (bool, small only; key absent or `null` = auto: shown for OpenCode Go / OpenDesign Go / Gemini / Devin, `true` = show, `false` = hide) draws a second thin bar under the small panel. Optional `second_window` selects a window of the same service; absent, null or empty selects automatically. status.json `layout[]` carries `second_bar` only when it is set explicitly. Columns are assembled in panel order — 1 `large` or 2 consecutive `small`s per column, at most 5 columns (all-small = up to 10 panels); the engine rejects more with `config --set-json`. status.json の `layout[]` は同じ順序なので、同じ規則 (`render.group_columns`) で列構成を復元できる |
+| `layout.panels` | array of `{main, subs, size}`, `[]` = auto placement | 表示: 配置エディタ (placement). `main` = window id (`"claude:weekly"`) or provider id (`"gemini"`, engine picks the service's best window / shows a balance-only or error slot) or `"calendar"`（今日の属する月のカレンダーパネル。small/large とも可・サブなし（`subs` は無視）、印は ≥ 1 日の窓のリセット日、週の始まりは `display.week_start`）or `"local:<name>"`（ローカル LLM サーバー 1 枚、small/large とも可・サブなし）or `""` (small のみ可: その段は空き枠になり位置を保つ); `subs` = sub window ids (large panels only, ≤ 3). キー省略または `null` = 自動（主枠と同じサービスの残りの窓、最大 3、ほかのパネルで使った窓は除く。small パネルとローカル・カレンダーはサブなし）、`[]` = 明示的にサブなし。status.json の `layout[].subs` は解決後の配列; `size` = `"large"` \| `"small"`; optional `second_bar` (bool, small only; key absent or `null` = auto: shown for OpenCode Go / OpenDesign Go / Gemini / Devin / Kimi Code, `true` = show, `false` = hide) draws a second thin bar under the small panel. Optional `second_window` selects a window of the same service; absent, null or empty selects automatically. status.json `layout[]` carries `second_bar` only when it is set explicitly. Columns are assembled in panel order — 1 `large` or 2 consecutive `small`s per column, at most 5 columns (all-small = up to 10 panels); the engine rejects more with `config --set-json`. status.json の `layout[]` は同じ順序なので、同じ規則 (`render.group_columns`) で列構成を復元できる |
 | `providers.<p>.enabled` | bool | サービス: toggle per detected service |
+| `providers.kimicode.region` | `"international"` \| `"china"`, default `"international"` | サービス: Kimi Code の接続先（`api.kimi.ai` / `api.kimi.com`） |
 | `providers.claude.token_refresh` | `"cli"` \| `"exec"` \| `"off"`, default `"cli"` | Claude の OAuth トークンの自動更新（`run` のあいだだけ動作し、通常は 30 分に 1 回まで。更新されずに終わったときだけ短い再試行をし、成功したら反映要求を出して 1 秒以内に取り直す）。`"cli"` = 期限切れ間近 / HTTP 401/403 で `claude` の対話画面を PTY で短く開き `/status` を送る（終了時には Escape と `/exit` も送る）。モデルへは質問せず利用枠を使わない。PTY を使えない・画面が信頼などの確認を求める・入力欄を確認できないときは、Enter で許可せず閉じて更新失敗にする（`claude -p` には切り替えない。ただし `/status` 送信後に `expiresAt` が進んでいれば成功）。`"exec"` = 明示したときだけ従来の `claude -p` を軽く 1 回実行し、利用枠をわずかに使う。`"off"` = 自動更新しない（401/403 は「トークン期限切れ（claude を一度起動してください）」のエラー表示） |
 | `providers.codex.token_refresh` | `"cli"` \| `"exec"` \| `"off"`, default `"cli"` | — (engine only; UI なし。`config.toml` に直接書く)。Codex の認証更新（`run` のあいだだけ動作）。`"cli"` = 認証情報が無いとき / HTTP 401/403 で `codex app-server` を起動し、`account/read`（必要ならトークン更新を要求。要求は 30 分に 1 回まで）と `account/rateLimits/read` だけを使う。モデルを呼ばず、その応答から利用枠も組み立てる。`"exec"` = 明示したときだけ従来の `codex exec … ok`（利用枠をわずかに使い、30 分に 1 回まで）。`"off"` = 起動しない（401/403 は HTTP エラーのまま。キー省略時は既定の `"cli"`） |
 | `providers.grok.token_refresh` | `"cli"` \| `"off"`, default `"cli"` | — (engine only; UI なし)。Grok のログイン更新。`"cli"` = 期限切れ / HTTP 401/403 で `grok models`（モデルを呼ばない）を 1 回実行する。`"off"` = 起動しない |
