@@ -98,10 +98,11 @@ if "$engine"; then
         cd "$LIBUSB_BUILD/libusb-$LIBUSB_VERSION"
         export MACOSX_DEPLOYMENT_TARGET=14.0
         export CC=/usr/bin/clang
-        export CFLAGS='-arch arm64 -mmacosx-version-min=14.0'
+        export CFLAGS='-arch arm64 -mmacosx-version-min=14.0 -Werror=unguarded-availability-new'
         export LDFLAGS='-arch arm64 -mmacosx-version-min=14.0'
+        # pipe2 is unavailable before macOS 27; use libusb's pipe fallback.
         # Libtool's conservative BSD limit avoids relying on sysctl access.
-        lt_cv_sys_max_cmd_len=49152 ./configure --disable-static
+        ac_cv_func_pipe2=no lt_cv_sys_max_cmd_len=49152 ./configure --disable-static
         make -j 4
     )
     mkdir -p "$ENGINE/bin" "$ENGINE/lib"
