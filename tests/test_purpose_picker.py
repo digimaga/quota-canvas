@@ -78,31 +78,31 @@ def test_investigation_burn_and_stop():
 
 
 def test_investigation_order():
-    order = ("swe2f", "ccds", "glm", "luna")
+    order = ("swe2f", "hy4f", "glm", "ccds", "luna")
     state = snapshot(swe2f=slot(), ccds=slot("boost", slack=50), dsgo=slot("stop"),
                      glm=slot("boost", slack=95), hy4f=slot("boost"),
                      luna=slot("boost", burn_until="until_reset"), odds=slot("boost", slack=99))
     for name in order:
         assert choose("investigate", state)[0]["name"] == name
         state["models"][name]["verdict"] = "stop"
-    # Hy4 stays available by hand; OpenDesign is never auto-selected.
+    # OpenDesign is never auto-selected.
     assert choose("investigate", state)[0] is None
 
 
-def test_investigation_prefers_deepseek_then_glm():
-    # DeepSeek reports faster than GLM, so it goes first while it has quota.
-    state = snapshot(dsgo=slot(slack=1), glm=slot("boost", slack=95))
+def test_investigation_prefers_glm_then_deepseek():
+    # GLM goes before the DeepSeek pool; skipping or reserving GLM falls through to DeepSeek.
+    state = snapshot(glm=slot("boost", slack=95), dsgo=slot(slack=1))
     picked, _ = choose("investigate", state)
-    assert picked["name"] == "dsgo"
+    assert picked["name"] == "glm"
     assert "--write" not in picked["cli"]
     assert "読み取り専用で作業する。" in picked["prompt"]
-    assert choose("investigate", state, skip="dsgo")[0]["name"] == "glm"
-    state["models"]["dsgo"]["verdict"] = "reserve"
-    assert choose("investigate", state)[0]["name"] == "glm"
+    assert choose("investigate", state, skip="glm")[0]["name"] == "dsgo"
+    state["models"]["glm"]["verdict"] = "reserve"
+    assert choose("investigate", state)[0]["name"] == "dsgo"
     for verdict in ("stop", "unknown"):
-        state = snapshot(ccds=slot(verdict), glm=slot())
-        assert choose("investigate", state)[0]["name"] == "glm"
-    assert choose("investigate", snapshot(ccds=slot(), glm=slot()))[0]["name"] == "ccds"
+        state = snapshot(glm=slot(verdict), ccds=slot())
+        assert choose("investigate", state)[0]["name"] == "ccds"
+    assert choose("investigate", snapshot(ccds=slot(), glm=slot()))[0]["name"] == "glm"
 
 
 def test_devinds_is_a_t3_only_deepseek_candidate():
@@ -186,9 +186,10 @@ def test_expiring_credit_takes_precedence_only_on_eligible_tier():
     assert choose("investigate", state)[0]["name"] == "ccds"
     state["models"]["ccds"]["reset_credit_expires"] = (NOW + timedelta(days=8)).isoformat()
     assert choose("investigate", state)[0]["name"] == "dsgo"
+    # GLM sits above the DeepSeek pool now, so an expiring credit cannot lift ccds past it.
     state = snapshot(ccds=slot("boost", slack=20), glm=slot())
-    state["models"]["glm"]["reset_credit_expires"] = (NOW + timedelta(days=6)).isoformat()
-    assert choose("investigate", state)[0]["name"] == "ccds"
+    state["models"]["ccds"]["reset_credit_expires"] = (NOW + timedelta(days=6)).isoformat()
+    assert choose("investigate", state)[0]["name"] == "glm"
     state = snapshot(sonnet=slot(slack=12), sol=slot(slack=1, burn_until="until_reset"))
     assert choose("impl_hard", state, parent="gemini")[0]["name"] == "sonnet"
 
@@ -216,7 +217,7 @@ def test_opendesign_is_never_auto_selected(key, verdict):
     deepseek = {name: slot(verdict) for name in purpose_picker.DEEPSEEK}
     state = snapshot(**deepseek, odds=slot("boost", slack=99))
     assert choose(key, state)[0] is None
-    every = {name: slot(verdict) for name in ("swe2f", "ccds", "dsgo", "vercel",
+    every = {name: slot(verdict) for name in ("swe2f", "hy4f", "ccds", "dsgo", "vercel",
                                               "fireworks", "devinds", "glm", "luna")}
     state = snapshot(**every, odds=slot("boost", slack=99))
     picked, reason = choose(key, state)
@@ -280,22 +281,49 @@ def test_helium_is_disallowed_when_only_burn_raises_it_to_boost():
     assert choose("review_light", state, impl="codex")[0] is None
 
 
-def test_helium_is_the_second_choice_for_medium_reviews():
-    state = snapshot(solr=slot("stop"), sonnet=slot(), helium=slot("boost"))
-    assert choose("review_medium", state, impl="deepseek")[0]["name"] == "sonnet"
-    picked, _ = choose("review_medium", state, impl="claude,codex")
+def test_helium_stays_the_light_review_fallback_with_its_parent_note():
+    state = snapshot(terra=slot("stop"), ccdsr=slot("stop"), dsgor=slot("stop"),
+                     helium=slot("boost"))
+    picked, _ = choose("review_light", state, impl="codex,deepseek")
     assert picked["name"] == "helium"
     assert "範囲を狭めずに" in picked["prompt"]
     assert "--skip helium" in picked["parent_note"] and "rej=" in picked["parent_note"]
-    assert choose("review_medium", state, impl="claude,codex,google")[0] is None
-    assert choose("review_medium", state, impl="claude,codex", skip="helium")[0] is None
+    assert choose("review_light", state, impl="codex,deepseek,google")[0] is None
+    assert choose("review_light", state, impl="codex,deepseek", skip="helium")[0] is None
     # A Gemini parent keeps its own quota for the conversation.
-    for key in ("review_light", "review_medium"):
-        picked, reason = choose(key, state, impl="claude,codex", parent="gemini")
-        assert picked is None and "helium=親の Gemini 枠を温存" in reason
+    picked, reason = choose("review_light", state, impl="codex,deepseek", parent="gemini")
+    assert picked is None and "helium=親の Gemini 枠を温存" in reason
     for fields in ({"verdict": "go"}, {"verdict": "boost", "reason": "burn"}):
         state["models"]["helium"].update(fields)
-        assert choose("review_medium", state, impl="claude,codex")[0] is None
+        assert choose("review_light", state, impl="codex,deepseek")[0] is None
+
+
+def test_neon_is_the_second_choice_for_medium_reviews():
+    # Sol / Sonnet stay preferred; Neon only substitutes when both are unusable.
+    state = snapshot(solr=slot("boost", slack=5), sonnet=slot(), neon=slot("boost"))
+    assert choose("review_medium", state, impl="deepseek")[0]["name"] == "solr"
+    assert choose("review_medium", state, impl="deepseek", skip="solr")[0]["name"] == "sonnet"
+    # Sol / Sonnet on reserve are unusable at tier 3, so a go Neon substitutes.
+    reserved = snapshot(solr=slot("reserve"), sonnet=slot("reserve"), neon=slot("go"))
+    assert choose("review_medium", reserved, impl="deepseek")[0]["name"] == "neon"
+    state = snapshot(solr=slot("stop"), sonnet=slot("stop"), neon=slot("boost"))
+    picked, _ = choose("review_medium", state, impl="claude,codex")
+    assert picked["name"] == "neon"
+    assert picked["cli"] == "~/.claude/bin/gemini-run --neon"
+    assert picked["t3"] == {"providerInstanceId": "antigravity", "model": "gemini-4-neon",
+                            "options": {"thought_level": "high"}}
+    assert "範囲を狭めずに" not in picked["prompt"]
+    assert "--skip helium" not in picked["parent_note"]
+    # A Gemini parent may still run Neon on non-Gemini implementations.
+    for parent in ("gemini", "claude"):
+        assert choose("review_medium", state, impl="deepseek", parent=parent)[0]["name"] == "neon"
+    # reserve / stop drop Neon, and so does a Gemini implementation.
+    for verdict in ("reserve", "stop"):
+        unusable = snapshot(solr=slot("stop"), sonnet=slot("stop"), neon=slot(verdict))
+        picked, reason = choose("review_medium", unusable, impl="claude,codex")
+        assert picked is None and f"neon={verdict}" in reason
+    assert choose("review_medium", state, impl="claude,codex,google")[0] is None
+    assert choose("review_medium", state, impl="claude,codex", skip="neon")[0] is None
 
 
 @pytest.mark.parametrize("name, family", [

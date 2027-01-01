@@ -99,6 +99,8 @@ MODELS = {
                  "codex", "gpt-6.2-sol", {"reasoningEffort": "high"}),
     "helium": Model("gemini", "google", 3, "gemini-run --helium --effort high",
                     "antigravity", "gemini-helium", {"thought_level": "high"}),
+    "neon": Model("gemini", "google", 3, "gemini-run --neon",
+                  "antigravity", "gemini-4-neon", {"thought_level": "high"}),
     "opus": Model("claude", "anthropic", 4, "claude-run --opus --effort high",
                   "claudeAgent", "claude-opus-5-6", {"effort": "high"}),
     "astra": Model("codex", "openai", 4, "codex-run --model gpt-6.3-astra --effort high",
@@ -156,8 +158,8 @@ class Purpose:
 
 DEEPSEEK = ("ccds", "dsgo", "vercel", "fireworks", "devinds")
 PURPOSES = {
-    # Free SWE-2 Flash first, then DeepSeek, which answers faster than GLM (measured 2027-01-01).
-    "investigate": Purpose("調査", (("swe2f",), DEEPSEEK, ("glm",), ("luna",)), volume=True,
+    # Free tiers first: SWE-2 Flash, then Hy4 and GLM; DeepSeek and Luna follow.
+    "investigate": Purpose("調査", (("swe2f",), ("hy4f",), ("glm",), DEEPSEEK, ("luna",)), volume=True,
                            scope="短い確認・ログ要点・読解・原因調査"),
     "impl_light": Purpose("軽実装", (DEEPSEEK,), write=True, volume=True, scope="局所的な軽実装"),
     "impl_fixed": Purpose("中実装・仕様固定", (DEEPSEEK,), write=True, volume=True,
@@ -169,7 +171,7 @@ PURPOSES = {
     "review_light": Purpose("レビュー軽", (("terra", "ccdsr", "dsgor"), ("helium",)),
                             review=True, why="代役", scope="局所的な軽コードの独立レビュー"),
     # review_mid is reserved for the legacy preference group.
-    "review_medium": Purpose("レビュー中", (("solr", "sonnet"), ("helium",)),
+    "review_medium": Purpose("レビュー中", (("solr", "sonnet"), ("neon",)),
                              review=True, why="中", scope="中規模の非本番コードの独立レビュー"),
     "review_prod": Purpose("レビュー本番", (("opus",), ("astra",)), review=True, why="本番",
                            scope="本番・認証・決済・データ削除・設計の難所の独立レビュー"),
