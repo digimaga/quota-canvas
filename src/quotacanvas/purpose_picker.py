@@ -90,8 +90,6 @@ MODELS = {
                        "fireworks-deepseek",
                        "fireworks-deepseek/accounts/fireworks/models/deepseek-v4p1-flash-1214",
                        {"variant": "high"}),
-    "odds": Model("deepseek", "deepseek", 2, "opencode-run --od",
-                  "opendesign-go", "opendesign/deepseek-v4.1-flash-1214", {"variant": "high"}),
     "sonnet": Model("claude", "anthropic", 3, "claude-run --sonnet --effort high",
                     "claudeAgent", "claude-sonnet-5-6", {"effort": "high"}),
     "sol": Model("codex", "openai", 3, "codex-run --model gpt-6.2-sol --effort high",
@@ -117,7 +115,9 @@ IDENTITIES = {
     "hydrogen": "gemini", "gemini-4-neon": "gemini", "gemini-4-carbon": "gemini",
     "gemini-4-hydrogen": "gemini",
     "commandcode": "deepseek", "command-code": "deepseek", "pi": "deepseek",
-    "opencode-go": "deepseek", "opendesign": "deepseek", "dsr": "deepseek", "odsr": "deepseek",
+    "opencode-go": "deepseek", "opendesign": "deepseek", "opendesign-go": "deepseek",
+    "opendesign/deepseek-v4.1-flash-1214": "deepseek",
+    "odds": "deepseek", "dsr": "deepseek", "odsr": "deepseek",
     "gx10": "deepseek", "gx10/deepseek-v4.1-flash-1017": "deepseek",
     "devin": "swe2", "cognition": "swe2", "swe2r": "swe2", "swe21l": "swe2", "swe2l": "swe2",
     "swe-2-1-medium": "swe2", "swe-2-high": "swe2",
@@ -149,14 +149,13 @@ class Purpose:
     scope: str = ""
 
 
-DEEPSEEK = (("ccds", "dsgo", "vercel", "fireworks"), ("odds",))
+DEEPSEEK = ("ccds", "dsgo", "vercel", "fireworks")
 PURPOSES = {
     # Free SWE-2 Flash first, then DeepSeek, which answers faster than GLM (measured 2027-01-01).
-    # OpenDesign comes last because production CLIs share it.
-    "investigate": Purpose("調査", (("swe2f",), DEEPSEEK[0], ("glm",), ("luna",), DEEPSEEK[1]), volume=True,
+    "investigate": Purpose("調査", (("swe2f",), DEEPSEEK, ("glm",), ("luna",)), volume=True,
                            scope="短い確認・ログ要点・読解・原因調査"),
-    "impl_light": Purpose("軽実装", DEEPSEEK, write=True, volume=True, scope="局所的な軽実装"),
-    "impl_fixed": Purpose("中実装・仕様固定", DEEPSEEK, write=True, volume=True,
+    "impl_light": Purpose("軽実装", (DEEPSEEK,), write=True, volume=True, scope="局所的な軽実装"),
+    "impl_fixed": Purpose("中実装・仕様固定", (DEEPSEEK,), write=True, volume=True,
                           scope="親が対象・方針・検証コマンドを確定済み"),
     "impl_design": Purpose("中実装・設計あり", (("sonnet", "sol"), ("terra",)), write=True,
                            scope="設計判断を伴う中規模実装"),
@@ -258,21 +257,13 @@ def _exclude(name, state, skip, key, parent_companies, implemented, now):
     if verdict == "reserve" and (not parent_companies or model.company in parent_companies or model.tier == 3
                                  or model.family in ("deepseek", "glm")):
         return "reserve"
-    if name in ("helium", "odds") and (verdict != "boost" or slot.get("reason") == "burn"):
+    if name == "helium" and (verdict != "boost" or slot.get("reason") == "burn"):
         return "boost 限定"
     if name == "luna" and verdict != "boost" and not slot.get("burn_until"):
         return "Codex の boost／使い切り限定"
     if name == "terra" and not (slot.get("burn_until") or verdict == "boost"
                                 or (slot.get("slack") or 0) > 0):
         return "Codex の余りなし"
-    if name == "odds":
-        # A free GX10 slot must not hold OpenDesign back: pick never returns GX10.
-        for other in ("ccds", "dsgo"):
-            if other in skip:
-                continue
-            other_slot = slots.get(other, {})
-            if other_slot.get("verdict") not in ("reserve", "stop"):
-                return "Command Code Go・OpenCode Go の停止／保留を確認できない"
     return ""
 
 

@@ -78,14 +78,14 @@ def test_investigation_burn_and_stop():
 
 
 def test_investigation_order():
-    order = ("swe2f", "ccds", "glm", "luna", "odds")
+    order = ("swe2f", "ccds", "glm", "luna")
     state = snapshot(swe2f=slot(), ccds=slot("boost", slack=50), dsgo=slot("stop"),
                      glm=slot("boost", slack=95), hy4f=slot("boost"),
                      luna=slot("boost", burn_until="until_reset"), odds=slot("boost", slack=99))
     for name in order:
         assert choose("investigate", state)[0]["name"] == name
         state["models"][name]["verdict"] = "stop"
-    # Hy4 stays available by hand, but is never picked.
+    # Hy4 stays available by hand; OpenDesign is never auto-selected.
     assert choose("investigate", state)[0] is None
 
 
@@ -153,8 +153,8 @@ def test_consultation_never_returns_the_parents_company():
 def test_expired_burn_and_unknown_never_win():
     state = snapshot(luna=slot("boost", burn_until=(NOW - timedelta(minutes=1)).isoformat()),
                      glm=slot("unknown"), ccds=slot("stop"), dsgo=slot("stop"), odds=slot("boost"))
-    # Luna and GLM both rank above OpenDesign, so only their exclusion lets it win.
-    assert choose("investigate", state)[0]["name"] == "odds"
+    # OpenDesign is outside automatic selection, so excluding the others cannot select it.
+    assert choose("investigate", state)[0] is None
 
 
 def test_expiring_credit_takes_precedence_only_on_eligible_tier():
@@ -180,28 +180,42 @@ def test_deepseek_prefer_ties_and_skips():
     assert result["t3"]["providerInstanceId"] == "command-code-go"
 
 
+def test_opendesign_is_not_an_automatic_candidate():
+    assert "odds" not in purpose_picker.MODELS
+    assert "odds" not in purpose_picker.DEEPSEEK
+    for key in ("investigate", "impl_light", "impl_fixed"):
+        rows = purpose_picker.PURPOSES[key].rows
+        assert "odds" not in {name for row in rows for name in row}
+
+
 @pytest.mark.parametrize("key", ["investigate", "impl_light", "impl_fixed"])
-def test_opendesign_follows_the_go_plans_even_when_gx10_is_free(key):
-    state = snapshot(ccds=slot("reserve"), dsgo=slot("stop"), deepseek=slot("boost"),
-                     odds=slot("boost"))
-    assert choose(key, state)[0]["name"] == "odds"
-    # Either Go plan comes first, and an unreadable one is not treated as used up.
-    state["models"]["ccds"]["verdict"] = "go"
-    assert choose(key, state)[0]["name"] == "ccds"
-    assert choose(key, state, skip="ccds")[0]["name"] == "odds"
-    state["models"]["ccds"]["verdict"] = "unknown"
-    assert "odds=" in choose("impl_fixed", state)[1]
-    # OpenDesign is shared with production CLIs, so only a surplus is usable.
-    state["models"]["ccds"]["verdict"] = "reserve"
-    for fields in ({"verdict": "go"}, {"verdict": "reserve"}, {"verdict": "boost", "reason": "burn"}):
-        state["models"]["odds"].update(fields)
-        assert choose(key, state)[0] is None
+@pytest.mark.parametrize("verdict", ["stop", "reserve"])
+def test_opendesign_is_never_auto_selected(key, verdict):
+    deepseek = {name: slot(verdict) for name in purpose_picker.DEEPSEEK}
+    state = snapshot(**deepseek, odds=slot("boost", slack=99))
+    assert choose(key, state)[0] is None
+    every = {name: slot(verdict) for name in ("swe2f", "ccds", "dsgo", "vercel",
+                                              "fireworks", "glm", "luna")}
+    state = snapshot(**every, odds=slot("boost", slack=99))
+    picked, reason = choose(key, state)
+    if verdict == "stop":
+        assert picked is None
+    else:
+        assert picked is None or picked["name"] != "odds"
+    assert "odds" not in reason
 
 
-def test_opendesign_must_be_editable_for_implementation():
-    state = snapshot(ccds=slot("reserve"), dsgo=slot("stop"), odds=slot("boost"))
-    state["models"]["odds"]["edit"] = False
-    assert choose("impl_fixed", state)[0] is None
+@pytest.mark.parametrize("impl", [
+    "odds", "opendesign", "opendesign-go", "odsr",
+    "opendesign/deepseek-v4.1-flash-1214",
+])
+def test_opendesign_impl_excludes_deepseek_reviewers(impl):
+    assert purpose_picker._identities({impl})[0] == {"deepseek"}
+    state = snapshot(ccdsr=slot("boost"), dsgor=slot("boost"))
+    picked, reason = choose("review_light", state, impl=impl)
+    assert picked is None
+    assert "ccdsr=実装と同系統・同社" in reason
+    assert "dsgor=実装と同系統・同社" in reason
 
 
 def test_medium_design_burn_permits_terra_but_hard_does_not():
