@@ -196,7 +196,7 @@ For a headless engine, set `enabled = true` under `[providers.vercel]` or `[prov
 For Vercel and Fireworks routing, map the `vercel` and `fireworks` workers to
 `["vercel:*"]` and `["fireworks:*"]` respectively. In the routing model catalog,
 use the same names and enable editing to make them candidates for implementation.
-The purpose picker offers both for investigation and implementation. Both use T3 Code connections for DeepSeek V4.1 Flash 1214.
+The purpose picker offers both for investigation and implementation. Both use T3 Code connections for DeepSeek V4.1 Flash 1214. A Devin T3 connection can serve the same model too (the `devinds` routing model).
 
 #### Credentials
 

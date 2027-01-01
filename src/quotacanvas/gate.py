@@ -925,18 +925,26 @@ def _one_provider(providers: Set[str]) -> str:
 def _is_credit_balance(balance: Any, provider: str, *, allow_stale: bool = False) -> bool:
     """balances の 1 要素が、その provider の有効なクレジット残高か。
 
-    currency == "credits"・label なし (プランの利用枠の残り分ではなく、本物の
-    クレジット残高)・有限数・amount > 0 を条件とする。allow_stale=False
-    (既定・振り分け判定) では stale_error 付きを除外し、allow_stale=True
-    (last-good カード表示) では前回取得時の残高をそのまま使う。
+    基本は currency == "credits"・label なし (プランの利用枠の残り分ではなく、
+    本物のクレジット残高)。devin だけは例外で、overageBalanceMicros が追加利用
+    残高のみを返すため currency == "USD" を label の有無を問わずクレジット残高と
+    みなす (claude・openrouter 等の他 provider の USD 表示には効かない)。
+    どちらも有限数・amount > 0 を条件とする。allow_stale=False (既定・振り分け
+    判定) では stale_error 付きを除外し、allow_stale=True (last-good カード表示)
+    では前回取得時の残高をそのまま使う。
     判定条件はここ 1 か所に置き、_credit_balance と credit_providers から使う。
     """
     if not isinstance(balance, dict) or balance.get("provider") != provider:
         return False
-    # codex は利用枠の残り分 (individual limit) も currency="credits" で載せるが、
-    # そちらは label 付き。クレジット残高 (credits.balance) は label なし。
-    if (balance.get("currency") != "credits" or balance.get("label")
-            or (not allow_stale and balance.get("stale_error"))):
+    currency = balance.get("currency")
+    if currency == "credits":
+        # codex は利用枠の残り分 (individual limit) も currency="credits" で載せるが、
+        # そちらは label 付き。クレジット残高 (credits.balance) は label なし。
+        if balance.get("label"):
+            return False
+    elif not (provider == "devin" and currency == "USD"):
+        return False
+    if not allow_stale and balance.get("stale_error"):
         return False
     amount = norm_remaining(balance.get("amount"))
     return amount is not None and amount > 0
@@ -960,7 +968,7 @@ def credit_providers(use_credits: Any, balances: Any) -> frozenset:
     balances は status.json の balances と同じ形の dict のリスト
     ([{provider, currency, amount, label, stale_error, ...}])。
     条件は _is_credit_balance(allow_stale=True) と同じ (currency == "credits"・
-    label なし・amount > 0)。表示側で「上限到達」を「クレジット使用」に
+    label なし・amount > 0。devin は USD も可)。表示側で「上限到達」を「クレジット使用」に
     置き換えてよい provider を求めるのに使う (取得失敗中の last-good 表示でも
     前回取得時の残高からクレジット使用表示を保つ)。
     """

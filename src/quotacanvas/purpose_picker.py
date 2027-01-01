@@ -90,6 +90,9 @@ MODELS = {
                        "fireworks-deepseek",
                        "fireworks-deepseek/accounts/fireworks/models/deepseek-v4p1-flash-1214",
                        {"variant": "high"}),
+    "devinds": Model("deepseek", "deepseek", 2, "",
+                     "devin-pro", "deepseek-v4-1-flash-1214-high",
+                     {"thought_level": "high"}),
     "sonnet": Model("claude", "anthropic", 3, "claude-run --sonnet --effort high",
                     "claudeAgent", "claude-sonnet-5-6", {"effort": "high"}),
     "sol": Model("codex", "openai", 3, "codex-run --model gpt-6.2-sol --effort high",
@@ -130,7 +133,9 @@ for name, model in MODELS.items():
     IDENTITIES[name] = model.family
     if model.model:
         IDENTITIES[model.model.lower()] = model.family
-    if model.provider and model.provider != "opencode":
+    # opencode と devin-pro は複数系統のモデルをホストするため、provider 名からは
+    # 系統を決めない (系統ごとのモデル名・モデル ID で判別する)。
+    if model.provider and model.provider not in ("opencode", "devin-pro"):
         IDENTITIES[model.provider.lower()] = model.family
 IDENTITIES.update({family: family for family in COMPANIES})
 
@@ -149,7 +154,7 @@ class Purpose:
     scope: str = ""
 
 
-DEEPSEEK = ("ccds", "dsgo", "vercel", "fireworks")
+DEEPSEEK = ("ccds", "dsgo", "vercel", "fireworks", "devinds")
 PURPOSES = {
     # Free SWE-2 Flash first, then DeepSeek, which answers faster than GLM (measured 2027-01-01).
     "investigate": Purpose("調査", (("swe2f",), DEEPSEEK, ("glm",), ("luna",)), volume=True,

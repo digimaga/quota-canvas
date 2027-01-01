@@ -966,6 +966,42 @@ def test_use_credits_ignores_stale_balance():
     assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
 
 
+def test_use_credits_accepts_devin_usd_overage_balance():
+    # Devin の overageBalanceMicros は追加利用残高 (USD) のみを返す。
+    # label 付きでもクレジット残高として exhausted の窓を go に持ち上げる。
+    devin = balance("devin", 5.0, "USD")[0] | {"label": "Additional usage"}
+    data = status(win("devin:1d", "devin", "exhausted", 0.0),
+                  win("devin:weekly", "devin", "exhausted", 0.0), balances=[devin])
+    result = evaluate(data, cfg(workers={"devin": ["devin:1d", "devin:weekly"]},
+                                use_credits=["devin"]), {}, NOW)
+    for worker in result.workers:
+        assert (worker.verdict, worker.reason) == ("go", "credits")
+
+
+def test_use_credits_without_devin_keeps_usd_balance_inert():
+    data = status(win("devin:1d", "devin", "exhausted", 0.0),
+                  balances=balance("devin", 5.0, "USD"))
+    result = evaluate(data, cfg(workers={"devin": ["devin:1d"]}), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
+
+
+def test_use_credits_devin_zero_usd_balance_keeps_stop():
+    data = status(win("devin:1d", "devin", "exhausted", 0.0),
+                  balances=balance("devin", 0, "USD"))
+    result = evaluate(data, cfg(workers={"devin": ["devin:1d"]},
+                                use_credits=["devin"]), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
+
+
+def test_use_credits_other_providers_usd_is_not_a_credit_balance():
+    # devin 限定の例外。claude の USD 残高 (使用量表示) はクレジット扱いしない。
+    data = status(win("claude:5h", "claude", "exhausted", 0.0),
+                  balances=balance("claude", 5.0, "USD"))
+    result = evaluate(data, cfg(workers={"claude": ["claude:5h"]},
+                                use_credits=["claude"]), {}, NOW)
+    assert (result.workers[0].verdict, result.workers[0].reason) == ("stop", "exhausted")
+
+
 def test_use_credits_does_not_lift_below_floor_with_quota_left():
     # 残り 3% は下限未満の stop。クレジットがあっても今までどおり stop。
     data = status(win("codex:weekly", "codex", "spare", 3.0), balances=balance())
@@ -1069,6 +1105,15 @@ def test_credit_providers_requires_provider_in_use_credits():
 ])
 def test_credit_providers_rejects_unusable_balances(balance):
     assert gate.credit_providers(["codex"], [balance]) == frozenset()
+
+
+def test_credit_providers_accepts_devin_usd_with_label():
+    # devin の追加利用残高 (USD) は label 付きでもカードのクレジット表示に使う。
+    # devin 以外の provider の USD 残高は対象外。
+    assert gate.credit_providers(
+        ["devin"], [_bal("devin", 5.0, "USD", label="Additional usage")]
+    ) == frozenset({"devin"})
+    assert gate.credit_providers(["claude"], [_bal("claude", 5.0, "USD")]) == frozenset()
 
 
 def test_credit_providers_keeps_stale_last_good_balance():

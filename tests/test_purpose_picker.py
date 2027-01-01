@@ -105,6 +105,28 @@ def test_investigation_prefers_deepseek_then_glm():
     assert choose("investigate", snapshot(ccds=slot(), glm=slot()))[0]["name"] == "ccds"
 
 
+def test_devinds_is_a_t3_only_deepseek_candidate():
+    # Devin hosts both SWE-2 Flash and DeepSeek, so devinds is ledger-gated T3 only.
+    state = snapshot(devinds=slot())
+    for key in ("investigate", "impl_light", "impl_fixed"):
+        picked, _ = choose(key, state)
+        assert picked["name"] == "devinds", key
+        assert picked["cli"] is None, key
+        assert picked["t3"] == {"providerInstanceId": "devin-pro",
+                                "model": "deepseek-v4-1-flash-1214-high",
+                                "options": {"thought_level": "high"}}, key
+
+
+def test_devinds_and_swe2f_identities_resolve_by_model_name():
+    assert purpose_picker._identities({"devinds"})[0] == {"deepseek"}
+    assert purpose_picker._identities({"deepseek-v4-1-flash-1214-high"})[0] == {"deepseek"}
+    assert purpose_picker._identities({"swe2f"})[0] == {"swe2"}
+    assert purpose_picker._identities({"swe-2-flash-medium"})[0] == {"swe2"}
+    # devin-pro hosts both families, so the shared provider name resolves to neither.
+    with pytest.raises(ValueError, match="devin-pro"):
+        purpose_picker._identities({"devin-pro"})
+
+
 def test_token_pass_providers_follow_purpose_and_remaining_allowance():
     state = snapshot(dsgo=slot(slack=2), vercel=slot(slack=8), fireworks=slot(slack=12))
     purposes = ("investigate", "impl_light", "impl_fixed")
@@ -195,7 +217,7 @@ def test_opendesign_is_never_auto_selected(key, verdict):
     state = snapshot(**deepseek, odds=slot("boost", slack=99))
     assert choose(key, state)[0] is None
     every = {name: slot(verdict) for name in ("swe2f", "ccds", "dsgo", "vercel",
-                                              "fireworks", "glm", "luna")}
+                                              "fireworks", "devinds", "glm", "luna")}
     state = snapshot(**every, odds=slot("boost", slack=99))
     picked, reason = choose(key, state)
     if verdict == "stop":
