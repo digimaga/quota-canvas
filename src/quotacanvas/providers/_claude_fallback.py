@@ -46,6 +46,7 @@ OTHER_LOGIN_ENV = (
 _HEADER = re.compile(
     r"Current (?:(session)|week \((?:all models\)(?: · Up to [1-9][0-9]*x)?"
     r"|([A-Za-z]+(?: only)?)\)))")
+_BROKEN_HEADER = re.compile(r"Cur(?!rent week )")  # 5 時間の見出しの描きかけ・文言違い
 _PERCENT = re.compile(r"[^0-9A-Za-z%]*(\d{1,3}(?:\.\d+)?)% used[^0-9A-Za-z%]*")
 
 _NOT_CURRENT = (
@@ -198,7 +199,9 @@ def parse_usage_screen(lines: List[Tuple[str, bool]]) -> Tuple[Reading, ...]:
     全モデルの週間見出しだけは、末尾の「 · Up to Nx」(N は正の ASCII 整数) の注記を
     任意で許す。それ以外の後続文字や不正な N は見出しとして認めない。
     同じ見出しが 2 つある、5 時間か週間の見出しがあるのに値が読めない、どちらの
-    見出しも無い画面は、描きかけや古い表示の混在とみなして何も返さない。
+    見出しも無い画面は、描きかけや古い表示の混在とみなして何も返さない。5 時間の見出しが
+    無いのに、最初の見出しより上に使用率がある・「Current sessio」のような描きかけの
+    見出しがある画面も、見出しを読み損ねたとみなして返さない。
     前回値の表示や取得失敗を知らせる文言 (_NOT_CURRENT) がある画面も返さない。
     """
     rows = [(text.strip(" \t│┃|"), certain) for text, certain in lines]
@@ -209,9 +212,12 @@ def parse_usage_screen(lines: List[Tuple[str, bool]]) -> Tuple[Reading, ...]:
         return ()
     readings: dict = {}
     seen = set()
+    unread_header = False
     for index, (text, certain) in enumerate(rows):
         header = _HEADER.fullmatch(text)
         if header is None:
+            if (not seen and _PERCENT.fullmatch(text)) or _BROKEN_HEADER.match(text):
+                unread_header = True
             continue
         model = header.group(2)
         key = ("5h" if header.group(1) else "weekly" if model is None
@@ -220,13 +226,13 @@ def parse_usage_screen(lines: List[Tuple[str, bool]]) -> Tuple[Reading, ...]:
             return ()
         seen.add(key)
         for below, below_certain in rows[index + 1:index + 3]:
-            if _HEADER.fullmatch(below):
+            if below.startswith("Cur"):  # 次の見出し (描きかけも含む) の値は採らない
                 break
             match = _PERCENT.fullmatch(below)
             if match and certain and below_certain and float(match.group(1)) <= 100:
                 readings[key] = float(match.group(1))
                 break
     main = seen & {"5h", "weekly"}
-    if not main or not main <= readings.keys():
+    if not main or not main <= readings.keys() or (unread_header and "5h" not in seen):
         return ()
     return tuple((key, used, None) for key, used in readings.items())

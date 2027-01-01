@@ -226,7 +226,8 @@ def test_status_is_sent_over_pty_without_model_call(monkeypatch, tmp_path):
     assert claude._refresh_via_cli() is True
 
     [launch] = fake.launches()  # claude -p は起動しない
-    assert launch["argv"] == ["--setting-sources", "project", "--strict-mcp-config"]
+    assert launch["argv"] == ["--setting-sources", "project", "--strict-mcp-config",
+                              "--no-chrome"]
     assert launch["tty"] is True
     assert "ANTHROPIC_API_KEY" not in launch["env"]
     assert {"TERM", "DISABLE_AUTOUPDATER"} <= set(launch["env"])

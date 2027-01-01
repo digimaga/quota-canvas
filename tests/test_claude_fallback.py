@@ -12,12 +12,15 @@ import stat
 import sys
 import threading
 import urllib.error
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from quotacanvas import cli
+from quotacanvas import cli, gate, providers, status
+from quotacanvas.config import load_config
+from quotacanvas.history import History
 from quotacanvas.providers import _claude_fallback as fallback
 from quotacanvas.providers import claude
 from test_claude_status_touch import QUIET, install
@@ -377,15 +380,88 @@ def test_empty_response_keeps_api_fields_around_usage_values(monkeypatch, probes
     assert usage.missing_windows == {"5h": reset}
 
 
-def test_weekly_value_from_usage_screen_does_not_confirm_a_blank_short_window(monkeypatch, probes):
+@pytest.mark.parametrize("result,blank", [
+    (http_error(404), {"5h"}),
+    ({}, {"5h"}),
+    ({"five_hour": None, "seven_day": None}, {"5h"}),
+    ({"five_hour": {"utilization": "bad"}}, set()),
+])
+def test_short_window_without_heading_on_usage_screen_is_blank(monkeypatch, probes, result, blank):
     usage_sample(monkeypatch, "weekly")
-    api(monkeypatch, {"five_hour": None, "seven_day": None})
+    api(monkeypatch, result)
 
     usage = claude.fetch(NOW)
 
-    assert used(usage) == {"weekly": 13.0}
     assert usage.missing_windows == {"5h": None}
+    assert usage.blank_windows == blank
+
+
+def test_short_window_dropped_from_screen_after_reset_is_not_blank(monkeypatch, probes):
+    prime(monkeypatch)
+    api(monkeypatch, http_error(404))
+    reset = NOW + timedelta(hours=2)
+    monkeypatch.setattr(claude, "_usage_sample", fallback.Sample(
+        LOGIN, reset - timedelta(minutes=2), (("5h", 90.0, None), ("weekly", 13.0, None))))
+    usage = claude.fetch(reset + timedelta(minutes=1))
+    assert used(usage) == {"weekly": 13.0}
     assert usage.blank_windows == frozenset()
+
+
+MEASURED = primary()["five_hour"]
+RESET_ONLY = {**MEASURED, "utilization": None}
+BROKEN = {"utilization": "bad"}
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("days_ago,short,weekly,expected", [
+    (None, None, 13.0, ("go", 87)),
+    (1, None, 13.0, ("go", 87)),
+    (8, MEASURED, 13.0, ("go", 87)),
+    (6, MEASURED, 13.0, ("unknown", 87)),
+    (8, RESET_ONLY, 13.0, ("go", 87)),
+    (6, RESET_ONLY, 13.0, ("unknown", 87)),
+    (8, BROKEN, 13.0, ("go", 87)),
+    (6, BROKEN, 13.0, ("unknown", 87)),
+    (None, None, 99.0, ("stop", 1)),
+])
+def test_routing_uses_weekly_only_usage_screen(monkeypatch, tmp_path, probes, restart,
+                                               days_ago, short, weekly, expected):
+    history = History(tmp_path / "history.jsonl")
+    poller = cli.Poller(history, enabled={"claude"})
+    monkeypatch.setattr(providers, "fetch_all", lambda now, **kw: [claude.fetch(now)])
+    monkeypatch.setattr(gate, "BURN_PATH", tmp_path / "burn.json")
+    monkeypatch.setattr(gate, "OFF_PATH", tmp_path / "off.json")
+    monkeypatch.setattr(gate, "now_local", lambda: NOW)
+    (tmp_path / "config.toml").write_text("[routing]\nenabled = true\n")
+    cfg = load_config(tmp_path / "config.toml")
+    if days_ago is not None:
+        at = NOW - timedelta(days=days_ago)
+        api(monkeypatch, {**primary(now=at), "five_hour": short})
+        poller.fetch(at)
+    if restart:  # API の記憶は消え、前回値と履歴だけが残る
+        monkeypatch.setattr(claude, "_api_resets", None)
+        monkeypatch.setattr(claude, "_api_reading", None)
+        poller = cli.Poller(history, enabled={"claude"})
+    monkeypatch.setattr(claude, "_usage_sample", fallback.Sample(
+        LOGIN, NOW, (("weekly", weekly, None), ("weekly_fable", 0.0, None))))
+    api(monkeypatch, http_error(404))
+
+    usage = poller.fetch(NOW)[0]
+    data = status.build_status(cfg, cli.build_cards([usage], history, NOW), [usage], NOW,
+                               all_windows=cli.all_window_paces([usage], history, NOW))
+
+    result = data["routing"]["workers"][0]
+    assert (result["verdict"], result["remaining"]) == expected
+
+
+def test_short_window_reset_saved_by_older_version_is_evidence(monkeypatch, probes):
+    usage_sample(monkeypatch, "weekly")
+    api(monkeypatch, http_error(404))
+    usage = claude.fetch(NOW)
+    before = NOW - timedelta(days=1)
+    previous = replace(usage, fetched_at=before, missing_windows={"5h": NOW})
+
+    assert cli._track_claude_short_window(usage, previous).short_measured_at == before
 
 
 @pytest.mark.parametrize("mode", ["off", None])
@@ -449,6 +525,11 @@ def test_usage_screen_keeps_other_week_labels_without_limit_note():
     screen("Current session", "13% used", "Current session", "14% used"),
     screen("Current session", "13% used", certain=False),
     screen("Context window", "13% used"),
+    screen("5-hour limit", "13% used", "Current week (all models)", "8% used"),
+    screen("Cur", "", "Current week (all models)", "8% used"),
+    screen("Current week (all models)", "Current week (Fable", "0% used"),
+    screen("Current sessio", "", "Current week (all models)", "8% used"),
+    screen("Current week (all models)", "8% used", "Current 5-hour session"),
 ] + [screen("Current session", "13% used", *notice) for notice in (
     ["Showing last-known usage"], ["Couldn\u2019t refresh usage"], ["couldn't refresh"],
     ["Partial usage data"], ["Usage is rate limited, try again"],
@@ -510,6 +591,18 @@ def test_gone_endpoint_reads_usage_over_pty_once(monkeypatch, tmp_path, refetch)
     assert fake.typed().startswith("/usage\r")
     assert claude._spawn_usage_probe(LOGIN) is False  # 冷却中
     assert not fallback.statusline_path().exists()
+
+
+def test_weekly_only_usage_over_pty_marks_short_window_blank(monkeypatch, tmp_path, refetch):
+    install(monkeypatch, tmp_path,
+            USAGE_SCREEN.replace(" Current session\\r\\n ██ 13% used\\r\\n\\r\\n", ""))
+    api(monkeypatch, http_error(404))
+
+    probe_once(monkeypatch, datetime.now(timezone.utc))
+    usage = claude.fetch(datetime.now(timezone.utc))
+
+    assert used(usage) == {"weekly": 8.0}
+    assert usage.blank_windows == {"5h"}
 
 
 def test_usage_read_across_a_login_change_is_discarded(monkeypatch, tmp_path, refetch):

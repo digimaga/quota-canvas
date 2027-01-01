@@ -139,9 +139,11 @@ bundled engine, falling back to `~/dev/quota-canvas/.venv/bin/quota-canvas` if a
   `exhausted_window_resets` (window key → reset time of a window that is not visible
   now but was last seen exhausted). Such a base window (`5h` / `weekly`) is not treated
   as 0%: the worker is `unknown`, or `stop` while exhaustion is known. A `5h` window
-  returned empty (`null`, or an object with only `null` values) is left out of
-  `missing_windows` when the same response measured `weekly` and neither the last good
-  values nor the readable history show `5h` usage in the last 7 days: the plan has no such window, so routing uses
+  returned empty (`null`, or an object with only `null` values), or absent from the
+  `/usage` screen read as a fallback, is left out of
+  `missing_windows` when the same reading measured `weekly` and neither the last good
+  values nor the readable history show a `5h` window in the last 7 days (an unreadable
+  but non-empty `5h` counts as shown): the plan has no such window, so routing uses
   the weekly window alone. A known exhaustion still stops the worker until its reset.
 
 - `refresh_handled_at` — the time a fetch responding to a refresh request completed,

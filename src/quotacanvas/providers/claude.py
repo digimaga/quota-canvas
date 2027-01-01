@@ -21,7 +21,8 @@ API で利用量を読めないときの予備 (値の条件は _claude_fallback
 1. /usage: API が 404/410/426・応答が JSON の object でない・枠が 1 つも無いときだけ、
    "cli" / "exec" なら /status と同じ PTY の仕組みで開いて読む (別スレッドで 10 分に
    1 回まで。/status の更新と同時には走らない)。読めた直後の取り直しでは、失敗した
-   API をもう一度呼ばない。画面に無い 5h / weekly は missing_windows にする。画面の値を
+   API をもう一度呼ばない。画面に無い 5h / weekly は missing_windows にする (見出しごと
+   無い 5h は blank_windows にも入れ、契約に無い窓かは cli が履歴で確かめる)。画面の値を
    読んだあとに、API で分かっている同じログインの reset を過ぎた窓も出さない。
 2. 利用者がステータスラインから渡した直近の rate_limits: 直前に成功した API と同じ
    ログイン・同じ reset の窓だけを重ね、stale_error を付けた表示の候補にする
@@ -702,7 +703,8 @@ def _touch_via_status(claude_cli: str, env: Dict[str, str], refresh_dir: str,
         try:
             proc = process.start(
                 subprocess.Popen,
-                [claude_cli, "--setting-sources", "project", "--strict-mcp-config"],
+                [claude_cli, "--setting-sources", "project", "--strict-mcp-config",
+                 "--no-chrome"],  # Chrome 連携の案内が入力欄をふさがないように
                 stdin=slave, stdout=slave, stderr=slave, cwd=cwd,
                 env=env,
             )
@@ -1023,8 +1025,9 @@ def _screen_usage(login: str, subscription: Optional[str],
                   now: datetime) -> Optional[ProviderUsage]:
     """読み取り済みの /usage の値。fetched_at は値を読んだ時刻。"""
     resets = _api_resets[1] if _api_resets is not None and _api_resets[0] == login else None
-    sample = _claude_fallback.usable(_usage_sample, login, now, _primary_ok_at, resets)
-    if sample is None:
+    latest = _usage_sample  # 別スレッドが差し替えるので 1 回だけ読む
+    sample = _claude_fallback.usable(latest, login, now, _primary_ok_at, resets)
+    if latest is None or sample is None:
         return None
     windows = []
     for key, used, resets_at in sample.windows:
@@ -1039,9 +1042,12 @@ def _screen_usage(login: str, subscription: Optional[str],
     shown = {w.key for w in windows}
     missing = {key: None for key in ("5h", "weekly")
                if key not in shown and not _contract_lacks(login, key)}
+    # reset を過ぎて落とした 5h は画面にあったので、契約に無い窓とは言えない
+    on_screen = {key for key, _used, _reset in latest.windows}
     name = parse_claude({}, now, subscription)[0]
     return ProviderUsage("claude", name, windows, fetched_at=sample.observed_at,
-                         missing_windows=missing)
+                         missing_windows=missing,
+                         blank_windows=frozenset({"5h"} & missing.keys() - on_screen))
 
 
 def _statusline_usage(login: str, now: datetime,
@@ -1222,11 +1228,11 @@ def _parse_claude_usage(data: Dict[str, Any], subscription_type: Optional[str],
     return ("Claude " + suffix).strip(), windows, missing
 
 
-def _blank_windows(data: Dict[str, Any], windows: List[Window]) -> FrozenSet[str]:
-    """応答に項目はあるが中身がすべて空 (null) の 5h。同じ応答で週間枠を実測できたときだけ。
+def _blank_windows(data: Dict[str, Any]) -> FrozenSet[str]:
+    """応答に項目はあるが中身がすべて空 (null) の 5h。
 
     値やキー名が崩れた項目は、契約に無い窓とは言えないので含めない。"""
-    if "five_hour" not in data or all(w.key != "weekly" for w in windows):
+    if "five_hour" not in data:
         return frozenset()
     entry = data["five_hour"]
     blank = entry is None or (isinstance(entry, dict)
@@ -1331,7 +1337,7 @@ def _get_usage(token: str, subscription: Optional[str], now: datetime) -> Provid
         reset_credits=_parse_reset_credits(data.get("cedar_ember"), observed_at),
         balances=balances,
         missing_windows=missing,
-        blank_windows=_blank_windows(data, windows),
+        blank_windows=_blank_windows(data),
     )
 
 
@@ -1396,8 +1402,10 @@ def fetch(now: datetime) -> ProviderUsage:
     missing = {key: reset
                for key, reset in {**fallback.missing_windows, **usage.missing_windows}.items()
                if key not in shown}
+    # API の 5h が空ではなく崩れていたときは、画面に無くても契約に無い窓とはみなさない
+    blank = fallback.blank_windows - (usage.missing_windows.keys() - usage.blank_windows)
     return replace(usage, windows=fallback.windows, missing_windows=missing, error=None,
-                   fetched_at=fallback.fetched_at)
+                   blank_windows=blank, fetched_at=fallback.fetched_at)
 
 
 PROVIDER = Provider(

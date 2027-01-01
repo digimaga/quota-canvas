@@ -406,12 +406,20 @@ def _last_good_expired(usage: ProviderUsage, now: datetime) -> bool:
 
 def _track_claude_short_window(usage: ProviderUsage,
                                previous: Optional[ProviderUsage]) -> ProviderUsage:
-    """5h が見えない間、同じログインで最後に 5h を実測した時刻を前回値から引き継ぐ。"""
-    if (usage.provider.partition("@")[0] != "claude" or previous is None
+    """5h を実測できない間、同じログインで最後に 5h があると分かった時刻を引き継ぐ。
+
+    空ではない 5h (reset だけある・値が崩れている) は、今もある窓として今回の時刻にする。"""
+    if (usage.provider.partition("@")[0] != "claude"
             or any(w.key == "5h" for w in usage.windows)):
         return usage
-    measured = (previous.fetched_at if any(w.key == "5h" for w in previous.windows)
-                else previous.short_measured_at)
+    if "5h" in usage.missing_windows and "5h" not in usage.blank_windows:
+        return replace(usage, short_measured_at=usage.fetched_at)
+    if previous is None:
+        return usage
+    # reset だけ分かっていた 5h も見る (short_measured_at の無い、以前の版の前回値のため)
+    present = (any(w.key == "5h" for w in previous.windows)
+               or previous.missing_windows.get("5h") is not None)
+    measured = previous.fetched_at if present else previous.short_measured_at
     return replace(usage, short_measured_at=measured) if measured is not None else usage
 
 
@@ -419,10 +427,11 @@ def _drop_absent_claude_window(usage: ProviderUsage, history: History,
                                now: datetime) -> ProviderUsage:
     """空の 5h を、契約に無い窓として missing_windows から外す。
 
-    直近 1 週間に 5h の実測が無いと、前回の成功値と履歴の両方で確かめられたときだけ。
+    同じ取得で週間枠を実測できていて、直近 1 週間に 5h が無かったと、前回の成功値と
+    履歴の両方で確かめられたときだけ。
     最近まで使えていた 5h が空になったときや、履歴を読めない・保持期間が 1 週間に
     満たないときは、欠損として判定を止めたままにする。"""
-    if "5h" not in usage.blank_windows:
+    if "5h" not in usage.blank_windows or all(w.key != "weekly" for w in usage.windows):
         return usage
     since = now - timedelta(days=7)
     samples = history.samples(usage.provider + ":5h")
