@@ -2,7 +2,7 @@
 
 [English](README.md) | 日本語
 
-Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / Kimi Code / OpenCode Go / Devin / Muse / OpenDesign / Command Code の利用枠の残量とペースを、Mac のデスクトップやメニューバー、または任意の TURZX 9.2" USB 画面に表示する macOS アプリ。
+Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / Kimi Code / OpenCode Go / Devin / Muse / OpenDesign / Command Code / Vercel Token Pass / Fireworks Nexus の利用枠の残量とペースを、Mac のデスクトップやメニューバー、または任意の TURZX 9.2" USB 画面に表示する macOS アプリ。
 
 ![macOS のデスクトップに埋め込んだ QuotaCanvas のパネル](docs/images/desktop-ja.png)
 
@@ -16,7 +16,7 @@ Claude / Codex / GLM / Grok / Gemini / OpenRouter / DeepSeek / Kimi / Kimi Code 
 - 利用ペース、枯渇予測、履歴を表示する。
 - 公式 status ページ（Claude / OpenAI(Codex) / Gemini）の障害を、サービス名の横の小さな印で知らせる。情報提供だけで、振り分けや推薦の判定は変えない。
 - 手動配置にカレンダーパネル（≥ 1 日の窓のリセット日に印、週の始まりは日曜 / 月曜から選択）を置ける。
-- 2 段の小パネルに 2 本目の細いバーを出せる。レイアウト設定でパネルごとに表示の有無と窓を選べる（自動はメインより短い窓を選び、メインが 1 日未満なら最短の 1 日以上の窓＝週間など）。既定では OpenCode Go・OpenDesign Go・Gemini・Devin・Kimi Code で表示。2 本目に長い窓を出していてその方が状態が悪いときは、カードのバッジもそちらに合わせる。
+- 2 段の小パネルに 2 本目の細いバーを出せる。レイアウト設定でパネルごとに表示の有無と窓を選べる（自動はメインより短い窓を選び、メインが 1 日未満なら最短の 1 日以上の窓＝週間など）。既定では OpenCode Go・OpenDesign Go・Gemini・Devin・Kimi Code・Vercel Token Pass・Fireworks Nexus で表示。2 本目に長い窓を出していてその方が状態が悪いときは、カードのバッジもそちらに合わせる。
 - Claude Code / Codex プラグインで、残量とペースに基づく AI ワーカーの振り分けを支援する（上級者向け）。
 
 ## 対応サービス
@@ -64,12 +64,16 @@ DMG をビルドするには Swift Command Line Tools を用意し、`cd app && 
 
 ### v0.5.2 の主な変更
 
-- Kimi Code の利用枠に対応した。5 時間枠と会員全体で共有する月間枠を表示し、週間枠は API が値を返すときだけ表示する。初期状態はオフ。設定の「サービス」でオンにして接続先の地域を選び、Kimi Code 専用のキー（Moonshot のキーとは別）を入れる。
+- Vercel Token Pass（課金期間ごとの月間枠と対象プランの 5 時間枠）と Fireworks Nexus（月間枠・5 時間枠）の利用枠表示および振り分けに対応した。
+- Kimi Code の利用枠に対応した。5 時間枠と会員全体で共有する月間枠を表示し、週間枠は API が値を返すときだけ表示する（月間枠と併記された旧形式の値は除く）。初期状態はオフ。設定の「サービス」でオンにして接続先の地域を選び、Kimi Code 専用のキー（Moonshot のキーとは別）を入れる。
+- デスクトップ配置と設定画面を刷新した。デスクトップ中心の 5 タブ構成になり、パレットからのドラッグ＆ドロップ配置・3 サイズ切替（スリムカード対応）・可変行高・空きマスの透過・カラーバッジ付きカレンダー表示に対応した。
 - Antigravity CLI 1.5.22 以上は `agy usage --json` で読み、それより古い対応版は従来の `/usage` を使う。
-- GLM の不正なリセット時刻や、あり得ないリセット時刻は表示しない。
-- Codex の週間使用率がリセット前に急に 0% 近くまで下がった場合は、測り直して確認できてから反映する。
-- 使用率が欠けた枠を 0% とみなさない。直前の正常な値は、別のアカウントへ引き継がない。
-- 応答を使えないとき、Grok は対応版の CLI に限り `grok usage --json` を予備に使える。Claude は API の応答が不整合な場合に限り、CLI の `/usage` を予備に使える。[ステータスライン](#claude-のステータスライン任意)から渡した値は参考表示に使う。
+- 取得の信頼性と精度を改善した。GLM の不正なリセット時刻は表示せず、Codex の週間使用率がリセット前に急に 0% 近くまで下がった場合は測り直してから反映する。使用率が欠けた枠を 0% とみなさず別アカウントへ直前値を引き継がないほか、5 時間枠のない Claude 契約を週間枠だけで判定できるようにした。
+- 応答を使えないとき、Grok は対応版の CLI に限り `grok usage --json` を予備に使える。Claude は API の応答が不整合な場合に限り、CLI の `/usage`（倍率表示を含む）を予備に使える。[ステータスライン](#claude-のステータスライン任意)から渡した値は参考表示に使う。
+- 月間窓の長さを暦月・実測基準に統一し、7 日以上の枠の序盤での早すぎる余剰判定を抑え、睡眠帯の壁時計切替と DST 計算の不具合を修正した。
+- 用途別に担当を 1 つ選ぶ `routing pick` を追加し、同梱 `libusb` での最低対応 macOS 非互換を修正した。
+
+詳しくは [v0.5.2 のリリースノート](https://github.com/digimaga/quota-canvas/releases/tag/v0.5.2)を参照。
 
 ### v0.5.1 の主な変更
 

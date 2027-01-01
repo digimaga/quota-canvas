@@ -2,7 +2,7 @@
 
 English | [日本語](README.ja.md)
 
-A macOS menu bar app that shows remaining quota and usage pace for Claude, Codex, GLM, Grok, Gemini, OpenRouter, DeepSeek, Kimi, Kimi Code, OpenCode Go, Devin, Muse, OpenDesign, and Command Code on your desktop, in the menu bar, or on an optional TURZX 9.2" USB screen.
+A macOS menu bar app that shows remaining quota and usage pace for Claude, Codex, GLM, Grok, Gemini, OpenRouter, DeepSeek, Kimi, Kimi Code, OpenCode Go, Devin, Muse, OpenDesign, Command Code, Vercel Token Pass, and Fireworks Nexus on your desktop, in the menu bar, or on an optional TURZX 9.2" USB screen.
 
 ![QuotaCanvas panel embedded in the macOS desktop](docs/images/desktop-ja.png)
 
@@ -15,8 +15,8 @@ Embedded in the desktop like wallpaper — your icons stay on top, and windows c
 - Receive notifications about quota status, expired sign-in for configured credentials, and long windows projected to leave quota unused before reset.
 - See usage pace, projected exhaustion, and history.
 - Show an incident from the official status page (Claude, OpenAI/Codex, Gemini) as a small mark beside the service name — informational only, so routing and recommendations never change because of it.
-- Place a calendar panel in the manual layout (dots on reset days of windows ≥ 1 day; week starts Sunday or Monday).
-- Show a second thin bar in small two-row panels; the layout settings choose per panel whether it appears and which window it shows (auto picks a shorter window, or the shortest window of a day or more — such as weekly — when the main window is under a day). On by default for OpenCode Go, OpenDesign Go, Gemini, Devin and Kimi Code; when it shows a longer window in a worse state, the card badge follows that window.
+- Place a calendar panel in the manual layout (markers on reset days of windows ≥ 1 day; week starts Sunday or Monday).
+- Show a second thin bar in small two-row panels; the layout settings choose per panel whether it appears and which window it shows (auto picks a shorter window, or the shortest window of a day or more — such as weekly — when the main window is under a day). On by default for OpenCode Go, OpenDesign Go, Gemini, Devin, Kimi Code, Vercel Token Pass, and Fireworks Nexus; when it shows a longer window in a worse state, the card badge follows that window.
 - Route AI workers using quota and pace information with Claude Code / Codex plugins (advanced).
 
 ## Supported services
@@ -64,12 +64,16 @@ To uninstall, turn off “Run the engine in the background” in settings before
 
 ### What's new in v0.5.2
 
-- Added Kimi Code quota: a 5-hour window and a monthly pool shared across the membership, plus a weekly window when the API returns one. It is off by default: turn it on in Settings > Services, choose the region, and enter a dedicated Kimi Code key (separate from the Moonshot key).
+- Added Vercel Token Pass (monthly billing-period allowance and 5-hour window) and Fireworks Nexus (monthly and 5-hour included usage) quota tracking and routing support.
+- Added Kimi Code quota: a 5-hour window and a monthly pool shared across the membership, plus a weekly window when the API returns one (ignoring legacy combined monthly figures). It is off by default: turn it on in Settings > Services, choose the region, and enter a dedicated Kimi Code key (separate from the Moonshot key).
+- Redesigned desktop layout and settings: five desktop-focused settings tabs, drag-and-drop card placement from a palette with three card sizes (including slim cards), variable row heights, transparent empty cells, and color-badged calendar reset markers.
 - Antigravity CLI 1.5.22 or later is read with `agy usage --json`; older supported versions keep using `/usage`.
-- Invalid or implausible GLM reset times are no longer shown.
-- A sudden drop of Codex weekly usage to near zero before its reset is accepted only after a second measurement.
-- A missing usage rate is not treated as 0%, and last good data is not carried over to a different account.
-- When a response cannot be used, Grok can try `grok usage --json` (supported CLI versions only), and Claude can try the CLI's `/usage` if the API response is inconsistent. Values passed from your [status line](#claude-status-line-optional) are for reference only.
+- Improved quota reliability and accuracy: invalid GLM reset times are hidden, sudden mid-week drops in Codex weekly usage are re-checked before updating, missing usage rates are not treated as 0%, last good data is not carried over across accounts, and Claude plans without a 5-hour window are evaluated using their weekly window alone.
+- When a response cannot be used, Grok can try `grok usage --json` (supported CLI versions only), and Claude can try the CLI's `/usage` (including multiplier displays) if the API response is inconsistent. Values passed from your [status line](#claude-status-line-optional) are for reference only.
+- Unified monthly window lengths to calendar-month / measured periods, reduced overly early surplus verdicts on 7-day+ windows, and fixed sleep-window wall-clock / DST pacing edge cases.
+- Added `routing pick` for selecting a worker by task type and fixed `libusb` bundling compatibility on the minimum supported macOS version.
+
+See the [v0.5.2 release notes](https://github.com/digimaga/quota-canvas/releases/tag/v0.5.2) for more details.
 
 ### What's new in v0.5.1
 
