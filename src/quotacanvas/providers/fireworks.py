@@ -111,7 +111,6 @@ def parse_plan_usage(data: Any, now: Optional[datetime] = None) -> List[Window]:
     if not isinstance(data, dict):
         raise ValueError("invalid Fireworks Nexus usage response")
     monthly = data.get("monthly")
-    rolling = data.get("rollingWindow")
 
     monthly_used = _percent(monthly, "monthly")
     start = _time(monthly.get("startTime"), "monthly start", required=True)
@@ -123,9 +122,16 @@ def parse_plan_usage(data: Any, now: Optional[datetime] = None) -> List[Window]:
     if now is not None and end <= now:
         raise ValueError("Fireworks returned an expired monthly allowance")
 
-    rolling_used = _percent(rolling, "rollingWindow")
-    _time(rolling.get("startTime"), "rollingWindow start", required=False)
-    rolling_reset = _time(rolling.get("endTime"), "rollingWindow end", required=False)
+    if "rollingWindow" not in data:
+        raise ValueError("invalid Fireworks rollingWindow usage")
+    rolling = data["rollingWindow"]
+    if rolling is None:
+        rolling_used = 0.0
+        rolling_reset = None
+    else:
+        rolling_used = _percent(rolling, "rollingWindow")
+        _time(rolling.get("startTime"), "rollingWindow start", required=False)
+        rolling_reset = _time(rolling.get("endTime"), "rollingWindow end", required=False)
 
     return [
         Window(ID, "30d", t("providers.window.monthly"),

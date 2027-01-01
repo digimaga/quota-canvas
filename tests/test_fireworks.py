@@ -77,6 +77,26 @@ def test_idle_rolling_window_allows_null_reset():
     assert by_key["5h"].length == timedelta(hours=5)
 
 
+def test_null_rolling_window_is_idle_five_hour_window():
+    data = _plan()
+    data["rollingWindow"] = None
+    data["overageStatus"] = "NOT_ENABLED"
+    windows = fireworks.parse_plan_usage(data)
+    assert [w.key for w in windows] == ["30d", "5h"]
+    assert windows[0].used_percent == pytest.approx(42.5)
+    short = windows[1]
+    assert short.id == "fireworks:5h"
+    assert short.label == "5時間"
+    assert short.used_percent == 0.0
+    assert short.resets_at is None
+    assert short.length == timedelta(hours=5)
+
+
+def test_missing_rolling_window_key_is_an_error():
+    with pytest.raises(ValueError, match="invalid Fireworks rollingWindow usage"):
+        fireworks.parse_plan_usage({"monthly": PLAN["monthly"]})
+
+
 def test_shortened_monthly_period_uses_reported_length():
     data = _plan()
     end = datetime(2026, 12, 11, tzinfo=UTC)
@@ -295,6 +315,31 @@ def test_fetch_discovers_single_account_user_and_usage(monkeypatch):
     # Discovered account/user must not appear in the returned public value.
     assert "dummy-account" not in repr(usage)
     assert "dummy-user" not in repr(usage)
+
+
+def test_fetch_accepts_null_rolling_window(monkeypatch):
+    monkeypatch.setattr(_base.keychain, "read_available",
+                        lambda account: "dummy-key")
+    calls = []
+    usage_response = _plan()
+    usage_response["rollingWindow"] = None
+    usage_response["overageStatus"] = "NOT_ENABLED"
+    responses = {
+        "https://api.fireworks.ai/v1/accounts?pageSize=2": ACCOUNTS,
+        "https://api.fireworks.ai/v1/accounts/dummy-account/users?pageSize=2": USERS,
+        "https://api.fireworks.ai/v1/accounts/dummy-account/users/dummy-user/"
+        "nexusPlanUsage": usage_response,
+    }
+    monkeypatch.setattr(fireworks, "http_get_json", _fake_api(responses, calls))
+
+    usage = fireworks.fetch(NOW)
+    assert usage.provider == "fireworks"
+    assert usage.error is None
+    assert [w.key for w in usage.windows] == ["30d", "5h"]
+    short = usage.windows[1]
+    assert short.used_percent == 0.0
+    assert short.resets_at is None
+    assert short.length == timedelta(hours=5)
 
 
 def test_fetch_uses_extra_account_key(monkeypatch):
