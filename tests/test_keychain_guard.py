@@ -17,8 +17,10 @@ import types
 
 import pytest
 
-from quotacanvas import keychain, providers
+from quotacanvas import keychain, providers, status
+from quotacanvas.config import load_config
 from quotacanvas.i18n import t
+from quotacanvas.notifications import plan
 from quotacanvas.platform_support import security
 from quotacanvas.providers import CredentialError, claude, gemini, glm, opencode
 
@@ -302,6 +304,110 @@ def test_claude_failure_does_not_block_gemini_read(monkeypatch, clock):
         gemini._read_entry()
     assert str(exc.value) == t("providers.no_credentials")
     assert len(stub.calls) == 2  # Gemini は冷却されておらず、読みに行けた
+
+
+def test_api_key_provider_keychain_failure_and_cooldown_are_transient(
+        monkeypatch, clock, tmp_path):
+    """最初の timeout と冷却中の 2 巡目の両方で、API key provider を未設定扱いしない。"""
+    SecurityStub(monkeypatch, subprocess.TimeoutExpired("security", 15), not_found())
+    monkeypatch.delenv("ZAI_API_KEY", raising=False)
+
+    first = providers.fetch_all(enabled={"glm"})
+    assert first[0].error_kind == "transient"
+    assert first[0].error == t("cli.keychain.timeout")
+    cfg = load_config(tmp_path / "missing.toml")
+    first_status = status.build_status(cfg, [], first, first[0].fetched_at)
+    assert first_status["provider_fetches"]["glm"]["error_kind"] == "transient"
+    assert plan(None, first_status, first[0].fetched_at, set()) == []
+
+    second = providers.fetch_all(enabled={"glm"})
+    assert second[0].error_kind == "transient"
+    assert second[0].error == t("providers.keychain_unavailable")
+    second_status = status.build_status(cfg, [], second, second[0].fetched_at)
+    assert second_status["provider_fetches"]["glm"]["error_kind"] == "transient"
+    assert plan(first_status, second_status, second[0].fetched_at, set()) == []
+
+
+def test_all_keychain_api_providers_stay_transient_through_cooldown(monkeypatch, clock):
+    """Keychain 優先の API key provider は、最初の失敗と冷却中の再取得の両方で transient。"""
+    SecurityStub(monkeypatch, subprocess.TimeoutExpired("security", 15))
+    for variable in ("ZAI_API_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY",
+                     "MOONSHOT_API_KEY", "OPENCODE_API_KEY", "COMMANDCODE_API_KEY",
+                     "KIMI_CODE_API_KEY", "AI_GATEWAY_API_KEY", "FIREWORKS_API_KEY"):
+        monkeypatch.delenv(variable, raising=False)
+    enabled = {"glm", "openrouter", "deepseek", "kimi", "opencode", "devin",
+               "commandcode", "kimicode", "vercel", "fireworks"}
+
+    first = {u.provider: u for u in providers.fetch_all(
+        enabled=enabled, kimicode_region="international")}
+    assert set(first) == enabled
+    assert {u.error_kind for u in first.values()} == {"transient"}, {
+        pid: (u.error, u.error_kind) for pid, u in first.items()}
+
+    second = {u.provider: u for u in providers.fetch_all(
+        enabled=enabled, kimicode_region="international")}
+    assert set(second) == enabled
+    assert {u.error_kind for u in second.values()} == {"transient"}
+    assert {u.error for u in second.values()} == {t("providers.keychain_unavailable")}
+
+
+def test_gemini_keychain_failure_and_cooldown_are_transient(
+        monkeypatch, clock, tmp_path):
+    """Gemini のプラン名用 Keychain が timeout・冷却中でも枠取得と通知は壊れない。"""
+    monkeypatch.setattr(gemini, "_read_entry", _REAL_GEMINI_READ)
+    monkeypatch.setattr(gemini, "_plan_cache", None)
+    monkeypatch.setattr(gemini, "_plan_fetched_at", None)
+    monkeypatch.setattr(gemini, "_plan_fingerprint", None)
+    monkeypatch.setattr(
+        gemini, "_agy_usage",
+        lambda: {"groups": [{"buckets": [
+            {"id": "gemini-weekly", "window": "weekly",
+             "remaining_fraction": 0.8, "reset_time": None},
+        ]}]},
+    )
+    stub = SecurityStub(monkeypatch, subprocess.TimeoutExpired("security", 15), not_found())
+    cfg = load_config(tmp_path / "missing.toml")
+
+    first = providers.fetch_all(enabled={"gemini"})
+    assert first[0].error is None
+    assert first[0].error_kind is None
+    assert first[0].name == "Gemini"
+    assert len(first[0].windows) == 1
+    assert len(stub.calls) == 1
+    first_status = status.build_status(cfg, [], first, first[0].fetched_at)
+    assert first_status["provider_fetches"]["gemini"]["error_kind"] is None
+    assert plan(None, first_status, first[0].fetched_at, set()) == []
+
+    second = providers.fetch_all(enabled={"gemini"})
+    assert second[0].error is None
+    assert second[0].error_kind is None
+    assert second[0].name == "Gemini"
+    assert len(stub.calls) == 1  # 冷却中の 2 巡目は security を起動しない
+    second_status = status.build_status(cfg, [], second, second[0].fetched_at)
+    assert second_status["provider_fetches"]["gemini"]["error_kind"] is None
+    assert plan(first_status, second_status, second[0].fetched_at, set()) == []
+
+    with pytest.raises(CredentialError) as exc:
+        gemini._read_entry()
+    assert str(exc.value) == t("providers.keychain_unavailable")
+    assert providers._classify(exc.value) is providers.ErrorKind.TRANSIENT
+
+
+def test_api_key_provider_disable_switch_is_transient_without_env(
+        monkeypatch, clock, tmp_path):
+    """停止スイッチ中も Keychain 項目なしとは区別し、env fallback が無ければ transient。"""
+    stub = SecurityStub(monkeypatch, proc(stdout="secret"))
+    monkeypatch.setenv(security.DISABLE_ENV, "1")
+    monkeypatch.delenv("ZAI_API_KEY", raising=False)
+
+    usages = providers.fetch_all(enabled={"glm"})
+    assert usages[0].error == t("providers.keychain_unavailable")
+    assert usages[0].error_kind == "transient"
+    assert stub.calls == []
+    cfg = load_config(tmp_path / "missing.toml")
+    payload = status.build_status(cfg, [], usages, usages[0].fetched_at)
+    assert payload["provider_fetches"]["glm"]["error_kind"] == "transient"
+    assert plan(None, payload, usages[0].fetched_at, set()) == []
 
 
 # ----------------------- 別 provider の env / CLI auth fallback を止めない
