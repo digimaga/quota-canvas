@@ -887,12 +887,13 @@ def advice_text(pace, compact=False, now=None, on_credits=False):
         return t("render.advice.fresh_compact") if compact \
             else t("render.advice.fresh")
 
-    # Less than one unit (1h / 1 day) to the deadline: a per-unit allowance would
-    # exceed what is left (75% in 18 min = "244%/h"), so talk about the rest.
+    # 締切が近いときは「1日あたり」の許容量ではなく残りを全体で伝える。1日以上の
+    # 窓は 2 日未満で切り替える (残り7%・あと1日10時間 で「1日5%まで」と出すと、
+    # 2 日分で残量を超えるように読める)。1日未満の窓は 1 時間未満。
     # 締切は advice = "bedtime" のとき「寝るまで」、それ以外はリセット。
     hourly = win.length < timedelta(days=1)
-    unit_len = timedelta(hours=1) if hourly else timedelta(days=1)
-    last_unit = left_in is not None and left_in < unit_len
+    rest_only_under = timedelta(hours=1) if hourly else timedelta(days=2)
+    last_unit = left_in is not None and left_in < rest_only_under
     left = _round(100.0 - win.used_percent)
     left = "?" if left is None else max(0, left)
 

@@ -1,7 +1,7 @@
 """advice_text() の last_unit 分岐と 1 日未満の窓の文言 (render.py) のテスト。
 
 - リセットまでの残り時間が 1 単位 (5 時間枠など 1 日未満の枠なら 1 時間、
-  1 日以上の枠なら 1 日) を切るときは、1 単位あたりの許容量
+  1 日以上の枠なら 2 日) を切るときは、1 単位あたりの許容量
   (「1時間あたり 244%」など、残り時間より大きく意味をなさない数字) を
   出さず、リセットまでの残り時間を伝える。
 - 1 日未満の窓では 1 単位あたりの許容量をやめて、残量と締切までの時間を
@@ -152,6 +152,27 @@ def test_weekly_last_unit_normal():
     assert text == "このままだと約78%余る · リセットまで23時間、残り81%は自由に使える"
     # 残り 23時間 (< 1日) で「1日 約○○%まで」は意味をなさない
     assert "1日" not in text
+
+
+# --- 30日枠・リセットまで 2日未満 (1日あたりの許容量 x 2日 が残量を超える) ------
+
+
+@pytest.mark.parametrize("used,compact_expected,normal_expected", [
+    (99.0, "リセットまで1日10時間",
+     "ペースを落とす · リセットまでの1日10時間は残り1%で"),
+    (95.0, "リセットまで1日10時間",
+     "ほぼ使い切れる見込み · リセットまで1日10時間"),
+], ids=["over", "tight"])
+def test_monthly_under_two_days_talks_about_the_rest(used, compact_expected, normal_expected):
+    pace = _pace(used, timedelta(days=1, hours=10), timedelta(days=31))
+    assert advice_text(pace, compact=True, now=NOW) == compact_expected
+    assert advice_text(pace, compact=False, now=NOW) == normal_expected
+
+
+def test_monthly_two_days_left_keeps_per_day_allowance():
+    pace = _pace(93.0, timedelta(days=2), timedelta(days=31))
+    assert pace.status is PaceStatus.TIGHT
+    assert advice_text(pace, now=NOW) == "ほぼ使い切れる見込み · 1日4%まで"
 
 
 # --- last_unit での状態ごとの文言 (通常サイズ) ------------------------------
