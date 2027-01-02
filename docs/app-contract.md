@@ -41,7 +41,7 @@ bundled engine, falling back to `~/dev/quota-canvas/.venv/bin/quota-canvas` if a
       "used": 80.0, "remaining": 20.0,
       "status": "over",                 // over|tight|on_track|spare|exhausted|fresh|unknown
       "status_label": "ペース超過",
-      "advice": "ペースを約97%落とす · 残り6日は1日3%まで",
+      "advice": "今は1日約102%使用 · 残り6日は1日3%まで",
       "resets_at": "2026-10-31T02:40:44+09:00",
       "fetched_at": "2026-10-24T21:29:12+09:00",    // optional; when this data was fetched
       "exhausts_at": "2026-10-25T15:40:44+09:00",   // optional; OVER のとき

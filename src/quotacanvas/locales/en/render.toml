@@ -154,6 +154,8 @@ short_left_bare_bedtime = "{pct}% left · until bed {span}"
 no_reset = "{label} · reset time unknown"
 slow_down = "Slow down"
 slow_down_pct = "Slow down ~{pct}%"
+# 1日以上の窓のペース超過: 今の 1 日あたりの使用量 (許容量と並べて出す)
+current_usage = "Using about {pct}%/{unit}"
 slow_down_plan = "{head} · {rem}: {allowance}"
 over_last_unit = "Slow down · {pct}% left in the final {span}"
 bedtime_over_last_unit = "Slow down · {pct}% left in the {span} until bed"

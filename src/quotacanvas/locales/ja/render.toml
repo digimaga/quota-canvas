@@ -156,6 +156,8 @@ short_left_bare_bedtime = "残り{pct}% · 寝るまで{span}"
 no_reset = "{label} · リセット時刻が未取得です"
 slow_down = "ペースを落とす"
 slow_down_pct = "ペースを約{pct}%落とす"
+# 1日以上の窓のペース超過: 今の 1 日あたりの使用量 (許容量と並べて出す)
+current_usage = "今は{unit}約{pct}%使用"
 slow_down_plan = "{head} · {rem}は{allowance}まで"
 over_last_unit = "ペースを落とす · リセットまでの{span}は残り{pct}%で"
 bedtime_over_last_unit = "ペースを落とす · 寝るまでの{span}は残り{pct}%で"

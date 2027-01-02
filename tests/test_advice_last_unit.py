@@ -1,7 +1,7 @@
 """advice_text() の last_unit 分岐と 1 日未満の窓の文言 (render.py) のテスト。
 
 - リセットまでの残り時間が 1 単位 (5 時間枠など 1 日未満の枠なら 1 時間、
-  1 日以上の枠なら 2 日) を切るときは、1 単位あたりの許容量
+  1 日以上の枠なら 1 日) を切るときは、1 単位あたりの許容量
   (「1時間あたり 244%」など、残り時間より大きく意味をなさない数字) を
   出さず、リセットまでの残り時間を伝える。
 - 1 日未満の窓では 1 単位あたりの許容量をやめて、残量と締切までの時間を
@@ -11,7 +11,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from dataclasses import replace
+from datetime import datetime, time, timedelta, timezone
 
 import pytest
 
@@ -154,25 +155,52 @@ def test_weekly_last_unit_normal():
     assert "1日" not in text
 
 
-# --- 30日枠・リセットまで 2日未満 (1日あたりの許容量 x 2日 が残量を超える) ------
+# --- 30日枠・リセットまで 1日以上2日未満は 2日分として割る (切り捨て) --------
 
 
-@pytest.mark.parametrize("used,compact_expected,normal_expected", [
-    (99.0, "リセットまで1日10時間",
-     "ペースを落とす · リセットまでの1日10時間は残り1%で"),
-    (95.0, "リセットまで1日10時間",
-     "ほぼ使い切れる見込み · リセットまで1日10時間"),
-], ids=["over", "tight"])
-def test_monthly_under_two_days_talks_about_the_rest(used, compact_expected, normal_expected):
-    pace = _pace(used, timedelta(days=1, hours=10), timedelta(days=31))
-    assert advice_text(pace, compact=True, now=NOW) == compact_expected
-    assert advice_text(pace, compact=False, now=NOW) == normal_expected
+@pytest.mark.parametrize("used,resets_in,compact_expected,normal_expected", [
+    # 7% / 1.4日 = 4.9% ではなく 7% / 2日 = 3.5% -> 3%
+    (93.0, timedelta(days=1, hours=10), "1日 約3%まで", "1日 約3%まで使える"),
+    (93.0, timedelta(days=1), "1日 約3%まで", "1日 約3%まで使える"),
+    (93.0, timedelta(hours=23), "リセットまで23時間", "リセットまで23時間"),
+    # 1日 1% に満たないときは残りを伝える
+    (99.0, timedelta(days=1, hours=10), "リセットまで1日10時間",
+     "リセットまでの1日10時間は残り1%で"),
+], ids=["two_days", "exactly_one_day", "last_day", "below_one_percent"])
+def test_monthly_under_two_days(used, resets_in, compact_expected, normal_expected):
+    pace = _pace(used, resets_in, timedelta(days=31))
+    assert compact_expected in advice_text(pace, compact=True, now=NOW)
+    assert normal_expected in advice_text(pace, compact=False, now=NOW)
 
 
-def test_monthly_two_days_left_keeps_per_day_allowance():
-    pace = _pace(93.0, timedelta(days=2), timedelta(days=31))
-    assert pace.status is PaceStatus.TIGHT
-    assert advice_text(pace, now=NOW) == "ほぼ使い切れる見込み · 1日4%まで"
+@pytest.mark.parametrize("compact", [True, False])
+def test_under_two_days_with_nan_usage_does_not_raise(compact):
+    pace = _pace(float("nan"), timedelta(days=1, hours=10), timedelta(days=31))
+    assert advice_text(pace, compact=compact, now=NOW)
+
+
+def test_monthly_over_under_two_days_counts_two_days():
+    pace = replace(_pace(93.0, timedelta(days=1, hours=10), timedelta(days=31)),
+                   status=PaceStatus.OVER, rate_per_day=10.0)
+    assert advice_text(pace, now=NOW) == "今は1日約10%使用 · 残り2日は1日3%まで"
+
+
+# --- ペース超過は今の 1 日あたりの使用量と許容量を並べる -----------------------
+
+
+@pytest.mark.parametrize("sleep", [None, (time(0), time(8))], ids=["no_sleep", "sleep"])
+def test_weekly_over_shows_current_usage_next_to_allowance(sleep):
+    # 2日で40%使用 = 1日20%。残り60% / 5日 = 1日12%。睡眠設定があっても暦の1日で出す
+    win = Window("codex", "weekly", "週間", 40.0, NOW + timedelta(days=5), timedelta(days=7))
+    pace = compute_pace(win, [], NOW, sleep=sleep, tz=UTC)
+    assert pace.status is PaceStatus.OVER
+    assert advice_text(pace, now=NOW) == "今は1日約20%使用 · 残り5日は1日12%まで"
+
+
+def test_weekly_over_without_visible_gap_omits_current_usage():
+    pace = _pace(40.0, timedelta(days=5), timedelta(days=7))
+    close = replace(pace, rate_per_day=12.3)
+    assert advice_text(close, now=NOW) == "ペースを落とす · 残り5日は1日12%まで"
 
 
 # --- last_unit での状態ごとの文言 (通常サイズ) ------------------------------

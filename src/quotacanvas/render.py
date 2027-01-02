@@ -823,6 +823,17 @@ def _daily_allowance(pace):
     return pace.sustainable_per_day
 
 
+def _daily_usage(pace):
+    # type: (Pace) -> Optional[float]
+    """今の使用ペースを _daily_allowance と同じ「暦の 1 日あたり」で返す。
+    rate_per_day は pacing.sleep 設定時に起きている時間基準なので、許容量と
+    同じ比率 (allowance / sustainable) で換算する。"""
+    allowance = _daily_allowance(pace)
+    if pace.rate_per_day is None or allowance is None or not pace.sustainable_per_day:
+        return None
+    return pace.rate_per_day * allowance / pace.sustainable_per_day
+
+
 def _short_left_advice(head, pct, left_in, bedtime_in):
     # type: (Optional[str], Union[int, str], Optional[timedelta], Optional[timedelta]) -> str
     """1日未満の窓 (5時間枠など) のアドバイス行: 「{head} · 残り91% · あと4時間」。
@@ -887,13 +898,20 @@ def advice_text(pace, compact=False, now=None, on_credits=False):
         return t("render.advice.fresh_compact") if compact \
             else t("render.advice.fresh")
 
-    # 締切が近いときは「1日あたり」の許容量ではなく残りを全体で伝える。1日以上の
-    # 窓は 2 日未満で切り替える (残り7%・あと1日10時間 で「1日5%まで」と出すと、
-    # 2 日分で残量を超えるように読める)。1日未満の窓は 1 時間未満。
+    # Less than one unit (1h / 1 day) to the deadline: a per-unit allowance would
+    # exceed what is left (75% in 18 min = "244%/h"), so talk about the rest.
     # 締切は advice = "bedtime" のとき「寝るまで」、それ以外はリセット。
     hourly = win.length < timedelta(days=1)
-    rest_only_under = timedelta(hours=1) if hourly else timedelta(days=2)
-    last_unit = left_in is not None and left_in < rest_only_under
+    unit_len = timedelta(hours=1) if hourly else timedelta(days=1)
+    last_unit = left_in is not None and left_in < unit_len
+    sust = _daily_allowance(pace)
+    # リセットまで 1 日以上 2 日未満: 残り日数 (1.4 日など) で割ると 2 日分で残量を
+    # 超えて読めるので、2 日分として割って切り捨てる。1% に満たなければ残りを伝える。
+    two_days = not hourly and not last_unit and reset_in is not None \
+        and reset_in < timedelta(days=2)
+    if two_days and sust is not None and math.isfinite(win.used_percent):
+        sust = math.floor((100.0 - win.used_percent) / 2)
+        last_unit = sust < 1
     left = _round(100.0 - win.used_percent)
     left = "?" if left is None else max(0, left)
 
@@ -930,7 +948,6 @@ def advice_text(pace, compact=False, now=None, on_credits=False):
             if no_badge:
                 return no_badge_fallback
             return with_spare_forecast(None) if quiet else _badge(st)
-        sust = _daily_allowance(pace)
         if last_unit:
             key = "render.advice.bedtime_compact_reset" if bedtime_in is not None \
                 else "render.advice.compact_reset"
@@ -977,16 +994,17 @@ def advice_text(pace, compact=False, now=None, on_credits=False):
     # Windows of a day or longer (weekly etc.) talk in the per-day allowance.
     # 表示は暦の 1 日あたり (pacing.sleep 設定時は sustainable_per_day より
     # 小さくなる)。
-    sust = _daily_allowance(pace)
     unit = t("render.advice.unit_day")
     per_unit = _round(sust) if sust is not None else None
     unit_txt = t("render.advice.allowance", unit=unit, pct=per_unit) \
         if per_unit is not None else None
-    rem_txt = t("render.advice.rem_days", d=max(0, reset_in.days))
+    rem_txt = t("render.advice.rem_days", d=2 if two_days else max(0, reset_in.days))
     if st is PaceStatus.OVER:
         if unit_txt:
-            slow = _round(-pace.adjust_percent) if pace.adjust_percent is not None else None
-            head = t("render.advice.slow_down_pct", pct=slow) if slow \
+            current = _round(_daily_usage(pace))
+            # 丸めて許容量と並ぶと減らす必要が伝わらないので、そのときは数字なし
+            head = t("render.advice.current_usage", unit=unit, pct=current) \
+                if current is not None and current > per_unit \
                 else t("render.advice.slow_down")
             return t("render.advice.slow_down_plan", head=head, rem=rem_txt,
                      allowance=unit_txt)
